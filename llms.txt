@@ -1,0 +1,17 @@
+# dom2mcp
+
+> Zero-dependency TypeScript bridge making any React or web app controllable by Chrome WebMCP (`navigator.modelContext` + declarative `<form toolname="..." tooldescription="...">`) and non-Chrome browser AI agents (`window.__DOM2MCP__`), with schema validation, human-in-the-loop approval guards, rate limiting, output sanitization, and audit logging.
+
+## Entrypoints
+
+- `dom2mcp`: Core engine (`AgentBridge`, `createAgentBridge`, `getDefaultBridge`, `detectWebMcpSupport`, `toJsonSchema`, `validateArgs`, `sanitizeAgentOutput`, TypeScript types)
+- `dom2mcp/react`: React 18/19 bindings (`"use client"`, `AgentProvider`, `useAgentBridge`, `useAgentAction`, `useAgentContext`, `AgentGuard`, `AgentXRay`)
+
+## Key Capabilities
+
+- Dual-mode registration: registers tools on Chrome `navigator.modelContext.registerTool` when available and maintains a full fallback registry (`listTools`, `callTool`, `window.__DOM2MCP__`) in all browsers and test environments.
+- Universal schema adapter (`toJsonSchema`, `validateArgs`): supports plain JSON Schema objects, duck-typed Zod v3 (`_def.typeName`) and Zod v4 (`_zod.def` / `.def`) schemas without bundling `zod`, and Standard Schema v1 (`~standard.validate`).
+- Human-in-the-loop safety: `confirm: "never" | "destructive" | "always"`, `approve(id)`, `reject(id, reason)`, `approvalTimeoutMs`, `AbortSignal`, and accessible `<AgentGuard />` (`role="alertdialog"`, `aria-modal="true"`, Escape to reject, `renderPrompt` customization).
+- Security hardening: `sanitizeAgentOutput` redacts `password`, `token`, `secret`, `authorization`, `cookie`, `apiKey`, `creditCard`, `ssn`, strips `<script>`/`<style>` and invisible Unicode prompt-injection characters, caps string lengths (`maxOutputChars`), and breaks circular references.
+- Observability & control: per-tool sliding-window rate limiter (`maxCallsPerMinute`), live read-only page context (`setContext` / `get_page_context`), structured audit log (`getAuditLog`), and `<AgentXRay />` developer HUD.
+- 100% SSR-safe (`typeof window !== "undefined"`, `renderToString` compatible).

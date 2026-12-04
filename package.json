@@ -1,0 +1,96 @@
+{
+  "name": "dom2mcp",
+  "version": "0.1.0",
+  "description": "Make any React or web app controllable by Chrome WebMCP (navigator.modelContext) and browser AI agents in 1 line — with schema validation, human approval guards, and non-Chrome fallback.",
+  "type": "module",
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "require": "./dist/index.cjs"
+    },
+    "./react": {
+      "types": "./dist/react.d.ts",
+      "import": "./dist/react.js",
+      "require": "./dist/react.cjs"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE",
+    "AGENTS.md",
+    "llms.txt",
+    "skills"
+  ],
+  "sideEffects": false,
+  "scripts": {
+    "build": "tsup",
+    "dev": "tsup --watch",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint src",
+    "test": "vitest run",
+    "prepublishOnly": "npm run typecheck && npm run lint && npm test && npm run build"
+  },
+  "keywords": [
+    "webmcp",
+    "mcp",
+    "model-context",
+    "ai-agents",
+    "browser-agents",
+    "react",
+    "human-in-the-loop",
+    "zod",
+    "typescript",
+    "zero-dependencies"
+  ],
+  "author": {
+    "name": "Yasar Tahir Kose",
+    "email": "ytahirkose@gmail.com",
+    "url": "https://github.com/ytahirkose"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ytahirkose/dom2mcp.git"
+  },
+  "homepage": "https://github.com/ytahirkose/dom2mcp#readme",
+  "bugs": {
+    "url": "https://github.com/ytahirkose/dom2mcp/issues"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "peerDependencies": {
+    "react": ">=18.0.0",
+    "react-dom": ">=18.0.0"
+  },
+  "peerDependenciesMeta": {
+    "react": {
+      "optional": true
+    },
+    "react-dom": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.39.0",
+    "@testing-library/react": "^16.3.0",
+    "@types/node": "^22.15.0",
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "eslint": "^9.39.0",
+    "globals": "^16.5.0",
+    "jsdom": "^26.1.0",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "tsup": "^8.5.0",
+    "typescript": "^5.9.2",
+    "typescript-eslint": "^8.46.0",
+    "vitest": "^3.2.4"
+  }
+}

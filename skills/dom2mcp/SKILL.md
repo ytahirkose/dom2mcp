@@ -1,0 +1,72 @@
+---
+name: dom2mcp
+description: Safely expose React and web app actions/forms to Chrome WebMCP (navigator.modelContext) and non-Chrome browser AI agents with schema validation and human approval guards.
+---
+
+# `dom2mcp` Integration Skill
+
+Use this skill when making a React or vanilla web application controllable by browser AI agents via `dom2mcp`.
+
+## Step 1: Detect the Pattern You Need
+
+- **React 18/19 app**: Import from `dom2mcp/react` (`AgentProvider`, `useAgentAction`, `useAgentContext`, `AgentGuard`, `AgentXRay`).
+- **Vanilla JS/TS or custom framework**: Import from `dom2mcp` (`createAgentBridge`, `getDefaultBridge`, `detectWebMcpSupport`).
+
+## Step 2: Wrap the Root with `<AgentProvider>` and `<AgentGuard />`
+
+Always mount `<AgentGuard />` inside `<AgentProvider>` so any `destructive: true` or `confirm: "always"` tool can request human approval:
+
+```tsx
+import { AgentProvider, AgentGuard, AgentXRay } from "dom2mcp/react";
+
+export function RootLayout({ children }: { children: React.ReactNode }) {
+  return (
+    <AgentProvider>
+      {children}
+      <AgentGuard />
+      {process.env.NODE_ENV === "development" && <AgentXRay />}
+    </AgentProvider>
+  );
+}
+```
+
+## Step 3: Expose Actions with `useAgentAction`
+
+1. Choose a clear `snake_case` `name` and accurate `description`.
+2. Define a strict `inputSchema` (JSON Schema with `additionalProperties: false`, Zod schema, or Standard Schema v1).
+3. Mark mutations that delete data, transfer funds, or change permissions with `destructive: true` (or `confirm: "always"`).
+4. Set `readOnlyHint: true` and `confirm: "never"` for pure read queries.
+5. Set `maxCallsPerMinute` on expensive or external-side-effect actions.
+6. Spread `formProps` onto `<form {...formProps}>` to emit declarative WebMCP attributes (`toolname`, `tooldescription`, `data-agent-action`).
+
+```tsx
+const { formProps, invoke, isRunning, lastError } = useAgentAction({
+  name: "create_ticket",
+  description: "Create a support ticket with title and priority",
+  confirm: "destructive",
+  destructive: false,
+  maxCallsPerMinute: 10,
+  inputSchema: {
+    type: "object",
+    required: ["title", "priority"],
+    additionalProperties: false,
+    properties: {
+      title: { type: "string", minLength: 3, maxLength: 120 },
+      priority: { type: "string", enum: ["low", "medium", "high"] }
+    }
+  },
+  handler: async ({ title, priority }) => api.createTicket({ title, priority })
+});
+```
+
+## Step 4: Expose Live Read-Only State with `useAgentContext`
+
+Use `useAgentContext(key, value, description)` for non-sensitive UI state (active filters, cart summary, current route) so agents can call `get_page_context` instead of scraping the DOM. Never put raw passwords, tokens, or secrets into `useAgentContext`.
+
+## Anti-Patterns to Avoid
+
+- Do NOT expose generic `click_element` or `execute_script` tools.
+- Do NOT omit `inputSchema` on parameterized tools.
+- Do NOT set `confirm: "never"` on destructive operations.
+- Do NOT omit `<AgentGuard />` when registering `destructive: true` or `confirm: "always"` tools.
+- Do NOT pass `sanitize: false` unless explicitly required for trusted internal binary/text payloads.

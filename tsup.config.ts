@@ -1,0 +1,23 @@
+import { readFile, writeFile } from "node:fs/promises";
+import { defineConfig } from "tsup";
+
+export default defineConfig({
+  entry: {
+    index: "src/index.ts",
+    react: "src/react/index.ts"
+  },
+  format: ["esm", "cjs"],
+  dts: true,
+  external: ["react", "react-dom"],
+  minify: false,
+  treeshake: true,
+  clean: true,
+  async onSuccess() {
+    for (const file of ["dist/react.js", "dist/react.cjs"]) {
+      const content = await readFile(file, "utf8");
+      if (!content.startsWith('"use client"')) {
+        await writeFile(file, `"use client";\n${content}`, "utf8");
+      }
+    }
+  }
+});
