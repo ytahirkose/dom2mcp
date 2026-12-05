@@ -3,10 +3,13 @@
 **Turn any React or web app into a Chrome WebMCP (`document.modelContext` / `navigator.modelContext`) + universal browser AI agent interface in 1 line — with `<form {...formProps}>` working out of the box, zero runtime dependencies, schema validation, and human-in-the-loop safety.**
 
 [![npm version](https://img.shields.io/npm/v/dom2mcp?color=2563eb&label=npm)](https://www.npmjs.com/package/dom2mcp)
+[![Live Demo](https://img.shields.io/badge/demo-live-0EA5E9.svg)](https://ytahirkose.github.io/dom2mcp/)
 [![zero dependencies](https://img.shields.io/badge/dependencies-0-16a34a)](./package.json)
 [![TypeScript](https://img.shields.io/badge/TypeScript-strict-3178c6)](./tsconfig.json)
 [![React](https://img.shields.io/badge/React-18%20%7C%2019-087ea4)](./src/react/index.ts)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
+
+**[Try the Live Interactive Demo →](https://ytahirkose.github.io/dom2mcp/)**
 
 ---
 
