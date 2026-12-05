@@ -1,0 +1,1197 @@
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import { createRequire } from "node:module";
+import os from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import {
+  callPageTool,
+  getPageContext,
+  getPageTools,
+  type PlaywrightPageLike,
+} from "./playwright";
+import type { RegisteredToolInfo } from "./types";
+
+declare const __DOM2MCP_VERSION__: string | undefined;
+
+export const DOM2MCP_VERSION: string =
+  typeof __DOM2MCP_VERSION__ !== "undefined" ? __DOM2MCP_VERSION__ : "1.1.0";
+
+const SUPPORTED_MCP_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
+const CONTEXT_TOOL_NAME = "dom2mcp_get_context";
+
+const HELP_TEXT = `dom2mcp v${DOM2MCP_VERSION} — Local Stdio MCP Bridge & Inspector for Web Apps
+
+Usage:
+  npx dom2mcp mcp <url>
+  npx dom2mcp list <url> [--json]
+  npx dom2mcp call <url> <toolName> [argsJson]
+  npx dom2mcp [options]
+
+Commands:
+  mcp <url>                       Start zero-dependency stdio JSON-RPC 2.0 MCP server
+                                  connected to <url> (Playwright or local Chrome/Edge CDP)
+  list <url> [--json]             List registered window.__DOM2MCP__ tools & page context
+  call <url> <toolName> [json]    Invoke a live page tool and print JSON result
+
+Options:
+  -v, --version                   Show version number
+  -h, --help                      Show this help message
+
+Claude Code MCP Setup:
+  claude mcp add dom2mcp -- npx -y dom2mcp mcp http://localhost:3000
+`;
+
+export type ParsedCliArgs =
+  | { ok: true; command: "version" }
+  | { ok: true; command: "help" }
+  | { ok: true; command: "mcp"; url: string }
+  | { ok: true; command: "list"; url: string; json: boolean }
+  | {
+      ok: true;
+      command: "call";
+      url: string;
+      toolName: string;
+      args: Record<string, unknown>;
+    }
+  | { ok: false; error: string };
+
+export interface CliResult {
+  exitCode: number;
+  output: string;
+}
+
+export interface Dom2McpPageSession {
+  page: PlaywrightPageLike;
+  close: () => Promise<void>;
+}
+
+export interface CliRuntimeDeps {
+  page?: PlaywrightPageLike;
+  connectPage?: (url: string) => Promise<Dom2McpPageSession>;
+}
+
+export interface JsonRpcRequest {
+  jsonrpc?: string;
+  id?: string | number | null;
+  method: string;
+  params?: Record<string, unknown>;
+}
+
+export interface JsonRpcResponse {
+  jsonrpc: "2.0";
+  id: string | number | null;
+  result?: unknown;
+  error?: {
+    code: number;
+    message: string;
+    data?: unknown;
+  };
+}
+
+export interface Dom2McpServerOptions {
+  url?: string;
+  page?: PlaywrightPageLike;
+  connectPage?: (url: string) => Promise<Dom2McpPageSession>;
+}
+
+export interface Dom2McpServer {
+  handleMessage: (request: JsonRpcRequest) => Promise<JsonRpcResponse | null>;
+  startStdio: (
+    inputStream?: NodeJS.ReadableStream,
+    outputStream?: NodeJS.WritableStream,
+  ) => void;
+  close: () => Promise<void>;
+}
+
+const BUILTIN_GET_CONTEXT_TOOL = {
+  name: CONTEXT_TOOL_NAME,
+  description:
+    "Reads live read-only page context exposed on the connected page via window.__DOM2MCP__.getContext().",
+  inputSchema: {
+    type: "object",
+    properties: {},
+    additionalProperties: false,
+  },
+  annotations: {
+    readOnlyHint: true,
+    destructiveHint: false,
+  },
+};
+
+function normalizeTargetUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  const candidate =
+    /^[a-zA-Z][a-zA-Z\d+\-.]*:\/\//.test(trimmed) || trimmed.startsWith("file://")
+      ? trimmed
+      : /^(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(:\d+)?(\/|$)/i.test(trimmed)
+        ? `http://${trimmed}`
+        : trimmed;
+
+  let parsed: URL;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    throw new Error(
+      `Invalid URL "${rawUrl}". Provide a full http://, https://, or file:// URL.`,
+    );
+  }
+
+  if (
+    parsed.protocol !== "http:" &&
+    parsed.protocol !== "https:" &&
+    parsed.protocol !== "file:"
+  ) {
+    throw new Error(
+      `Unsupported URL protocol "${parsed.protocol}". Use http://, https://, or file://.`,
+    );
+  }
+
+  return parsed.href;
+}
+
+/**
+ * Parses CLI arguments for `dom2mcp` (`mcp`, `list`, `call`, `--version`, `--help`).
+ */
+export function parseCliArgs(argv: string[]): ParsedCliArgs {
+  if (argv.length === 0 || argv.includes("-h") || argv.includes("--help")) {
+    return { ok: true, command: "help" };
+  }
+  if (argv.includes("-v") || argv.includes("--version")) {
+    return { ok: true, command: "version" };
+  }
+
+  const [cmd, ...rest] = argv;
+  if (cmd === "mcp") {
+    let url: string | undefined;
+    for (const arg of rest) {
+      if (arg.startsWith("-")) {
+        return { ok: false, error: `Unknown mcp option: ${arg}` };
+      }
+      if (!url) {
+        url = arg;
+      } else {
+        return { ok: false, error: `Unexpected argument: ${arg}` };
+      }
+    }
+    if (!url) {
+      return { ok: false, error: "Missing target URL. Usage: dom2mcp mcp <url>" };
+    }
+    try {
+      return { ok: true, command: "mcp", url: normalizeTargetUrl(url) };
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
+
+  if (cmd === "list") {
+    let url: string | undefined;
+    let json = false;
+    for (const arg of rest) {
+      if (arg === "--json") {
+        json = true;
+      } else if (arg.startsWith("-")) {
+        return { ok: false, error: `Unknown list option: ${arg}` };
+      } else if (!url) {
+        url = arg;
+      } else {
+        return { ok: false, error: `Unexpected argument: ${arg}` };
+      }
+    }
+    if (!url) {
+      return {
+        ok: false,
+        error: "Missing target URL. Usage: dom2mcp list <url> [--json]",
+      };
+    }
+    try {
+      return { ok: true, command: "list", url: normalizeTargetUrl(url), json };
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
+
+  if (cmd === "call") {
+    const positionals: string[] = [];
+    for (const arg of rest) {
+      if (arg.startsWith("-")) {
+        return { ok: false, error: `Unknown call option: ${arg}` };
+      }
+      positionals.push(arg);
+    }
+
+    const [rawUrl, toolName, rawArgsJson] = positionals;
+    if (!rawUrl || !toolName) {
+      return {
+        ok: false,
+        error: "Missing arguments. Usage: dom2mcp call <url> <toolName> [argsJson]",
+      };
+    }
+    if (positionals.length > 3) {
+      return { ok: false, error: `Unexpected argument: ${positionals[3]}` };
+    }
+
+    let parsedUrl: string;
+    try {
+      parsedUrl = normalizeTargetUrl(rawUrl);
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+
+    let args: Record<string, unknown> = {};
+    if (rawArgsJson !== undefined) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rawArgsJson);
+      } catch {
+        return { ok: false, error: `Invalid JSON for argsJson: ${rawArgsJson}` };
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return {
+          ok: false,
+          error: "argsJson must be a JSON object (e.g. '{\"sku\":\"kb_75\"}').",
+        };
+      }
+      args = parsed as Record<string, unknown>;
+    }
+
+    return { ok: true, command: "call", url: parsedUrl, toolName, args };
+  }
+
+  return { ok: false, error: `Unknown command or option: ${cmd}` };
+}
+
+interface PlaywrightModuleLike {
+  chromium?: {
+    launch?: (opts?: Record<string, unknown>) => Promise<{
+      newPage: (opts?: Record<string, unknown>) => Promise<
+        PlaywrightPageLike & {
+          goto: (url: string, opts?: Record<string, unknown>) => Promise<unknown>;
+          close: () => Promise<void>;
+        }
+      >;
+      close: () => Promise<void>;
+    }>;
+  };
+}
+
+async function tryLoadPlaywright(): Promise<PlaywrightModuleLike | null> {
+  for (const pkgName of ["playwright", "playwright-core"]) {
+    try {
+      const cwdRequire = createRequire(path.join(process.cwd(), "package.json"));
+      const resolved = cwdRequire.resolve(pkgName);
+      const mod = (await import(pathToFileURL(resolved).href)) as {
+        default?: PlaywrightModuleLike;
+      } & PlaywrightModuleLike;
+      const pw = mod.default ?? mod;
+      if (pw?.chromium?.launch) return pw;
+    } catch {
+      // Fallback to direct resolution
+    }
+
+    try {
+      const mod = (await import(pkgName)) as {
+        default?: PlaywrightModuleLike;
+      } & PlaywrightModuleLike;
+      const pw = mod.default ?? mod;
+      if (pw?.chromium?.launch) return pw;
+    } catch {
+      // Try next package
+    }
+  }
+  return null;
+}
+
+function findBrowserExecutable(): string | null {
+  const envPath =
+    process.env.DOM2MCP_BROWSER_PATH || process.env.CHROME_PATH || "";
+  if (envPath && fs.existsSync(envPath)) {
+    return envPath;
+  }
+
+  const candidates: string[] = [];
+  if (process.platform === "darwin") {
+    candidates.push(
+      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+      "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
+      "/Applications/Chromium.app/Contents/MacOS/Chromium",
+      "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+      "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+      "/Applications/Arc.app/Contents/MacOS/Arc",
+    );
+  } else if (process.platform === "win32") {
+    const localAppData = process.env.LOCALAPPDATA ?? "";
+    const progFiles = process.env["ProgramFiles"] ?? "C:\\Program Files";
+    const progFilesX86 =
+      process.env["ProgramFiles(x86)"] ?? "C:\\Program Files (x86)";
+    candidates.push(
+      path.join(progFiles, "Google", "Chrome", "Application", "chrome.exe"),
+      path.join(progFilesX86, "Google", "Chrome", "Application", "chrome.exe"),
+      path.join(localAppData, "Google", "Chrome", "Application", "chrome.exe"),
+      path.join(progFilesX86, "Microsoft", "Edge", "Application", "msedge.exe"),
+      path.join(progFiles, "Microsoft", "Edge", "Application", "msedge.exe"),
+    );
+  } else {
+    candidates.push(
+      "/usr/bin/google-chrome",
+      "/usr/bin/google-chrome-stable",
+      "/usr/bin/chromium",
+      "/usr/bin/chromium-browser",
+      "/snap/bin/chromium",
+      "/usr/bin/microsoft-edge",
+    );
+  }
+
+  for (const candidate of candidates) {
+    if (candidate && fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+
+  const pathDirs = (process.env.PATH ?? "").split(path.delimiter).filter(Boolean);
+  const binNames =
+    process.platform === "win32"
+      ? ["chrome.exe", "msedge.exe"]
+      : [
+          "google-chrome",
+          "google-chrome-stable",
+          "chromium",
+          "chromium-browser",
+          "microsoft-edge",
+        ];
+  for (const dir of pathDirs) {
+    for (const bin of binNames) {
+      const full = path.join(dir, bin);
+      if (fs.existsSync(full)) return full;
+    }
+  }
+
+  return null;
+}
+
+interface CdpTargetInfo {
+  id: string;
+  webSocketDebuggerUrl: string;
+}
+
+async function createCdpTarget(port: number): Promise<CdpTargetInfo> {
+  const endpoint = `http://127.0.0.1:${port}/json/new?about:blank`;
+  let res = await fetch(endpoint, { method: "PUT" });
+  if (!res.ok) {
+    res = await fetch(endpoint, { method: "GET" });
+  }
+  if (!res.ok) {
+    throw new Error(`Failed to open CDP page target (HTTP ${res.status}).`);
+  }
+  const json = (await res.json()) as Partial<CdpTargetInfo>;
+  if (!json.id || !json.webSocketDebuggerUrl) {
+    throw new Error("CDP target response did not include webSocketDebuggerUrl.");
+  }
+  return { id: json.id, webSocketDebuggerUrl: json.webSocketDebuggerUrl };
+}
+
+class SimpleCdpClient {
+  private readonly ws: WebSocket;
+  private nextId = 1;
+  private readonly pending = new Map<
+    number,
+    { resolve: (val: unknown) => void; reject: (err: Error) => void }
+  >();
+  private readonly eventListeners = new Map<string, Set<(params: unknown) => void>>();
+
+  private constructor(ws: WebSocket) {
+    this.ws = ws;
+    ws.addEventListener("message", (event) => {
+      try {
+        const msg = JSON.parse(String(event.data)) as {
+          id?: number;
+          method?: string;
+          params?: unknown;
+          result?: unknown;
+          error?: { message?: string };
+        };
+        if (typeof msg.id === "number") {
+          const entry = this.pending.get(msg.id);
+          if (entry) {
+            this.pending.delete(msg.id);
+            if (msg.error) {
+              entry.reject(new Error(msg.error.message || "CDP command error"));
+            } else {
+              entry.resolve(msg.result);
+            }
+          }
+        } else if (msg.method) {
+          const listeners = this.eventListeners.get(msg.method);
+          if (listeners) {
+            for (const fn of listeners) fn(msg.params);
+          }
+        }
+      } catch {
+        // Ignore malformed frame
+      }
+    });
+  }
+
+  static connect(wsUrl: string): Promise<SimpleCdpClient> {
+    const WsCtor = (globalThis as { WebSocket?: typeof WebSocket }).WebSocket;
+    if (typeof WsCtor !== "function") {
+      return Promise.reject(
+        new Error(
+          "Native WebSocket is unavailable in this Node runtime. Upgrade to Node >= 22 or install `playwright` / `playwright-core`.",
+        ),
+      );
+    }
+
+    return new Promise((resolve, reject) => {
+      const ws = new WsCtor(wsUrl);
+      const timer = setTimeout(() => {
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+        reject(new Error("Timed out connecting to Chrome DevTools WebSocket."));
+      }, 10_000);
+
+      ws.addEventListener("open", () => {
+        clearTimeout(timer);
+        resolve(new SimpleCdpClient(ws));
+      });
+      ws.addEventListener("error", () => {
+        clearTimeout(timer);
+        reject(new Error("Failed connecting to Chrome DevTools WebSocket."));
+      });
+    });
+  }
+
+  send<T = unknown>(
+    method: string,
+    params: Record<string, unknown> = {},
+  ): Promise<T> {
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`CDP call timed out: ${method}`));
+      }, 30_000);
+
+      this.pending.set(id, {
+        resolve: (val) => {
+          clearTimeout(timer);
+          resolve(val as T);
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      });
+
+      this.ws.send(JSON.stringify({ id, method, params }));
+    });
+  }
+
+  waitForEvent(method: string, timeoutMs = 20_000): Promise<void> {
+    return new Promise((resolve) => {
+      let settled = false;
+      const set = this.eventListeners.get(method) ?? new Set();
+      this.eventListeners.set(method, set);
+
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        set.delete(listener);
+        resolve();
+      };
+
+      const listener = () => finish();
+      const timer = setTimeout(finish, timeoutMs);
+      set.add(listener);
+    });
+  }
+
+  close(): void {
+    for (const [, entry] of this.pending) {
+      entry.reject(new Error("CDP connection closed"));
+    }
+    this.pending.clear();
+    try {
+      this.ws.close();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+async function waitForDom2McpBridge(
+  page: PlaywrightPageLike,
+  timeoutMs = 1500,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const ready = await page.evaluate(() => {
+        const w = window as unknown as { __DOM2MCP__?: { listTools?: unknown } };
+        return Boolean(
+          w.__DOM2MCP__ && typeof w.__DOM2MCP__.listTools === "function",
+        );
+      });
+      if (ready) return;
+    } catch {
+      // Page may still be initializing
+    }
+    await new Promise((r) => setTimeout(r, 50));
+  }
+}
+
+async function connectViaNodeCdp(url: string): Promise<Dom2McpPageSession> {
+  const browserBin = findBrowserExecutable();
+  if (!browserBin) {
+    throw new Error(
+      "No headless browser found. Install Playwright (`npm i -D playwright && npx playwright install chromium`) or Chrome/Chromium/Edge, or set `CHROME_PATH`.",
+    );
+  }
+
+  if (typeof (globalThis as { WebSocket?: unknown }).WebSocket !== "function") {
+    throw new Error(
+      "Node >= 22 (built-in WebSocket) or `playwright` / `playwright-core` is required to connect to a live URL.",
+    );
+  }
+
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "dom2mcp-cdp-"));
+  const args = [
+    "--headless=new",
+    "--remote-debugging-port=0",
+    `--user-data-dir=${userDataDir}`,
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-background-networking",
+    "--disable-default-apps",
+    "--disable-sync",
+    "--mute-audio",
+    "--disable-gpu",
+    ...(process.platform === "linux" ? ["--no-sandbox"] : []),
+    "about:blank",
+  ];
+
+  const child = spawn(browserBin, args, {
+    stdio: ["ignore", "ignore", "pipe"],
+  });
+
+  const cleanupProcess = () => {
+    try {
+      child.kill("SIGTERM");
+    } catch {
+      // ignore
+    }
+    try {
+      fs.rmSync(userDataDir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  };
+
+  try {
+    const cdpPort = await new Promise<number>((resolve, reject) => {
+      let stderrBuf = "";
+      const timer = setTimeout(() => {
+        reject(
+          new Error(
+            `Timed out waiting for headless browser (${browserBin}) DevTools port.`,
+          ),
+        );
+      }, 12_000);
+
+      child.stderr.on("data", (chunk: Buffer) => {
+        stderrBuf += chunk.toString("utf8");
+        const match = stderrBuf.match(
+          /DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\//,
+        );
+        if (match?.[1]) {
+          clearTimeout(timer);
+          resolve(Number.parseInt(match[1], 10));
+        }
+      });
+
+      child.once("error", (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+
+      child.once("exit", (code) => {
+        clearTimeout(timer);
+        reject(
+          new Error(
+            `Headless browser exited early (code ${String(code)}). ${stderrBuf.trim()}`,
+          ),
+        );
+      });
+    });
+
+    const target = await createCdpTarget(cdpPort);
+    const client = await SimpleCdpClient.connect(target.webSocketDebuggerUrl);
+
+    await client.send("Page.enable");
+    await client.send("Runtime.enable");
+
+    const loaded = client.waitForEvent("Page.loadEventFired", 25_000);
+    await client.send("Page.navigate", { url });
+    await loaded;
+
+    const page: PlaywrightPageLike = {
+      async evaluate<R, Arg = unknown>(
+        fn: ((arg: Arg) => R | Promise<R>) | (() => R | Promise<R>),
+        arg?: Arg,
+      ): Promise<R> {
+        const expression =
+          arg === undefined
+            ? `(${fn.toString()})()`
+            : `(${fn.toString()})(${JSON.stringify(arg)})`;
+        const evalRes = await client.send<{
+          result?: { value?: R };
+          exceptionDetails?: {
+            text?: string;
+            exception?: { description?: string };
+          };
+        }>("Runtime.evaluate", {
+          expression,
+          awaitPromise: true,
+          returnByValue: true,
+        });
+
+        if (evalRes.exceptionDetails) {
+          throw new Error(
+            evalRes.exceptionDetails.exception?.description ||
+              evalRes.exceptionDetails.text ||
+              "Failed evaluating expression in browser.",
+          );
+        }
+        return evalRes.result?.value as R;
+      },
+    };
+
+    await waitForDom2McpBridge(page);
+
+    return {
+      page,
+      close: async () => {
+        client.close();
+        await fetch(`http://127.0.0.1:${cdpPort}/json/close/${target.id}`).catch(
+          () => undefined,
+        );
+        cleanupProcess();
+      },
+    };
+  } catch (error) {
+    cleanupProcess();
+    throw error;
+  }
+}
+
+/**
+ * Connects to a live URL using project-installed `playwright` / `playwright-core`,
+ * falling back cleanly to zero-dependency local Chrome/Chromium/Edge headless via Node CDP.
+ */
+export async function connectToPage(url: string): Promise<Dom2McpPageSession> {
+  const pw = await tryLoadPlaywright();
+  if (pw?.chromium?.launch) {
+    type LaunchFn = NonNullable<
+      NonNullable<PlaywrightModuleLike["chromium"]>["launch"]
+    >;
+    let browser: Awaited<ReturnType<LaunchFn>> | null = null;
+    try {
+      browser = await pw.chromium.launch({ headless: true });
+      const page = await browser.newPage({
+        viewport: { width: 1280, height: 800 },
+      });
+      await page.goto(url, { waitUntil: "load", timeout: 30_000 });
+      await waitForDom2McpBridge(page);
+      return {
+        page,
+        close: async () => {
+          await page.close().catch(() => undefined);
+          await browser?.close().catch(() => undefined);
+        },
+      };
+    } catch {
+      await browser?.close().catch(() => undefined);
+      // Fall back to local Chrome/Edge CDP when playwright-core has no downloaded binary
+    }
+  }
+
+  return connectViaNodeCdp(url);
+}
+
+function toMcpToolDescriptor(tool: RegisteredToolInfo) {
+  return {
+    name: tool.name,
+    ...(tool.title ? { title: tool.title } : {}),
+    description: tool.description,
+    inputSchema:
+      tool.inputSchema && typeof tool.inputSchema === "object"
+        ? tool.inputSchema
+        : { type: "object", properties: {} },
+    annotations: {
+      readOnlyHint: tool.readOnlyHint,
+      destructiveHint: tool.destructive,
+    },
+  };
+}
+
+async function processMcpRequestWithPage(
+  request: JsonRpcRequest,
+  resolvePage: () => Promise<PlaywrightPageLike>,
+): Promise<JsonRpcResponse | null> {
+  const hasId = request.id !== undefined && request.id !== null;
+  if (!hasId) {
+    return null;
+  }
+
+  const id = request.id ?? null;
+  const method = request.method;
+  const params = request.params ?? {};
+
+  if (method === "initialize") {
+    const requestedVersion =
+      typeof params.protocolVersion === "string" ? params.protocolVersion : "";
+    const protocolVersion = SUPPORTED_MCP_VERSIONS.includes(requestedVersion)
+      ? requestedVersion
+      : "2024-11-05";
+
+    return {
+      jsonrpc: "2.0",
+      id,
+      result: {
+        protocolVersion,
+        capabilities: {
+          tools: { listChanged: false },
+        },
+        serverInfo: {
+          name: "dom2mcp",
+          version: DOM2MCP_VERSION,
+        },
+      },
+    };
+  }
+
+  if (method === "ping") {
+    return { jsonrpc: "2.0", id, result: {} };
+  }
+
+  if (method === "tools/list") {
+    try {
+      const page = await resolvePage();
+      const pageTools = await getPageTools(page);
+      const exposed = pageTools
+        .filter((t) => t.name !== CONTEXT_TOOL_NAME)
+        .map(toMcpToolDescriptor);
+      return {
+        jsonrpc: "2.0",
+        id,
+        result: {
+          tools: [...exposed, BUILTIN_GET_CONTEXT_TOOL],
+        },
+      };
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      return {
+        jsonrpc: "2.0",
+        id,
+        error: {
+          code: -32603,
+          message: `Failed listing page tools: ${msg}`,
+        },
+      };
+    }
+  }
+
+  if (method === "tools/call") {
+    const toolName = typeof params.name === "string" ? params.name : "";
+    if (!toolName) {
+      return {
+        jsonrpc: "2.0",
+        id,
+        error: {
+          code: -32602,
+          message: "Missing required parameter: name",
+        },
+      };
+    }
+
+    const args =
+      params.arguments && typeof params.arguments === "object"
+        ? (params.arguments as Record<string, unknown>)
+        : {};
+
+    try {
+      const page = await resolvePage();
+      if (toolName === CONTEXT_TOOL_NAME) {
+        const ctx = await getPageContext(page);
+        return {
+          jsonrpc: "2.0",
+          id,
+          result: {
+            isError: false,
+            content: [{ type: "text", text: JSON.stringify(ctx, null, 2) }],
+          },
+        };
+      }
+
+      const callResult = await callPageTool(page, toolName, args, {
+        source: "mcp-cli",
+      });
+      if (!callResult.ok) {
+        const errPrefix = callResult.code ? `[${callResult.code}] ` : "";
+        return {
+          jsonrpc: "2.0",
+          id,
+          result: {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: `${errPrefix}${callResult.error ?? "Tool execution failed"}`,
+              },
+            ],
+          },
+        };
+      }
+
+      const text =
+        typeof callResult.data === "string"
+          ? callResult.data
+          : JSON.stringify(callResult.data ?? null, null, 2);
+      return {
+        jsonrpc: "2.0",
+        id,
+        result: {
+          isError: false,
+          content: [{ type: "text", text }],
+        },
+      };
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      return {
+        jsonrpc: "2.0",
+        id,
+        result: {
+          isError: true,
+          content: [{ type: "text", text: `tools/call failed: ${msg}` }],
+        },
+      };
+    }
+  }
+
+  return {
+    jsonrpc: "2.0",
+    id,
+    error: {
+      code: -32601,
+      message: `Method not found: ${method}`,
+    },
+  };
+}
+
+/**
+ * Handles a single JSON-RPC 2.0 MCP message (`initialize`, `ping`, `tools/list`, `tools/call`).
+ * Returns `null` for notifications (requests without `id`).
+ */
+export async function handleMcpMessage(
+  request: JsonRpcRequest,
+  deps: Dom2McpServerOptions = {},
+): Promise<JsonRpcResponse | null> {
+  let tempSession: Dom2McpPageSession | null = null;
+  try {
+    const resolvePage = async (): Promise<PlaywrightPageLike> => {
+      if (deps.page) return deps.page;
+      if (tempSession) return tempSession.page;
+      if (!deps.url) {
+        throw new Error("No target URL or page instance provided.");
+      }
+      const connector = deps.connectPage ?? connectToPage;
+      tempSession = await connector(deps.url);
+      return tempSession.page;
+    };
+
+    return await processMcpRequestWithPage(request, resolvePage);
+  } finally {
+    if (tempSession) {
+      await (tempSession as Dom2McpPageSession).close().catch(() => undefined);
+    }
+  }
+}
+
+/**
+ * Creates a stateful stdio JSON-RPC 2.0 MCP server bound to a target URL (or injected `page`),
+ * lazily opening and reusing a single headless browser page across `tools/list` and `tools/call`.
+ */
+export function createDom2McpServer(
+  options: Dom2McpServerOptions = {},
+): Dom2McpServer {
+  let session: Dom2McpPageSession | null = null;
+  let sessionPromise: Promise<Dom2McpPageSession> | null = null;
+
+  const resolvePage = async (): Promise<PlaywrightPageLike> => {
+    if (options.page) return options.page;
+    if (session) return session.page;
+    if (!options.url) {
+      throw new Error("No target URL or page instance configured for dom2mcp MCP server.");
+    }
+    if (!sessionPromise) {
+      const connector = options.connectPage ?? connectToPage;
+      sessionPromise = connector(options.url).then(
+        (opened) => {
+          session = opened;
+          return opened;
+        },
+        (err) => {
+          sessionPromise = null;
+          throw err;
+        },
+      );
+    }
+    const opened = await sessionPromise;
+    return opened.page;
+  };
+
+  const handleMessage = (request: JsonRpcRequest) =>
+    processMcpRequestWithPage(request, resolvePage);
+
+  const close = async () => {
+    const active = session;
+    session = null;
+    sessionPromise = null;
+    if (active) {
+      await active.close().catch(() => undefined);
+    }
+  };
+
+  const startStdio = (
+    inputStream: NodeJS.ReadableStream = process.stdin,
+    outputStream: NodeJS.WritableStream = process.stdout,
+  ) => {
+    let buffer = "";
+    let chain = Promise.resolve();
+
+    const processLine = async (rawLine: string) => {
+      const line = rawLine.trim();
+      if (!line) return;
+
+      let msg: JsonRpcRequest;
+      try {
+        msg = JSON.parse(line) as JsonRpcRequest;
+      } catch {
+        const errRes: JsonRpcResponse = {
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32700, message: "Parse error" },
+        };
+        outputStream.write(`${JSON.stringify(errRes)}\n`);
+        return;
+      }
+
+      const response = await handleMessage(msg);
+      if (response) {
+        outputStream.write(`${JSON.stringify(response)}\n`);
+      }
+    };
+
+    inputStream.setEncoding?.("utf8");
+    inputStream.on("data", (chunk: string | Buffer) => {
+      buffer += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+      let newlineIndex = buffer.indexOf("\n");
+      while (newlineIndex !== -1) {
+        const line = buffer.slice(0, newlineIndex);
+        buffer = buffer.slice(newlineIndex + 1);
+        chain = chain.then(() => processLine(line));
+        newlineIndex = buffer.indexOf("\n");
+      }
+    });
+
+    inputStream.on("end", () => {
+      if (buffer.trim()) {
+        const remaining = buffer;
+        buffer = "";
+        chain = chain.then(() => processLine(remaining));
+      }
+      chain = chain.then(() => close());
+    });
+  };
+
+  return { handleMessage, startStdio, close };
+}
+
+async function openSession(
+  url: string,
+  deps: CliRuntimeDeps,
+): Promise<Dom2McpPageSession> {
+  if (deps.page) {
+    return { page: deps.page, close: async () => undefined };
+  }
+  const connector = deps.connectPage ?? connectToPage;
+  return connector(url);
+}
+
+function formatListHuman(
+  url: string,
+  tools: RegisteredToolInfo[],
+  context: Record<string, unknown>,
+): string {
+  const lines: string[] = [
+    `[dom2mcp] ${url} — ${tools.length} tool(s), ${Object.keys(context).length} context key(s)`,
+  ];
+
+  if (tools.length === 0) {
+    lines.push("", "Tools: (none detected on window.__DOM2MCP__)");
+  } else {
+    lines.push("", "Tools:");
+    for (const tool of tools) {
+      const flags = [
+        tool.destructive ? "destructive" : null,
+        tool.readOnlyHint ? "readOnly" : null,
+        `confirm=${tool.confirm}`,
+      ]
+        .filter(Boolean)
+        .join(", ");
+      lines.push(`- ${tool.name} (${flags}): ${tool.description}`);
+    }
+  }
+
+  const ctxKeys = Object.keys(context);
+  if (ctxKeys.length > 0) {
+    lines.push("", "Context:");
+    for (const key of ctxKeys) {
+      lines.push(`- ${key}: ${JSON.stringify(context[key])}`);
+    }
+  }
+
+  return `${lines.join("\n")}\n`;
+}
+
+/**
+ * Executes `dom2mcp` CLI commands (`list`, `call`, `--version`, `--help`) with injectable runtime deps.
+ */
+export async function runCli(
+  argv: string[],
+  deps: CliRuntimeDeps = {},
+): Promise<CliResult> {
+  const parsed = parseCliArgs(argv);
+  if (!parsed.ok) {
+    return { exitCode: 1, output: `${parsed.error}\n\n${HELP_TEXT}` };
+  }
+
+  if (parsed.command === "version") {
+    return { exitCode: 0, output: `dom2mcp v${DOM2MCP_VERSION}\n` };
+  }
+
+  if (parsed.command === "help") {
+    return { exitCode: 0, output: HELP_TEXT };
+  }
+
+  if (parsed.command === "mcp") {
+    return {
+      exitCode: 0,
+      output: `Ready to start stdio MCP server for ${parsed.url}\n`,
+    };
+  }
+
+  if (parsed.command === "list") {
+    let session: Dom2McpPageSession | null = null;
+    try {
+      session = await openSession(parsed.url, deps);
+      const [tools, context] = await Promise.all([
+        getPageTools(session.page),
+        getPageContext(session.page),
+      ]);
+
+      const output = parsed.json
+        ? `${JSON.stringify({ url: parsed.url, tools, context }, null, 2)}\n`
+        : formatListHuman(parsed.url, tools, context);
+
+      return { exitCode: 0, output };
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      return { exitCode: 1, output: `[dom2mcp] Error: ${msg}\n` };
+    } finally {
+      await session?.close().catch(() => undefined);
+    }
+  }
+
+  // parsed.command === "call"
+  let session: Dom2McpPageSession | null = null;
+  try {
+    session = await openSession(parsed.url, deps);
+    const result = await callPageTool(
+      session.page,
+      parsed.toolName,
+      parsed.args,
+      { source: "mcp-cli" },
+    );
+    return {
+      exitCode: result.ok ? 0 : 1,
+      output: `${JSON.stringify(result, null, 2)}\n`,
+    };
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    return { exitCode: 1, output: `[dom2mcp] Error: ${msg}\n` };
+  } finally {
+    await session?.close().catch(() => undefined);
+  }
+}
+
+/**
+ * Detects direct CLI execution reliably even when invoked via symlinks (`.bin/dom2mcp`).
+ */
+export function isDirectExecution(
+  argv1: string | undefined = typeof process !== "undefined" &&
+  Array.isArray(process.argv)
+    ? process.argv[1]
+    : undefined,
+  isRequireMain = typeof require !== "undefined" &&
+    typeof module !== "undefined" &&
+    require.main === module,
+): boolean {
+  if (isRequireMain) return true;
+  if (typeof argv1 !== "string" || !argv1) return false;
+  try {
+    const resolved = fs.realpathSync(argv1);
+    return (
+      resolved.endsWith("cli.cjs") ||
+      resolved.endsWith("cli.js") ||
+      resolved.endsWith("cli.ts")
+    );
+  } catch {
+    return (
+      argv1.endsWith("cli.cjs") ||
+      argv1.endsWith("cli.js") ||
+      argv1.endsWith("cli.ts")
+    );
+  }
+}
+
+if (isDirectExecution()) {
+  const argv = process.argv.slice(2);
+  const parsed = parseCliArgs(argv);
+  if (parsed.ok && parsed.command === "mcp") {
+    const server = createDom2McpServer({ url: parsed.url });
+    server.startStdio();
+  } else {
+    void runCli(argv).then((result) => {
+      if (result.exitCode === 0) {
+        process.stdout.write(result.output);
+      } else {
+        process.stderr.write(result.output);
+        process.exitCode = result.exitCode;
+      }
+    });
+  }
+}

@@ -1,6 +1,6 @@
-# dom2mcp (v1.0.0)
+# dom2mcp (v1.1.0)
 
-> Zero-dependency TypeScript bridge making any React or web app controllable by Chrome WebMCP (`document.modelContext` / `navigator.modelContext` + declarative `<form toolname="..." tooldescription="...">`) and non-Chrome browser AI agents (`window.__DOM2MCP__`), with schema validation, human-in-the-loop approval guards, Playwright helpers, output sanitization, and audit logging.
+> Zero-dependency TypeScript bridge making any React or web app controllable by Chrome WebMCP (`document.modelContext` / `navigator.modelContext` + declarative `<form toolname="..." tooldescription="...">`), a local stdio JSON-RPC 2.0 MCP CLI (`npx dom2mcp mcp <url>`), and non-Chrome browser AI agents (`window.__DOM2MCP__`), with schema validation, human-in-the-loop approval guards, Playwright helpers, output sanitization, and audit logging.
 
 - Live Demo: https://ytahirkose.github.io/dom2mcp/
 - Full Guide: https://github.com/ytahirkose/dom2mcp/blob/main/docs/GUIDE.md
@@ -19,6 +19,7 @@
 - `dom2mcp`: Core engine (`AgentBridge`, `createAgentBridge`, `getDefaultBridge`, `detectWebMcpSupport`, `toJsonSchema`, `validateArgs`, `sanitizeAgentOutput`, types)
 - `dom2mcp/react`: React 18/19 Client bindings (`"use client"`, `AgentProvider`, `useAgentBridge`, `useAgentAction`, `useAgentContext`, `AgentGuard`, `AgentXRay`, JSX attributes)
 - `dom2mcp/playwright`: Zero-dependency Playwright helpers (`getPageTools`, `callPageTool`, `getPageContext`, `detectPageWebMcpSupport`)
+- `dom2mcp` CLI (`dist/cli.cjs`): `dom2mcp mcp <url>` (zero-dep stdio JSON-RPC 2.0 MCP server exposing DOM tools + `dom2mcp_get_context`), `dom2mcp list <url> [--json]`, `dom2mcp call <url> <toolName> [argsJson]`, `--version`, `--help`
 
 ## Core Quick Pattern (React 18/19)
 

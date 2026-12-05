@@ -1,6 +1,6 @@
 # AGENTS.md — AI Coding Agent Integration Guide for `dom2mcp`
 
-This guide defines the mandatory safety and integration rules for AI coding agents integrating **`dom2mcp` v1.0.0** into React, TypeScript, Playwright, or vanilla web applications.
+This guide defines the mandatory safety and integration rules for AI coding agents integrating **`dom2mcp` v1.1.0** into React, TypeScript, Playwright, or vanilla web applications, or connecting to live pages via the `dom2mcp` MCP CLI bridge.
 
 ---
 
@@ -71,9 +71,18 @@ export function Root({ children }: { children: React.ReactNode }) {
 
 ---
 
-## Browser Testing & Verification (`dom2mcp/playwright`)
+## Browser Testing & Local MCP CLI (`dom2mcp/playwright` & `npx dom2mcp`)
 
-Use `dom2mcp/playwright` in end-to-end tests and browser automation agents to inspect and invoke registered actions without brittle CSS selectors:
+Use `dom2mcp/playwright` in end-to-end tests or `npx dom2mcp` from the terminal/MCP client to inspect and invoke registered actions without brittle CSS selectors:
+
+```bash
+# Attach Claude Code via stdio JSON-RPC 2.0 MCP server
+claude mcp add dom2mcp -- npx -y dom2mcp mcp http://localhost:3000
+
+# Inspect tools/context or invoke a single tool directly
+npx dom2mcp list http://localhost:3000 --json
+npx dom2mcp call http://localhost:3000 search_catalog '{"query":"keyboard"}'
+```
 
 ```ts
 import { getPageTools, callPageTool } from "dom2mcp/playwright";

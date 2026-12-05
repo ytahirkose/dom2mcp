@@ -1,6 +1,6 @@
 # dom2mcp Guide & Reference
 
-Complete guide for **`dom2mcp` v1.0.0** — Chrome WebMCP (`document.modelContext` / `navigator.modelContext`) + universal browser AI agent bridge with schema validation, human-in-the-loop approval guards, output sanitization, and Playwright helpers.
+Complete guide for **`dom2mcp` v1.1.0** — Chrome WebMCP (`document.modelContext` / `navigator.modelContext`), local stdio MCP CLI bridge (`npx dom2mcp mcp`), and universal browser AI agent bridge with schema validation, human-in-the-loop approval guards, output sanitization, and Playwright helpers.
 
 - **[Live Interactive Playground →](https://ytahirkose.github.io/dom2mcp/)**
 - **[Changelog →](https://github.com/ytahirkose/dom2mcp/blob/main/CHANGELOG.md)**
@@ -150,6 +150,29 @@ test("checkout flow via dom2mcp", async ({ page }) => {
 
 ---
 
+## Local Stdio MCP CLI Bridge (`npx dom2mcp`)
+
+Bridge any live web app exposing `window.__DOM2MCP__` directly to Claude Code, Cursor, Codex, or your terminal without custom glue code:
+
+```bash
+# 1. Register as a zero-dependency stdio JSON-RPC 2.0 MCP server in Claude Code
+claude mcp add dom2mcp -- npx -y dom2mcp mcp http://localhost:3000
+
+# 2. List all registered page tools & live page context from terminal
+npx dom2mcp list http://localhost:3000
+npx dom2mcp list http://localhost:3000 --json
+
+# 3. Call a tool directly on the live page (recorded with source: "mcp-cli")
+npx dom2mcp call http://localhost:3000 add_to_cart '{"sku":"kb_75"}'
+```
+
+How `dom2mcp mcp <url>` works:
+- Connects lazily on the first `tools/list` or `tools/call` using project-installed `playwright` / `playwright-core`, or launches local Chrome / Chromium / Edge headless via zero-dependency Node CDP (`fetch` + native `WebSocket`).
+- Discovers all `window.__DOM2MCP__` tools via `getPageTools(page)` and exposes each as a top-level MCP tool alongside the built-in `dom2mcp_get_context` tool (`getPageContext(page)`).
+- Forwards `tools/call` directly into `callPageTool(page, name, args, { source: "mcp-cli" })` and returns sanitized MCP text content (`isError: true/false`).
+
+---
+
 ## Security & Sanitization Guarantees
 
 - **Tool Name Validation**: Enforces `/^[a-zA-Z0-9._-]{1,128}$/` eagerly at registration time.
@@ -177,6 +200,12 @@ test("checkout flow via dom2mcp", async ({ page }) => {
 - `useAgentContext(key, value, description?)` — Syncs live React state to `get_page_context`.
 - `<AgentGuard renderPrompt? approveLabel? rejectLabel?>` — Portaled accessible HITL dialog.
 - `<AgentXRay defaultOpen? position? pulseDurationMs?>` — Portaled inspector HUD & `[data-agent-action]` pulse.
+
+### CLI Binary (`dom2mcp`)
+- `dom2mcp mcp <url>` — Starts stdio JSON-RPC 2.0 MCP server (`initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`).
+- `dom2mcp list <url> [--json]` — Prints registered tools & `get_page_context` entries.
+- `dom2mcp call <url> <toolName> [argsJson]` — Invokes a live tool (`source: "mcp-cli"`) and prints JSON result.
+- `dom2mcp --version` / `--help` — Prints version or usage help.
 
 ### Error Codes
 `TOOL_NOT_FOUND`, `RATE_LIMIT_EXCEEDED`, `VALIDATION_ERROR`, `APPROVAL_REJECTED`, `APPROVAL_TIMEOUT`, `EXECUTION_TIMEOUT`, `EXECUTION_ERROR`, `ABORTED`, `BRIDGE_NOT_FOUND`.

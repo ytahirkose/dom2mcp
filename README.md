@@ -1,6 +1,6 @@
 # dom2mcp
 
-Turn any React or web app into a Chrome WebMCP (`document.modelContext` / `navigator.modelContext`) + universal browser AI agent interface in 1 line — zero runtime dependencies.
+Turn any React or web app into a Chrome WebMCP (`document.modelContext` / `navigator.modelContext`), local stdio MCP server (`npx dom2mcp mcp`), and universal browser AI agent interface in 1 line — zero runtime dependencies.
 
 [![npm version](https://img.shields.io/npm/v/dom2mcp?color=2563eb&label=npm)](https://www.npmjs.com/package/dom2mcp)
 [![Live Demo](https://img.shields.io/badge/demo-live-0EA5E9.svg)](https://ytahirkose.github.io/dom2mcp/)
@@ -8,12 +8,14 @@ Turn any React or web app into a Chrome WebMCP (`document.modelContext` / `navig
 [![TypeScript](https://img.shields.io/badge/TypeScript-strict-3178c6)](https://github.com/ytahirkose/dom2mcp/blob/main/tsconfig.json)
 [![MIT License](https://img.shields.io/badge/License-MIT-yellow.svg)](https://github.com/ytahirkose/dom2mcp/blob/main/LICENSE)
 
-**[Live Demo →](https://ytahirkose.github.io/dom2mcp/)** · **[Full Guide & Recipes →](https://github.com/ytahirkose/dom2mcp/blob/main/docs/GUIDE.md)**
+**[Live Demo →](https://ytahirkose.github.io/dom2mcp/)** · **[Full Guide & MCP CLI Docs →](https://github.com/ytahirkose/dom2mcp/blob/main/docs/GUIDE.md)**
 
 ## Install
 
 ```bash
 npm install dom2mcp
+# Connect Claude Code directly to any live web app via stdio MCP:
+claude mcp add dom2mcp -- npx -y dom2mcp mcp http://localhost:3000
 ```
 
 ## Quick Start
@@ -40,30 +42,30 @@ export function App() {
 
 ## Highlights
 
+- **Local Stdio MCP Bridge CLI (`npx dom2mcp`)**: Connect Claude Code / Cursor / Codex via `dom2mcp mcp <url>` (Playwright or zero-dep Chrome/Edge CDP), inspect tools with `dom2mcp list <url>`, or invoke tools via `dom2mcp call <url> <toolName>`.
 - **Chrome WebMCP 2026 + Universal Fallback**: Registers on `document.modelContext` / `navigator.modelContext` (`AbortController`, `provideContext`, `client.requestUserInteraction`) and `window.__DOM2MCP__`.
 - **Privilege-Isolated Facade**: `window.__DOM2MCP__` exposes only `{ version, listTools, callTool, getContext, detectWebMcpSupport }` — `approve`/`reject`/audit logs stay private.
 - **Universal Schema & Forms**: Validates Standard JSON Schema v1, Zod v3/v4, and JSON Schema; `<form {...formProps}>` handles `preventDefault()`, `FormData`, and WebMCP `event.agentInvoked`.
 - **HITL Guard & Sanitizer**: Portaled `<AgentGuard />` focus-trapped confirmation modal, `<AgentXRay />` inspector, and `sanitizeAgentOutput` stripping JWT/`Bearer`/`sk-`/HTML injections.
-- **React 18/19 `<StrictMode>` & Playwright**: Granular `useSyncExternalStore` selectors, SSR safety, and `dom2mcp/playwright` helpers (`getPageTools`, `callPageTool`, `getPageContext`).
 
 ---
 
 ## API Overview
 
-| Export | Package | Purpose |
+| Export / Command | Target | Purpose |
 | --- | --- | --- |
 | `<AgentProvider>`, `useAgentAction`, `useAgentContext` | `dom2mcp/react` | Register tools, forms (`toolname`/`tooldescription`), and live page context |
 | `<AgentGuard />`, `<AgentXRay />` | `dom2mcp/react` | Accessible HITL approval dialog and live audit log / target-pulse HUD |
-| `createAgentBridge`, `detectWebMcpSupport` | `dom2mcp` | Framework-agnostic WebMCP + fallback bridge (`useSyncExternalStore`) |
-| `toJsonSchema`, `validateArgs`, `sanitizeAgentOutput` | `dom2mcp` | Zod/Standard Schema adapter and prompt-injection/secret redactor |
+| `createAgentBridge`, `detectWebMcpSupport`, `sanitizeAgentOutput` | `dom2mcp` | Framework-agnostic WebMCP + fallback bridge and secret/XSS redactor |
 | `getPageTools`, `callPageTool`, `getPageContext` | `dom2mcp/playwright` | Zero-selector Playwright test & browser automation helpers |
+| `dom2mcp mcp <url>` / `list` / `call` | CLI binary | Zero-dep stdio JSON-RPC 2.0 MCP bridge over Playwright or Chrome CDP |
 
 ---
 
 ## Documentation
 
-- **[Full Guide (WebMCP Spec, Zod Recipes, shadcn Block, Playwright) →](https://github.com/ytahirkose/dom2mcp/blob/main/docs/GUIDE.md)**
-- **[Live Storefront + Browser Agent Playground →](https://ytahirkose.github.io/dom2mcp/)**
+- **[Full Guide (Local MCP CLI, WebMCP Spec, Zod Recipes, shadcn Block) →](https://github.com/ytahirkose/dom2mcp/blob/main/docs/GUIDE.md)**
+- **[Live Storefront + Browser Agent & MCP Wire Trace Demo →](https://ytahirkose.github.io/dom2mcp/)**
 - **[Changelog →](https://github.com/ytahirkose/dom2mcp/blob/main/CHANGELOG.md)**
 - **[AI Agent Context (`llms.txt`) →](https://github.com/ytahirkose/dom2mcp/blob/main/llms.txt)**
 

@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>dom2mcp v1.0.0 — Mini E-Commerce + Browser AI Agent Playground</title>
+    <title>dom2mcp v1.1.0 — Mini E-Commerce + Browser AI Agent &amp; MCP Bridge</title>
     <style>
       :root {
         --bg: #020617;
@@ -288,12 +288,88 @@
         background: var(--bg);
         margin-top: 4px;
       }
+
+      .mcp-grid {
+        max-width: 1220px;
+        margin: -96px auto 0;
+        padding: 0 24px 120px;
+        display: grid;
+        grid-template-columns: 0.9fr 1.1fr;
+        gap: 20px;
+      }
+
+      @media (max-width: 920px) {
+        .mcp-grid {
+          grid-template-columns: 1fr;
+        }
+      }
+
+      .cmd-box {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 10px 12px;
+        border-radius: 10px;
+        background: var(--bg);
+        border: 1px solid #1e293b;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 12px;
+        color: #bae6fd;
+        overflow-x: auto;
+      }
+
+      .wire-log {
+        margin-top: 10px;
+        display: grid;
+        gap: 8px;
+        max-height: 300px;
+        overflow-y: auto;
+      }
+
+      .wire-entry {
+        border: 1px solid #1e293b;
+        background: var(--bg);
+        border-radius: 10px;
+        padding: 8px 10px;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 11px;
+      }
+
+      .wire-dir {
+        font-weight: 700;
+        margin-bottom: 4px;
+        display: flex;
+        justify-content: space-between;
+        gap: 8px;
+      }
+
+      .wire-dir.req {
+        color: #38bdf8;
+      }
+
+      .wire-dir.res {
+        color: #4ade80;
+      }
+
+      .wire-dir.err {
+        color: #f87171;
+      }
+
+      .wire-entry pre {
+        margin: 0;
+        padding: 0;
+        border: 0;
+        background: transparent;
+        max-height: none;
+        font-size: 11px;
+      }
     </style>
   </head>
   <body>
     <header>
       <div class="brand">
-        <strong style="font-size: 16px">dom2mcp v1.0.0</strong>
+        <strong style="font-size: 16px">dom2mcp v1.1.0</strong>
         <span class="badge" id="transport-badge">Detecting WebMCP...</span>
       </div>
       <div class="muted">
@@ -405,6 +481,43 @@
         <pre id="agent-output">Click any simulated agent step above...</pre>
       </section>
     </main>
+
+    <section class="mcp-grid" aria-label="Local MCP CLI Bridge and JSON-RPC Trace">
+      <div class="card">
+        <h2>Local MCP Bridge (<code>npx dom2mcp mcp</code>)</h2>
+        <p class="muted" style="margin-bottom: 12px">
+          Attach Claude Code, Cursor, or Codex to any live page exposing <code>window.__DOM2MCP__</code>
+          via zero-dependency stdio JSON-RPC 2.0 (Playwright or local Chrome/Edge CDP).
+        </p>
+
+        <div class="cmd-box">
+          <code id="mcp-cmd-text">claude mcp add dom2mcp -- npx -y dom2mcp mcp http://localhost:3000</code>
+          <button type="button" id="btn-copy-mcp">Copy</button>
+        </div>
+
+        <pre style="margin-top: 12px"># Inspect tools &amp; live context from terminal
+npx dom2mcp list http://localhost:3000 --json
+
+# Invoke a live page tool via stdio/CDP bridge
+npx dom2mcp call http://localhost:3000 add_to_cart '{"sku":"kb_75"}'</pre>
+
+        <div style="display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap">
+          <button type="button" id="btn-sim-tools-list">Simulate MCP <code>tools/list</code></button>
+          <button type="button" id="btn-clear-trace">Clear Trace</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px">
+          <h2>Live MCP JSON-RPC 2.0 Wire Trace</h2>
+          <span class="badge" id="wire-count">2 packets</span>
+        </div>
+        <p class="muted">
+          Updates live as simulated agent actions run (<code>tools/list</code> → <code>tools/call</code> → sanitized response).
+        </p>
+        <div id="mcp-wire-trace" class="wire-log"></div>
+      </div>
+    </section>
 
     <!-- Accessible <AgentGuard /> Modal -->
     <div id="guard-overlay" class="guard-overlay" data-dom2mcp-guard="overlay">
@@ -563,7 +676,7 @@
           };
 
           window.__DOM2MCP__ = {
-            version: "1.0.0",
+            version: "1.1.0",
             listTools: () => getSnapshot().tools,
             callTool: (name, args) => bridge.callTool(name, args),
             getContext: () => getSnapshot().context,
@@ -584,7 +697,7 @@
           mod = await import("../dist/index.js");
         } catch {
           try {
-            mod = await import("https://esm.sh/dom2mcp@1.0.0");
+            mod = await import("https://esm.sh/dom2mcp@1.1.0");
           } catch {
             mod = createInlineFallback();
           }
@@ -788,6 +901,108 @@
         document.getElementById("agent-output").textContent = JSON.stringify(val, null, 2);
       }
 
+      let rpcSeq = 1;
+      const wirePackets = [];
+      const wireEl = document.getElementById("mcp-wire-trace");
+      const wireCountEl = document.getElementById("wire-count");
+
+      function renderWireTrace() {
+        wireCountEl.textContent = `${wirePackets.length} packet${wirePackets.length === 1 ? "" : "s"}`;
+        wireEl.replaceChildren();
+        if (wirePackets.length === 0) {
+          const empty = document.createElement("span");
+          empty.className = "muted";
+          empty.textContent = "Run any agent step or tools/list to inspect live JSON-RPC 2.0 packets.";
+          wireEl.append(empty);
+          return;
+        }
+        for (const pkt of wirePackets.slice(-12).reverse()) {
+          const card = document.createElement("div");
+          card.className = "wire-entry";
+
+          const header = document.createElement("div");
+          header.className = `wire-dir ${pkt.kind}`;
+          const label = document.createElement("span");
+          label.textContent = pkt.label;
+          const time = document.createElement("span");
+          time.className = "muted";
+          time.textContent = pkt.ts;
+          header.append(label, time);
+
+          const pre = document.createElement("pre");
+          pre.textContent = JSON.stringify(pkt.payload, null, 2);
+
+          card.append(header, pre);
+          wireEl.append(card);
+        }
+      }
+
+      function pushWirePacket(kind, label, payload) {
+        const ts = new Date().toLocaleTimeString([], { hour12: false });
+        wirePackets.push({ kind, label, payload, ts });
+        renderWireTrace();
+      }
+
+      async function runTracedToolCall(name, args) {
+        const id = rpcSeq++;
+        pushWirePacket("req", `--> tools/call (${name})`, {
+          jsonrpc: "2.0",
+          id,
+          method: "tools/call",
+          params: { name, arguments: args },
+        });
+        const res = await window.__DOM2MCP__.callTool(name, args);
+        const sanitized = sanitizeAgentOutput(res);
+        pushWirePacket(
+          sanitized.ok ? "res" : "err",
+          `<-- tools/call (${sanitized.ok ? "ok" : "error"})`,
+          {
+            jsonrpc: "2.0",
+            id,
+            result: {
+              isError: !sanitized.ok,
+              content: [
+                {
+                  type: "text",
+                  text: sanitized.ok
+                    ? JSON.stringify(sanitized.data ?? null)
+                    : `${sanitized.code ? `[${sanitized.code}] ` : ""}${sanitized.error}`,
+                },
+              ],
+            },
+          },
+        );
+        return sanitized;
+      }
+
+      function runTracedToolsList() {
+        const id = rpcSeq++;
+        pushWirePacket("req", "--> tools/list", {
+          jsonrpc: "2.0",
+          id,
+          method: "tools/list",
+        });
+        const tools = window.__DOM2MCP__.listTools().map((t) => ({
+          name: t.name,
+          description: t.description,
+          inputSchema: t.inputSchema,
+        }));
+        tools.push({
+          name: "dom2mcp_get_context",
+          description: "Reads live read-only page context exposed via window.__DOM2MCP__.getContext().",
+          inputSchema: { type: "object", properties: {} },
+        });
+        pushWirePacket("res", `<-- tools/list (${tools.length} tools)`, {
+          jsonrpc: "2.0",
+          id,
+          result: { tools },
+        });
+        return tools;
+      }
+
+      // Seed initial MCP tools/list trace on load
+      runTracedToolsList();
+
       // Wire declarative form submit with preventDefault() + WebMCP agentInvoked/respondWith
       document.getElementById("checkout-form").addEventListener("submit", (event) => {
         event.preventDefault();
@@ -820,19 +1035,37 @@
         show(await bridge.callTool("add_to_cart", { sku: "usb_dock", title: "Thunderbolt USB-C Dock", price: 89 }));
       });
 
-      // Simulated Agent actions (using unprivileged window.__DOM2MCP__)
-      document.getElementById("btn-agent-discover").addEventListener("click", () => {
+      // Simulated Agent actions (using unprivileged window.__DOM2MCP__ + MCP JSON-RPC 2.0 wire trace)
+      document.getElementById("btn-agent-discover").addEventListener("click", async () => {
+        const tools = runTracedToolsList();
+        const ctxId = rpcSeq++;
+        pushWirePacket("req", "--> tools/call (dom2mcp_get_context)", {
+          jsonrpc: "2.0",
+          id: ctxId,
+          method: "tools/call",
+          params: { name: "dom2mcp_get_context", arguments: {} },
+        });
+        const ctx = window.__DOM2MCP__.getContext();
+        pushWirePacket("res", "<-- tools/call (dom2mcp_get_context)", {
+          jsonrpc: "2.0",
+          id: ctxId,
+          result: {
+            isError: false,
+            content: [{ type: "text", text: JSON.stringify(ctx) }],
+          },
+        });
         show({
           version: window.__DOM2MCP__.version,
           support: window.__DOM2MCP__.detectWebMcpSupport(),
+          mcpToolsCount: tools.length,
           tools: window.__DOM2MCP__.listTools(),
-          context: window.__DOM2MCP__.getContext(),
+          context: ctx,
         });
       });
 
       document.getElementById("btn-agent-add-kb").addEventListener("click", async () => {
         show(
-          await window.__DOM2MCP__.callTool("add_to_cart", {
+          await runTracedToolCall("add_to_cart", {
             sku: "kb_75",
             title: "Tactile 75% Keyboard",
             price: 149,
@@ -841,18 +1074,39 @@
       });
 
       document.getElementById("btn-agent-reviews").addEventListener("click", async () => {
-        const res = await window.__DOM2MCP__.callTool("read_reviews", {});
-        // Demonstrate direct sanitizeAgentOutput() invocation alongside bridge auto-sanitization
-        show(sanitizeAgentOutput(res));
+        show(await runTracedToolCall("read_reviews", {}));
       });
 
       document.getElementById("btn-agent-checkout").addEventListener("click", async () => {
         show(
-          await window.__DOM2MCP__.callTool("submit_order", {
+          await runTracedToolCall("submit_order", {
             email: "ada@example.com",
             promo: "AGENT20",
           }),
         );
+      });
+
+      document.getElementById("btn-sim-tools-list").addEventListener("click", () => {
+        show({ mcpToolsList: runTracedToolsList() });
+      });
+
+      document.getElementById("btn-clear-trace").addEventListener("click", () => {
+        wirePackets.length = 0;
+        renderWireTrace();
+      });
+
+      document.getElementById("btn-copy-mcp").addEventListener("click", async () => {
+        const btn = document.getElementById("btn-copy-mcp");
+        const cmd = document.getElementById("mcp-cmd-text").textContent;
+        try {
+          await navigator.clipboard.writeText(cmd);
+          btn.textContent = "Copied!";
+        } catch {
+          btn.textContent = "Copy Failed";
+        }
+        window.setTimeout(() => {
+          btn.textContent = "Copy";
+        }, 1400);
       });
 
       document.getElementById("btn-agent-bypass").addEventListener("click", () => {

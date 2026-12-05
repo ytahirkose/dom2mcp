@@ -3,15 +3,16 @@ name: dom2mcp
 description: Safely expose React and web app actions/forms to Chrome WebMCP (document.modelContext / navigator.modelContext) and non-Chrome browser AI agents with schema validation, Playwright helpers, and human approval guards.
 ---
 
-# `dom2mcp` Integration Skill (v1.0.0)
+# `dom2mcp` Integration Skill (v1.1.0)
 
-Use this skill when making a React, TypeScript, or vanilla web application controllable by browser AI agents via `dom2mcp`.
+Use this skill when making a React, TypeScript, or vanilla web application controllable by browser AI agents or connecting an MCP client directly via `npx dom2mcp mcp <url>`.
 
 ## Step 1: Choose the Entrypoint
 
 - **React 18/19 app**: Import from `dom2mcp/react` (`AgentProvider`, `useAgentAction`, `useAgentContext`, `AgentGuard`, `AgentXRay`).
 - **Vanilla JS/TS or custom framework**: Import from `dom2mcp` (`createAgentBridge`, `getDefaultBridge`, `detectWebMcpSupport`).
 - **Playwright / Browser E2E Runners**: Import from `dom2mcp/playwright` (`getPageTools`, `callPageTool`, `getPageContext`).
+- **Terminal / Claude Code MCP Bridge**: Run `npx dom2mcp mcp <url>`, `npx dom2mcp list <url> [--json]`, or `npx dom2mcp call <url> <toolName> [argsJson]`.
 
 ## Step 2: Wrap the Root with `<AgentProvider>` and `<AgentGuard />`
 

@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-05
+
+### Added
+- **Zero-Dependency Local Stdio MCP CLI Bridge (`npx dom2mcp`)**:
+  - Added `src/cli.ts` compiled to `dist/cli.cjs` (`#!/usr/bin/env node`) and registered `"bin": { "dom2mcp": "dist/cli.cjs" }`.
+  - Added `dom2mcp mcp <url>` starting a zero-dependency stdio JSON-RPC 2.0 MCP server (`initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`) that connects lazily via Playwright or local Chrome/Edge CDP (`fetch` + native Node `WebSocket`), exposes every `window.__DOM2MCP__` tool at top level plus built-in `dom2mcp_get_context`, and forwards `tools/call` into `callPageTool(page, name, args, { source: "mcp-cli" })`.
+  - Added `dom2mcp list <url> [--json]`, `dom2mcp call <url> <toolName> [argsJson]`, `-v`/`--version`, `-h`/`--help`, and symlink-safe `isDirectExecution()` via `fs.realpathSync`.
+  - Exported pure testable CLI/MCP server primitives (`runCli`, `handleMcpMessage`, `createDom2McpServer`, `parseCliArgs`) and added `"mcp-cli"` to `AgentCallSource`.
+- **Interactive Demo MCP Bridge & Wire Trace (`demo/index.html`)**: Added a **Local MCP Bridge (`npx dom2mcp mcp`)** integration card (`claude mcp add dom2mcp -- npx -y dom2mcp mcp http://localhost:3000`) and a **Live MCP JSON-RPC 2.0 Wire Trace** panel updating in real time as simulated agent actions execute.
+
 ## [1.0.0] - 2026-12-05
 
 ### Added

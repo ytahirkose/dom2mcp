@@ -1,11 +1,14 @@
 {
   "name": "dom2mcp",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Make any React or web app controllable by Chrome WebMCP (document.modelContext / navigator.modelContext) and browser AI agents in 1 line — with schema validation, human approval guards, Playwright helpers, and non-Chrome fallback.",
   "type": "module",
   "main": "./dist/index.cjs",
   "module": "./dist/index.js",
   "types": "./dist/index.d.ts",
+  "bin": {
+    "dom2mcp": "dist/cli.cjs"
+  },
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",

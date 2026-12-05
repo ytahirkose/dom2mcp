@@ -1,6 +1,6 @@
-# dom2mcp v1.0.0 — Complete Reference
+# dom2mcp v1.1.0 — Complete Reference
 
-Zero-dependency TypeScript bridge connecting any React 18/19 or web application to Chrome WebMCP (`document.modelContext` / `navigator.modelContext` + declarative `<form toolname="..." tooldescription="...">`) and non-Chrome browser AI agents (`window.__DOM2MCP__` + `dom2mcp/playwright`).
+Zero-dependency TypeScript bridge connecting any React 18/19 or web application to Chrome WebMCP (`document.modelContext` / `navigator.modelContext` + declarative `<form toolname="..." tooldescription="...">`), a zero-dependency local stdio MCP CLI (`npx dom2mcp mcp <url>`), and non-Chrome browser AI agents (`window.__DOM2MCP__` + `dom2mcp/playwright`).
 
 - Live Demo: https://ytahirkose.github.io/dom2mcp/
 - Full Guide: https://github.com/ytahirkose/dom2mcp/blob/main/docs/GUIDE.md
@@ -24,6 +24,11 @@ Zero-dependency TypeScript bridge connecting any React 18/19 or web application 
   - `callPageTool(page, name, args?, options?)`
   - `getPageContext(page)`
   - `detectPageWebMcpSupport(page)`
+- CLI binary (`dom2mcp` -> `dist/cli.cjs`):
+  - `dom2mcp mcp <url>`
+  - `dom2mcp list <url> [--json]`
+  - `dom2mcp call <url> <toolName> [argsJson]`
+  - `dom2mcp --version` / `--help`
 
 ---
 
@@ -189,3 +194,17 @@ const tools = await getPageTools(page);
 const res = await callPageTool(page, "search_products", { query: "keyboard" });
 const context = await getPageContext(page);
 ```
+
+---
+
+## 8. Local Stdio MCP CLI Bridge (`npx dom2mcp`)
+
+```bash
+claude mcp add dom2mcp -- npx -y dom2mcp mcp http://localhost:3000
+npx dom2mcp list http://localhost:3000 --json
+npx dom2mcp call http://localhost:3000 search_products '{"query":"keyboard"}'
+```
+
+- Uses project-installed `playwright` / `playwright-core` if resolvable from `cwd`, falling back to local Chrome / Chromium / Edge headless over Node CDP (`fetch` + native `WebSocket`).
+- Lazily connects to `<url>` on the first `tools/list` or `tools/call`, exposes every `window.__DOM2MCP__` tool as a top-level MCP tool plus built-in `dom2mcp_get_context` (`getPageContext(page)`), and forwards `tools/call` into `callPageTool(page, name, args, { source: "mcp-cli" })`.
+- Exported programmatic helpers (`src/cli.ts`): `parseCliArgs`, `runCli`, `handleMcpMessage`, `createDom2McpServer`, `connectToPage`, `isDirectExecution`.

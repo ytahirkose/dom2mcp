@@ -1,7 +1,19 @@
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { StrictMode, useState } from "react";
 import { renderToString } from "react-dom/server";
+import {
+  createDom2McpServer,
+  handleMcpMessage,
+  isDirectExecution,
+  parseCliArgs,
+  runCli,
+} from "../cli";
 import {
   AgentBridge,
   createAgentBridge,
@@ -54,7 +66,7 @@ function clearMockModelContext(): void {
   }
 }
 
-describe("dom2mcp v1.0.0 core, security, WebMCP, Playwright & React bindings", () => {
+describe("dom2mcp v1.1.0 core, security, WebMCP, Playwright, CLI & React bindings", () => {
   beforeEach(() => {
     clearMockModelContext();
     delete window.__DOM2MCP__;
@@ -155,7 +167,7 @@ describe("dom2mcp v1.0.0 core, security, WebMCP, Playwright & React bindings", (
 
     const bridge = createAgentBridge();
     expect(window.__DOM2MCP__).toBeDefined();
-    expect(window.__DOM2MCP__?.version).toBe("1.0.0");
+    expect(window.__DOM2MCP__?.version).toBe("1.1.0");
 
     // Privilege isolation: approve, reject, pending approvals, audit log, raw bridge must NOT exist
     expect(Object.keys(window.__DOM2MCP__!).sort()).toEqual([
@@ -1727,5 +1739,256 @@ describe("dom2mcp v1.0.0 core, security, WebMCP, Playwright & React bindings", (
     expect(
       document.querySelector("input[toolparamtitle='Email']")?.getAttribute("toolparamdescription")
     ).toBe("User email address");
+  });
+
+  it("38. handleMcpMessage & createDom2McpServer expose dynamic DOM tools, dom2mcp_get_context, and forward tools/call via mcp-cli", async () => {
+    const bridge = createAgentBridge();
+    bridge.setContext("cart", { itemCount: 1, totalUsd: 149 }, "Current cart");
+    bridge.registerTool({
+      name: "add_to_cart",
+      description: "Add SKU to cart",
+      inputSchema: {
+        type: "object",
+        required: ["sku"],
+        properties: { sku: { type: "string" } },
+      },
+      handler: ({ sku }) => ({ added: sku, ok: true }),
+    });
+
+    const mockPage: PlaywrightPageLike = {
+      evaluate: async <R, Arg = unknown>(
+        fn: ((arg: Arg) => R | Promise<R>) | (() => R | Promise<R>),
+        arg?: Arg,
+      ): Promise<R> => (fn as (a?: Arg) => R | Promise<R>)(arg),
+    };
+
+    const closeSpy = vi.fn(async () => undefined);
+    const connectSpy = vi.fn(async () => ({
+      page: mockPage,
+      close: closeSpy,
+    }));
+
+    const init = await handleMcpMessage({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: { protocolVersion: "2025-03-26" },
+    });
+    expect(init?.result).toMatchObject({
+      protocolVersion: "2025-03-26",
+      serverInfo: { name: "dom2mcp", version: "1.1.0" },
+    });
+
+    expect(
+      await handleMcpMessage({
+        jsonrpc: "2.0",
+        method: "notifications/initialized",
+      }),
+    ).toBeNull();
+
+    // Stateful server lazily connects on first tools/list and reuses session on tools/call
+    const server = createDom2McpServer({
+      url: "http://localhost:3000",
+      connectPage: connectSpy,
+    });
+
+    const listRes = await server.handleMessage({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/list",
+    });
+    expect(connectSpy).toHaveBeenCalledTimes(1);
+    const listedTools = (listRes?.result as { tools: Array<{ name: string }> }).tools;
+    expect(listedTools.map((t) => t.name)).toContain("add_to_cart");
+    expect(listedTools.map((t) => t.name)).toContain("dom2mcp_get_context");
+
+    const ctxCall = await server.handleMessage({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "dom2mcp_get_context", arguments: {} },
+    });
+    expect((ctxCall?.result as { isError: boolean }).isError).toBe(false);
+    expect(
+      (ctxCall?.result as { content: Array<{ text: string }> }).content[0]?.text,
+    ).toContain("itemCount");
+
+    const toolCall = await server.handleMessage({
+      jsonrpc: "2.0",
+      id: 4,
+      method: "tools/call",
+      params: { name: "add_to_cart", arguments: { sku: "kb_75" } },
+    });
+    expect(connectSpy).toHaveBeenCalledTimes(1);
+    expect((toolCall?.result as { isError: boolean }).isError).toBe(false);
+    expect(
+      (toolCall?.result as { content: Array<{ text: string }> }).content[0]?.text,
+    ).toContain("kb_75");
+    expect(bridge.getAuditLog().at(-1)?.source).toBe("mcp-cli");
+
+    const errCall = await server.handleMessage({
+      jsonrpc: "2.0",
+      id: 5,
+      method: "tools/call",
+      params: { name: "missing_tool", arguments: {} },
+    });
+    expect((errCall?.result as { isError: boolean }).isError).toBe(true);
+    expect(
+      (errCall?.result as { content: Array<{ text: string }> }).content[0]?.text,
+    ).toContain("TOOL_NOT_FOUND");
+
+    // Stdio JSON-RPC 2.0 streaming & cleanup on stream end
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const chunks: string[] = [];
+    stdout.on("data", (chunk: Buffer) => chunks.push(chunk.toString("utf8")));
+
+    server.startStdio(stdin, stdout);
+    stdin.write('{"jsonrpc":"2.0","id":10,"method":"ping"}\n');
+    stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
+    stdin.write('{"jsonrpc":"2.0","id":11,"method":"unknown/method"}\n');
+    stdin.write("{invalid-json}\n");
+    stdin.end();
+
+    await new Promise((r) => setTimeout(r, 30));
+    const parsedLines = chunks
+      .join("")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { id: number | null; error?: { code: number } });
+    expect(parsedLines).toHaveLength(3);
+    expect(parsedLines[0]?.id).toBe(10);
+    expect(parsedLines[1]?.error?.code).toBe(-32601);
+    expect(parsedLines[2]?.error?.code).toBe(-32700);
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+
+    bridge.destroy();
+  });
+
+  it("39. runCli and parseCliArgs handle --version, --help, list, call, and validation errors offline", async () => {
+    const version = await runCli(["--version"]);
+    expect(version.exitCode).toBe(0);
+    expect(version.output.trim()).toBe("dom2mcp v1.1.0");
+
+    const help = await runCli(["--help"]);
+    expect(help.exitCode).toBe(0);
+    expect(help.output).toContain("mcp <url>");
+    expect(help.output).toContain("list <url>");
+    expect(help.output).toContain("call <url>");
+
+    expect(parseCliArgs(["mcp", "localhost:3000"])).toEqual({
+      ok: true,
+      command: "mcp",
+      url: "http://localhost:3000/",
+    });
+    expect(parseCliArgs(["call", "http://localhost:3000", "foo", "{bad"])).toMatchObject({
+      ok: false,
+    });
+
+    const bridge = createAgentBridge();
+    bridge.setContext("userRole", "admin");
+    bridge.registerTool({
+      name: "echo_msg",
+      description: "Echo message",
+      inputSchema: {
+        type: "object",
+        required: ["text"],
+        properties: { text: { type: "string" } },
+      },
+      handler: ({ text }) => ({ echoed: text }),
+    });
+
+    const mockPage: PlaywrightPageLike = {
+      evaluate: async <R, Arg = unknown>(
+        fn: ((arg: Arg) => R | Promise<R>) | (() => R | Promise<R>),
+        arg?: Arg,
+      ): Promise<R> => (fn as (a?: Arg) => R | Promise<R>)(arg),
+    };
+
+    const listHuman = await runCli(["list", "http://localhost:3000"], {
+      page: mockPage,
+    });
+    expect(listHuman.exitCode).toBe(0);
+    expect(listHuman.output).toContain("echo_msg");
+    expect(listHuman.output).toContain("userRole");
+
+    const listJson = await runCli(["list", "localhost:3000", "--json"], {
+      page: mockPage,
+    });
+    expect(listJson.exitCode).toBe(0);
+    const parsedList = JSON.parse(listJson.output) as {
+      tools: Array<{ name: string }>;
+      context: Record<string, { value: string }>;
+    };
+    expect(parsedList.tools.some((t) => t.name === "echo_msg")).toBe(true);
+    expect(parsedList.context.userRole?.value).toBe("admin");
+
+    const callOk = await runCli(
+      ["call", "http://localhost:3000", "echo_msg", '{"text":"hello"}'],
+      { page: mockPage },
+    );
+    expect(callOk.exitCode).toBe(0);
+    expect(JSON.parse(callOk.output)).toMatchObject({
+      ok: true,
+      data: { echoed: "hello" },
+    });
+    expect(bridge.getAuditLog().at(-1)?.source).toBe("mcp-cli");
+
+    const callFail = await runCli(
+      ["call", "http://localhost:3000", "nonexistent"],
+      { page: mockPage },
+    );
+    expect(callFail.exitCode).toBe(1);
+    expect(JSON.parse(callFail.output)).toMatchObject({
+      ok: false,
+      code: "TOOL_NOT_FOUND",
+    });
+
+    bridge.destroy();
+  });
+
+  it("40. detects symlink execution via fs.realpathSync and executes built dist/cli.cjs --version and stdio MCP", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dom2mcp-symlink-"));
+    try {
+      const cliTarget = path.resolve(__dirname, "../cli.ts");
+      const symlinkPath = path.join(tmpDir, "dom2mcp");
+      fs.symlinkSync(cliTarget, symlinkPath);
+
+      expect(isDirectExecution(symlinkPath, false)).toBe(true);
+      expect(isDirectExecution("/nonexistent/vitest.mjs", false)).toBe(false);
+
+      const distCli = path.resolve(__dirname, "../../dist/cli.cjs");
+      if (fs.existsSync(distCli)) {
+        const firstLine = fs.readFileSync(distCli, "utf8").split("\n")[0];
+        expect(firstLine).toBe("#!/usr/bin/env node");
+
+        const binLink = path.join(tmpDir, "dom2mcp-bin");
+        fs.symlinkSync(distCli, binLink);
+
+        const versionOut = execFileSync(process.execPath, [binLink, "--version"], {
+          encoding: "utf8",
+        });
+        expect(versionOut.trim()).toBe("dom2mcp v1.1.0");
+
+        const stdioOut = execFileSync(
+          process.execPath,
+          [binLink, "mcp", "http://localhost:3000"],
+          {
+            input:
+              '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}\n{"jsonrpc":"2.0","id":2,"method":"ping"}\n',
+            encoding: "utf8",
+          },
+        );
+        const responses = stdioOut
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line) as { id: number; result?: { serverInfo?: { version: string } } });
+        expect(responses).toHaveLength(2);
+        expect(responses[0]?.result?.serverInfo?.version).toBe("1.1.0");
+        expect(responses[1]?.id).toBe(2);
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

@@ -9,7 +9,13 @@ export type ConfirmPolicy = "never" | "destructive" | "always";
 /**
  * Origin of a tool invocation for audit logging and diagnostics.
  */
-export type AgentCallSource = "webmcp" | "bridge" | "react" | "playwright";
+export type AgentCallSource =
+  | "webmcp"
+  | "bridge"
+  | "react"
+  | "playwright"
+  | "mcp-cli"
+  | "form";
 
 /**
  * Status recorded for each tool invocation in the structured audit log.
