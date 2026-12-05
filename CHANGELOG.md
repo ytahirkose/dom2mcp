@@ -5,12 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-05
+
+### Security
+- **Privilege Isolation on `window.__DOM2MCP__`**: Removed `approve`, `reject`, `getPendingApprovals`, `getAuditLog`, and raw `bridge` from the default `window.__DOM2MCP__` global facade. `window.__DOM2MCP__` now exposes only `{ version, listTools, callTool, getContext, detectWebMcpSupport }` unless `unsafeExposeDevtools: true` is explicitly opted in.
+- **Value-Level Secret Redaction & Error Sanitization**: `sanitizeAgentOutput` now redacts leaked JWT (`eyJ...`), `Bearer ...`, `sk-...`, `ghp_...`, `github_pat_...`, `AKIA...`, and `-----BEGIN ... PRIVATE KEY-----` values, strips HTML comments (`<!--...-->`), `<noscript>`, and `<template>` blocks, avoids false positives on words like `"secretary"` and `"tokenizer"` via tokenized word matching, enforces `maxDepth`, `maxArrayLength`, and `maxTotalChars` budgets, and sanitizes thrown `err.message` strings before returning errors or writing audit logs.
+- **ReDoS & Schema Enforcement**: Capped `schema.pattern` regex length at 256 characters and fixed `additionalProperties: false` enforcement when `properties` is omitted.
+- **Consumer-Focused `AGENTS.md`**: Removed local machine path and maintainer-only build notes from `AGENTS.md`.
+
+### Added
+- **Playwright Entrypoint (`dom2mcp/playwright`)**: Exported `getPageTools(page)`, `callPageTool(page, name, args, options?)`, `getPageContext(page)`, and `detectPageWebMcpSupport(page)`.
+- **Strict React JSX Augmentations (`src/react/jsx.d.ts`)**: Augmented `FormHTMLAttributes` (`toolname`, `tooldescription`, `toolautosubmit`) and `InputHTMLAttributes` / `SelectHTMLAttributes` / `TextareaHTMLAttributes` (`toolparamdescription`, `toolparamtitle`) via `dom2mcp/react`.
+- **shadcn/ui Registry Block & Interactive Demo**: Added `registry/agent-guard.json` (shadcn v4 custom registry block) and standalone `demo/index.html` storefront + browser AI agent playground.
+- **LLM Documentation**: Expanded `llms.txt` and added `llms-full.txt`, plus package exports for `./playwright`, `./llms.txt`, and `./package.json`.
+
+### Changed
+- **Chrome WebMCP 2026 Alignment**: Checks `document.modelContext` first before falling back to `navigator.modelContext` (adding `namespace` to `WebMcpSupportInfo`), adds `AbortController` `signal` unregistration, wraps native async calls safely, supports `provideContext({ tools })` / `clearContext()` fallback, passes `client?.requestUserInteraction?.(...)` around `requestHumanApproval`, validates tool names against `/^[a-zA-Z0-9._-]{1,128}$/`, and supports `title`, `outputSchema`, `destructiveHint`, and `consequentialHint`.
+- **React 18/19 `<StrictMode>` & Compiler Compliance**: Added `AgentBridge.mount()` / `unmount()` for `<AgentProvider>` remount survival and multi-provider `window.__DOM2MCP__` ownership safety; moved ref mutations out of render in `useAgentAction` and `useAgentContext`; added `formProps.onSubmit` (`preventDefault()`, `FormData`, `toolautosubmit`, and WebMCP `event.agentInvoked` / `event.respondWith`); updated `isRunning` / `lastResult` / `lastError` reactively on external WebMCP/`window.__DOM2MCP__` invocations; used granular `useSyncExternalStore` selector for `webMcpSupported`; serialized dynamic schemas in `useEffect` deps.
+- **Universal Schema Engine**: Checks Standard JSON Schema v1 (`~standard.jsonSchema.input`) and `.toJSONSchema()` first; adds Zod conversion for `ZodUnion`/`ZodDiscriminatedUnion`, `ZodRecord`, `ZodTuple` (`prefixItems`), `ZodEffects`/`ZodPipe`/`ZodTransform`, `ZodNativeEnum`, Zod v4 `catchall: never`, and exclusive bounds (`exclusiveMinimum`/`exclusiveMaximum`).
+- **Accessible Portal UI & Target Pulse**: Portaled `<AgentGuard />` and `<AgentXRay />` to `document.body` (SSR-safe), added `useId()` + focus capture/Tab focus trap/focus restore to `<AgentGuard />`, and added `[data-agent-action="<name>"]` visual highlight pulse to `<AgentXRay />`.
+
 ## [0.1.0] - 2026-12-04
 
 ### Added
-- Core `AgentBridge` (`dom2mcp`) with native Chrome WebMCP (`navigator.modelContext`) registration and universal non-Chrome fallback registry (`window.__DOM2MCP__`, `listTools`, `callTool`).
-- Universal zero-dependency schema adapter (`toJsonSchema`, `validateArgs`) supporting JSON Schema objects, Zod v3/v4 duck-typing, and Standard Schema v1 (`~standard.validate`).
-- Output sanitizer (`sanitizeAgentOutput`) with sensitive key redaction, `<script>`/`<style>` stripping, invisible Unicode prompt-injection removal, string truncation, and circular reference safety.
-- Human-in-the-loop approval gate (`confirm: "never" | "destructive" | "always"`), timeout, `AbortSignal`, sliding-window rate limiting, live read-only page context (`setContext` / `get_page_context`), and structured audit log.
-- React 18/19 bindings (`dom2mcp/react`) with `"use client"` directive: `AgentProvider`, `useAgentBridge`, `useAgentAction`, `useAgentContext`, accessible `<AgentGuard />` modal, and `<AgentXRay />` inspector HUD.
-- Full SSR safety (`typeof window !== "undefined"`).
+- Initial release of `dom2mcp` core bridge, schema adapter, output sanitizer, HITL gate, audit log, and React bindings.

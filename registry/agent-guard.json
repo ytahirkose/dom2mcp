@@ -1,0 +1,17 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "agent-guard",
+  "type": "registry:component",
+  "title": "Agent Guard",
+  "description": "Human-in-the-loop approval dialog for destructive AI agent tool calls powered by dom2mcp and shadcn/ui AlertDialog.",
+  "dependencies": ["dom2mcp"],
+  "registryDependencies": ["alert-dialog"],
+  "files": [
+    {
+      "path": "components/agent-guard.tsx",
+      "type": "registry:component",
+      "target": "components/agent-guard.tsx",
+      "content": "\"use client\";\n\nimport { AgentGuard } from \"dom2mcp/react\";\nimport {\n  AlertDialog,\n  AlertDialogAction,\n  AlertDialogCancel,\n  AlertDialogContent,\n  AlertDialogDescription,\n  AlertDialogFooter,\n  AlertDialogHeader,\n  AlertDialogTitle\n} from \"@/components/ui/alert-dialog\";\n\nexport interface ShadcnAgentGuardProps {\n  approveLabel?: string;\n  rejectLabel?: string;\n}\n\nexport function ShadcnAgentGuard({\n  approveLabel = \"Approve\",\n  rejectLabel = \"Reject\"\n}: ShadcnAgentGuardProps) {\n  return (\n    <AgentGuard\n      approveLabel={approveLabel}\n      rejectLabel={rejectLabel}\n      renderPrompt={({ pending, formattedArgs, approve, reject }) => (\n        <AlertDialog\n          open\n          onOpenChange={(open) => {\n            if (!open) reject(\"Dismissed by user\");\n          }}\n        >\n          <AlertDialogContent>\n            <AlertDialogHeader>\n              <div className=\"flex items-center justify-between gap-2\">\n                <span\n                  className={\n                    pending.destructive\n                      ? \"inline-flex items-center rounded-full bg-destructive/15 px-2.5 py-0.5 text-xs font-semibold text-destructive\"\n                      : \"inline-flex items-center rounded-full bg-primary/15 px-2.5 py-0.5 text-xs font-semibold text-primary\"\n                  }\n                >\n                  {pending.destructive ? \"Destructive Action\" : \"Confirmation Required\"}\n                </span>\n                <span className=\"text-xs text-muted-foreground\">dom2mcp guard</span>\n              </div>\n              <AlertDialogTitle>\n                Allow agent to run <code className=\"font-mono\">{pending.toolName}</code>?\n              </AlertDialogTitle>\n              <AlertDialogDescription>{pending.description}</AlertDialogDescription>\n            </AlertDialogHeader>\n            <pre className=\"max-h-56 overflow-auto rounded-md border bg-muted p-3 text-xs\">\n              <code>{formattedArgs}</code>\n            </pre>\n            <AlertDialogFooter>\n              <AlertDialogCancel onClick={() => reject(\"Rejected by user\")}>\n                {rejectLabel}\n              </AlertDialogCancel>\n              <AlertDialogAction\n                onClick={approve}\n                className={\n                  pending.destructive\n                    ? \"bg-destructive text-destructive-foreground hover:bg-destructive/90\"\n                    : undefined\n                }\n              >\n                {approveLabel}\n              </AlertDialogAction>\n            </AlertDialogFooter>\n          </AlertDialogContent>\n        </AlertDialog>\n      )}\n    />\n  );\n}\n"
+    }
+  ]
+}

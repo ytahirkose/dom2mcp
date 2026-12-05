@@ -13,11 +13,20 @@ import type {
   ConfirmPolicy,
   FormToolAttributes,
   NativeModelContext,
+  NativeModelContextClient,
+  NativeModelContextTool,
   PendingApproval,
   RegisteredToolInfo,
   SanitizeOptions,
   WebMcpSupportInfo
 } from "../types";
+
+declare const __DOM2MCP_VERSION__: string | undefined;
+
+const DOM2MCP_VERSION =
+  typeof __DOM2MCP_VERSION__ !== "undefined" ? __DOM2MCP_VERSION__ : "0.2.0";
+
+const TOOL_NAME_RE = /^[a-zA-Z0-9._-]{1,128}$/;
 
 interface InternalToolEntry {
   token: symbol;
@@ -53,12 +62,12 @@ export interface Dom2McpWindowGlobal {
     options?: AgentCallOptions
   ) => Promise<AgentCallResult<T>>;
   getContext: () => Record<string, AgentContextEntry>;
-  getPendingApprovals: () => PendingApproval[];
-  approve: (id: string) => boolean;
-  reject: (id: string, reason?: string) => boolean;
-  getAuditLog: () => AgentAuditEntry[];
   detectWebMcpSupport: () => WebMcpSupportInfo;
-  bridge: AgentBridge;
+  getPendingApprovals?: () => PendingApproval[];
+  approve?: (id: string) => boolean;
+  reject?: (id: string, reason?: string) => boolean;
+  getAuditLog?: () => AgentAuditEntry[];
+  bridge?: AgentBridge;
 }
 
 declare global {
@@ -72,6 +81,9 @@ const DEFAULT_MAX_AUDIT_ENTRIES = 200;
 const DEFAULT_CONTEXT_TOOL_NAME = "get_page_context";
 const RATE_WINDOW_MS = 60_000;
 
+const mountedGlobalBridges = new Set<AgentBridge>();
+const globalBindingOwners = new WeakMap<Dom2McpWindowGlobal, AgentBridge>();
+
 let idCounter = 0;
 function nextId(prefix: string): string {
   idCounter += 1;
@@ -81,19 +93,44 @@ function nextId(prefix: string): string {
   return `${prefix}_${Date.now().toString(36)}_${idCounter.toString(36)}`;
 }
 
-function getNativeModelContext(): NativeModelContext | undefined {
-  if (typeof window === "undefined" || typeof navigator === "undefined") {
-    return undefined;
+function getNativeModelContextInfo(): {
+  mc: NativeModelContext | undefined;
+  namespace: "document" | "navigator" | null;
+} {
+  if (typeof window === "undefined") {
+    return { mc: undefined, namespace: null };
   }
-  const nav = navigator as Navigator & { modelContext?: NativeModelContext };
-  if (nav.modelContext && typeof nav.modelContext === "object") {
-    return nav.modelContext;
+
+  if (typeof document !== "undefined") {
+    const doc = document as Document & { modelContext?: NativeModelContext };
+    if (doc.modelContext && typeof doc.modelContext === "object") {
+      return { mc: doc.modelContext, namespace: "document" };
+    }
   }
-  return undefined;
+
+  if (typeof navigator !== "undefined") {
+    const nav = navigator as Navigator & { modelContext?: NativeModelContext };
+    if (nav.modelContext && typeof nav.modelContext === "object") {
+      return { mc: nav.modelContext, namespace: "navigator" };
+    }
+  }
+
+  return { mc: undefined, namespace: null };
+}
+
+function safeCallNative(fn: () => unknown): void {
+  try {
+    Promise.resolve(fn()).catch(() => {
+      // Never allow async native WebMCP rejections to leak unhandled
+    });
+  } catch {
+    // Never allow synchronous experimental browser API errors to break fallback registration
+  }
 }
 
 /**
- * Inspects the runtime environment for native Chrome WebMCP (`navigator.modelContext`) support.
+ * Inspects the runtime environment for native Chrome WebMCP
+ * (`document.modelContext` first, falling back to `navigator.modelContext`).
  * Safe to call during SSR (`typeof window === "undefined"`).
  */
 export function detectWebMcpSupport(): WebMcpSupportInfo {
@@ -101,7 +138,9 @@ export function detectWebMcpSupport(): WebMcpSupportInfo {
     return {
       supported: false,
       environment: "ssr",
+      namespace: null,
       hasNavigator: false,
+      hasDocument: false,
       hasModelContext: false,
       hasRegisterTool: false,
       hasUnregisterTool: false,
@@ -110,16 +149,19 @@ export function detectWebMcpSupport(): WebMcpSupportInfo {
   }
 
   const hasNavigator = typeof navigator !== "undefined";
-  const mc = getNativeModelContext();
+  const hasDocument = typeof document !== "undefined";
+  const { mc, namespace } = getNativeModelContextInfo();
   const hasModelContext = Boolean(mc);
   const hasRegisterTool = typeof mc?.registerTool === "function";
   const hasUnregisterTool = typeof mc?.unregisterTool === "function";
   const hasProvideContext = typeof mc?.provideContext === "function";
 
   return {
-    supported: hasModelContext && hasRegisterTool,
+    supported: hasModelContext && (hasRegisterTool || hasProvideContext),
     environment: "browser",
+    namespace,
     hasNavigator,
+    hasDocument,
     hasModelContext,
     hasRegisterTool,
     hasUnregisterTool,
@@ -148,7 +190,13 @@ export class AgentBridge {
   private readonly options: Required<
     Pick<
       AgentBridgeOptions,
-      "defaultConfirm" | "approvalTimeoutMs" | "maxAuditEntries" | "exposeGlobal" | "contextToolName"
+      | "defaultConfirm"
+      | "approvalTimeoutMs"
+      | "maxAuditEntries"
+      | "exposeGlobal"
+      | "unsafeExposeDevtools"
+      | "autoMount"
+      | "contextToolName"
     >
   > &
     Pick<AgentBridgeOptions, "defaultMaxCallsPerMinute" | "sanitize">;
@@ -158,44 +206,195 @@ export class AgentBridge {
   private readonly pendingApprovals = new Map<string, InternalPendingEntry>();
   private readonly callTimestamps = new Map<string, number[]>();
   private readonly listeners = new Set<() => void>();
+  private readonly toolResultListeners = new Map<
+    string,
+    Set<(result: AgentCallResult<unknown>) => void>
+  >();
+  private readonly toolStartListeners = new Set<(toolName: string) => void>();
+  private readonly nativeAbortControllers = new Map<string, AbortController>();
+  private readonly nativeRegisteredTools = new Set<string>();
   private auditLog: AgentAuditEntry[] = [];
   private snapshot: AgentBridgeSnapshot;
   private globalBinding: Dom2McpWindowGlobal | null = null;
   private contextToolRegistered = false;
+  private mounted = false;
 
   constructor(options: AgentBridgeOptions = {}) {
+    const contextToolName = options.contextToolName ?? DEFAULT_CONTEXT_TOOL_NAME;
+    if (!TOOL_NAME_RE.test(contextToolName)) {
+      throw new Error(
+        `dom2mcp: contextToolName "${contextToolName}" must match /^[a-zA-Z0-9._-]{1,128}$/`
+      );
+    }
+
     this.options = {
       defaultConfirm: options.defaultConfirm ?? "destructive",
       approvalTimeoutMs: options.approvalTimeoutMs ?? DEFAULT_APPROVAL_TIMEOUT_MS,
       maxAuditEntries: options.maxAuditEntries ?? DEFAULT_MAX_AUDIT_ENTRIES,
       exposeGlobal: options.exposeGlobal ?? true,
-      contextToolName: options.contextToolName ?? DEFAULT_CONTEXT_TOOL_NAME,
+      unsafeExposeDevtools: options.unsafeExposeDevtools ?? false,
+      autoMount: options.autoMount ?? true,
+      contextToolName,
       defaultMaxCallsPerMinute: options.defaultMaxCallsPerMinute,
       sanitize: options.sanitize ?? true
     };
 
     this.snapshot = this.buildSnapshot();
 
-    if (this.options.exposeGlobal && typeof window !== "undefined") {
-      this.attachGlobal();
+    if (this.options.autoMount) {
+      this.mount();
     }
   }
 
-  private attachGlobal(): void {
+  /**
+   * Attaches `window.__DOM2MCP__` (respecting existing owners and privilege isolation)
+   * and ensures registered tools are synced to native WebMCP `modelContext`.
+   * Safe to call repeatedly across React `<StrictMode>` remounts.
+   */
+  mount(): void {
+    this.mounted = true;
+
+    if (this.options.exposeGlobal && typeof window !== "undefined") {
+      this.attachGlobal();
+    }
+
+    const { mc } = getNativeModelContextInfo();
+    if (mc) {
+      if (typeof mc.registerTool === "function") {
+        for (const entry of this.tools.values()) {
+          if (!this.nativeRegisteredTools.has(entry.info.name)) {
+            this.registerNativeTool(entry.info);
+          }
+        }
+      } else if (typeof mc.provideContext === "function" && this.tools.size > 0) {
+        this.syncNativeProvideContext(mc);
+      }
+    }
+
+    this.notify();
+  }
+
+  /**
+   * Detaches `window.__DOM2MCP__` (if this bridge owns it), cancels pending
+   * approvals, and removes native `modelContext` registrations without wiping
+   * tool definitions so a subsequent `mount()` (e.g. React `<StrictMode>`) restores cleanly.
+   */
+  unmount(): void {
+    this.mounted = false;
+
+    for (const [id, pending] of this.pendingApprovals.entries()) {
+      this.pendingApprovals.delete(id);
+      pending.cleanup();
+      pending.reject(
+        new BridgeControlError("BRIDGE_UNMOUNTED", "aborted", "AgentBridge was unmounted")
+      );
+    }
+
+    const { mc } = getNativeModelContextInfo();
+    const hasProvideOnly =
+      Boolean(mc) &&
+      typeof mc?.registerTool !== "function" &&
+      typeof mc?.provideContext === "function";
+
+    for (const name of Array.from(this.tools.keys())) {
+      this.unregisterNativeTool(name, false);
+    }
+
+    if (hasProvideOnly && mc) {
+      if (typeof mc.clearContext === "function") {
+        safeCallNative(() => mc.clearContext?.());
+      } else {
+        safeCallNative(() => mc.provideContext?.({ tools: [] }));
+      }
+    }
+
+    this.detachGlobal();
+    this.notify();
+  }
+
+  private createGlobalBinding(): Dom2McpWindowGlobal {
     const binding: Dom2McpWindowGlobal = {
-      version: "0.1.0",
+      version: DOM2MCP_VERSION,
       listTools: () => this.listTools(),
       callTool: (name, args, opts) => this.callTool(name, args, opts),
       getContext: () => this.getContext(),
-      getPendingApprovals: () => this.getPendingApprovals(),
-      approve: (id) => this.approve(id),
-      reject: (id, reason) => this.reject(id, reason),
-      getAuditLog: () => this.getAuditLog(),
-      detectWebMcpSupport: () => detectWebMcpSupport(),
-      bridge: this
+      detectWebMcpSupport: () => detectWebMcpSupport()
     };
-    this.globalBinding = binding;
-    window.__DOM2MCP__ = binding;
+
+    if (this.options.unsafeExposeDevtools) {
+      binding.getPendingApprovals = () => this.getPendingApprovals();
+      binding.approve = (id) => this.approve(id);
+      binding.reject = (id, reason) => this.reject(id, reason);
+      binding.getAuditLog = () => this.getAuditLog();
+      binding.bridge = this;
+    }
+
+    return binding;
+  }
+
+  private attachGlobal(): void {
+    if (typeof window === "undefined" || !this.options.exposeGlobal) return;
+
+    if (!this.globalBinding) {
+      this.globalBinding = this.createGlobalBinding();
+      globalBindingOwners.set(this.globalBinding, this);
+    }
+
+    const existing = window.__DOM2MCP__;
+    if (existing === undefined) {
+      // Clear any stale entries from bridges whose global binding was externally deleted
+      for (const candidate of Array.from(mountedGlobalBridges)) {
+        if (candidate !== this) {
+          mountedGlobalBridges.delete(candidate);
+        }
+      }
+      mountedGlobalBridges.add(this);
+      window.__DOM2MCP__ = this.globalBinding;
+      return;
+    }
+
+    if (existing === this.globalBinding) {
+      mountedGlobalBridges.add(this);
+      return;
+    }
+
+    const existingOwner = globalBindingOwners.get(existing);
+    if (existingOwner && existingOwner !== this) {
+      mountedGlobalBridges.add(this);
+      if (typeof console !== "undefined" && typeof console.warn === "function") {
+        console.warn(
+          "[dom2mcp] window.__DOM2MCP__ is already owned by an active AgentBridge. Skipping overwrite to prevent clobbering active tools; pass exposeGlobal: false for secondary providers."
+        );
+      }
+      return;
+    }
+
+    // External non-dom2mcp object present on window.__DOM2MCP__
+    mountedGlobalBridges.add(this);
+    if (typeof console !== "undefined" && typeof console.warn === "function") {
+      console.warn(
+        "[dom2mcp] window.__DOM2MCP__ is already defined externally. Skipping overwrite."
+      );
+    }
+  }
+
+  private detachGlobal(): void {
+    mountedGlobalBridges.delete(this);
+
+    if (
+      typeof window !== "undefined" &&
+      this.globalBinding &&
+      window.__DOM2MCP__ === this.globalBinding
+    ) {
+      delete window.__DOM2MCP__;
+
+      for (const candidate of mountedGlobalBridges) {
+        if (candidate !== this && candidate.mounted && candidate.options.exposeGlobal) {
+          candidate.attachGlobal();
+          break;
+        }
+      }
+    }
   }
 
   private buildSnapshot(): AgentBridgeSnapshot {
@@ -240,7 +439,55 @@ export class AgentBridge {
   };
 
   /**
-   * Registers a tool on both native Chrome WebMCP (`navigator.modelContext.registerTool`)
+   * Subscribes to finalized execution results for a single tool name without
+   * triggering re-renders on unrelated tools or audit log entries.
+   */
+  subscribeToolResult(
+    name: string,
+    listener: (result: AgentCallResult<unknown>) => void
+  ): () => void {
+    let set = this.toolResultListeners.get(name);
+    if (!set) {
+      set = new Set();
+      this.toolResultListeners.set(name, set);
+    }
+    set.add(listener);
+    return () => {
+      const existing = this.toolResultListeners.get(name);
+      if (!existing) return;
+      existing.delete(listener);
+      if (existing.size === 0) {
+        this.toolResultListeners.delete(name);
+      }
+    };
+  }
+
+  /**
+   * Subscribes to tool execution start events (used by `<AgentXRay />` DOM target pulse).
+   */
+  subscribeToolStart(listener: (toolName: string) => void): () => void {
+    this.toolStartListeners.add(listener);
+    return () => {
+      this.toolStartListeners.delete(listener);
+    };
+  }
+
+  private emitToolStart(toolName: string): void {
+    for (const listener of this.toolStartListeners) {
+      listener(toolName);
+    }
+  }
+
+  private emitToolResult(toolName: string, result: AgentCallResult<unknown>): void {
+    const set = this.toolResultListeners.get(toolName);
+    if (!set) return;
+    for (const listener of set) {
+      listener(result);
+    }
+  }
+
+  /**
+   * Registers a tool on both native Chrome WebMCP (`document.modelContext` / `navigator.modelContext`)
    * and the universal fallback registry. Returns an idempotent `unregister()` cleanup function.
    */
   registerTool<TArgs = Record<string, unknown>, TResult = unknown>(
@@ -249,27 +496,42 @@ export class AgentBridge {
     if (!definition.name || typeof definition.name !== "string") {
       throw new Error("dom2mcp: tool name must be a non-empty string");
     }
+    if (!TOOL_NAME_RE.test(definition.name)) {
+      throw new Error(
+        `dom2mcp: tool name "${definition.name}" must match /^[a-zA-Z0-9._-]{1,128}$/`
+      );
+    }
     if (typeof definition.handler !== "function") {
       throw new Error(`dom2mcp: tool "${definition.name}" requires a handler function`);
     }
 
     if (this.tools.has(definition.name)) {
-      this.unregisterNativeTool(definition.name);
+      this.unregisterNativeTool(definition.name, false);
     }
 
     const token = Symbol(definition.name);
     const inputSchema = toJsonSchema(definition.inputSchema);
+    const outputSchema = definition.outputSchema
+      ? toJsonSchema(definition.outputSchema)
+      : undefined;
     const confirm: ConfirmPolicy = definition.confirm ?? this.options.defaultConfirm;
     const destructive = Boolean(definition.destructive);
     const readOnlyHint = Boolean(definition.readOnlyHint);
+    const consequentialHint =
+      definition.consequentialHint !== undefined
+        ? Boolean(definition.consequentialHint)
+        : destructive || confirm === "always";
 
     const info: RegisteredToolInfo = {
       name: definition.name,
+      ...(definition.title !== undefined ? { title: definition.title } : {}),
       description: definition.description,
       inputSchema,
+      ...(outputSchema !== undefined ? { outputSchema } : {}),
       confirm,
       destructive,
       readOnlyHint,
+      consequentialHint,
       maxCallsPerMinute: definition.maxCallsPerMinute ?? this.options.defaultMaxCallsPerMinute,
       timeoutMs: definition.timeoutMs
     };
@@ -292,54 +554,117 @@ export class AgentBridge {
     };
   }
 
-  private registerNativeTool(info: RegisteredToolInfo): void {
-    const mc = getNativeModelContext();
-    if (!mc || typeof mc.registerTool !== "function") return;
-
-    try {
-      mc.registerTool({
-        name: info.name,
-        description: info.description,
-        inputSchema: info.inputSchema,
-        annotations: {
-          readOnlyHint: info.readOnlyHint
-        },
-        execute: async (args: Record<string, unknown>) => {
-          const result = await this.callTool(info.name, args, { source: "webmcp" });
-          if (!result.ok) {
-            throw new Error(result.error ?? "Tool execution failed");
-          }
-          const text =
-            typeof result.data === "string"
-              ? result.data
-              : JSON.stringify(result.data ?? null);
-          return {
-            content: [{ type: "text", text }]
-          };
+  private buildNativeTool(info: RegisteredToolInfo): NativeModelContextTool {
+    const tool: NativeModelContextTool = {
+      name: info.name,
+      description: info.description,
+      inputSchema: info.inputSchema,
+      annotations: {
+        readOnlyHint: info.readOnlyHint,
+        destructiveHint: info.destructive,
+        consequentialHint: info.consequentialHint
+      },
+      execute: async (args: Record<string, unknown>, client?: NativeModelContextClient) => {
+        const result = await this.callTool(info.name, args, {
+          source: "webmcp",
+          client
+        });
+        if (!result.ok) {
+          throw new Error(result.error ?? "Tool execution failed");
         }
-      });
-    } catch {
-      // Never allow experimental browser API errors to break fallback registration.
+        const text =
+          typeof result.data === "string"
+            ? result.data
+            : JSON.stringify(result.data ?? null);
+        return {
+          content: [{ type: "text", text }]
+        };
+      }
+    };
+
+    if (info.title !== undefined) {
+      tool.title = info.title;
+    }
+    if (info.outputSchema !== undefined) {
+      tool.outputSchema = info.outputSchema;
+    }
+
+    return tool;
+  }
+
+  private syncNativeProvideContext(mc: NativeModelContext): void {
+    if (typeof mc.provideContext !== "function") return;
+    const tools = Array.from(this.tools.values(), (entry) =>
+      this.buildNativeTool(entry.info)
+    );
+    safeCallNative(() => mc.provideContext?.({ tools }));
+  }
+
+  private registerNativeTool(info: RegisteredToolInfo): void {
+    const { mc } = getNativeModelContextInfo();
+    if (!mc) return;
+
+    if (typeof mc.registerTool === "function") {
+      const prevController = this.nativeAbortControllers.get(info.name);
+      if (prevController) {
+        prevController.abort();
+        this.nativeAbortControllers.delete(info.name);
+      }
+
+      const controller =
+        typeof AbortController !== "undefined" ? new AbortController() : undefined;
+      if (controller) {
+        this.nativeAbortControllers.set(info.name, controller);
+      }
+
+      const nativeTool = this.buildNativeTool(info);
+      this.nativeRegisteredTools.add(info.name);
+      safeCallNative(() =>
+        controller
+          ? mc.registerTool?.(nativeTool, { signal: controller.signal })
+          : mc.registerTool?.(nativeTool)
+      );
+      return;
+    }
+
+    if (typeof mc.provideContext === "function") {
+      this.nativeRegisteredTools.add(info.name);
+      this.syncNativeProvideContext(mc);
     }
   }
 
-  private unregisterNativeTool(name: string): void {
-    const mc = getNativeModelContext();
-    if (!mc || typeof mc.unregisterTool !== "function") return;
-    try {
-      mc.unregisterTool(name);
-    } catch {
-      // Ignore native teardown failures
+  private unregisterNativeTool(name: string, syncProvide = true): void {
+    this.nativeRegisteredTools.delete(name);
+    const controller = this.nativeAbortControllers.get(name);
+    if (controller) {
+      this.nativeAbortControllers.delete(name);
+      controller.abort();
+    }
+
+    const { mc } = getNativeModelContextInfo();
+    if (!mc) return;
+
+    if (typeof mc.unregisterTool === "function") {
+      safeCallNative(() => mc.unregisterTool?.(name));
+      return;
+    }
+
+    if (syncProvide && typeof mc.provideContext === "function" && typeof mc.registerTool !== "function") {
+      if (this.tools.size === 0 && typeof mc.clearContext === "function") {
+        safeCallNative(() => mc.clearContext?.());
+      } else {
+        this.syncNativeProvideContext(mc);
+      }
     }
   }
 
   /**
-   * Unregisters a tool from both the fallback registry and `navigator.modelContext`.
+   * Unregisters a tool from both the fallback registry and native WebMCP `modelContext`.
    */
   unregisterTool(name: string): void {
     if (!this.tools.has(name)) return;
     this.tools.delete(name);
-    this.unregisterNativeTool(name);
+    this.unregisterNativeTool(name, true);
     this.notify();
   }
 
@@ -352,8 +677,8 @@ export class AgentBridge {
 
   /**
    * Executes a registered tool with rate limiting, schema validation,
-   * optional human confirmation, timeout/abort handling, output sanitization,
-   * and structured audit logging.
+   * optional human confirmation (integrating `client.requestUserInteraction` when available),
+   * timeout/abort handling, output/error sanitization, and structured audit logging.
    */
   async callTool<T = unknown>(
     name: string,
@@ -363,37 +688,44 @@ export class AgentBridge {
     const startedAt = Date.now();
     const auditId = nextId("call");
     const source: AgentCallSource = callOpts.source ?? "bridge";
+    const entry = this.tools.get(name);
+    const sanitizeOpts = resolveSanitizeOptions(
+      entry?.definition.sanitizeOutput,
+      this.options.sanitize
+    );
 
     const fail = (
       status: AgentAuditStatus,
       code: string,
-      message: string,
+      rawMessage: string,
       argsForLog: unknown = rawArgs,
       approvedBy?: "auto" | "human"
     ): AgentCallResult<T> => {
       const durationMs = Date.now() - startedAt;
+      const safeMessage = this.sanitizeErrorMessage(rawMessage, sanitizeOpts);
       this.recordAudit({
         id: auditId,
         toolName: name,
         status,
         code,
         args: this.sanitizeForLog(argsForLog),
-        error: message,
+        error: safeMessage,
         durationMs,
         timestamp: startedAt,
         approvedBy,
         source
       });
-      return {
+      const result: AgentCallResult<T> = {
         ok: false,
-        error: message,
+        error: safeMessage,
         code,
         auditId,
         durationMs
       };
+      this.emitToolResult(name, result as AgentCallResult<unknown>);
+      return result;
     };
 
-    const entry = this.tools.get(name);
     if (!entry) {
       return fail("error", "TOOL_NOT_FOUND", `Tool "${name}" is not registered`);
     }
@@ -433,7 +765,17 @@ export class AgentBridge {
     let approvedBy: "auto" | "human" = "auto";
     if (needsConfirm) {
       try {
-        await this.requestHumanApproval(entry.info, validatedArgs, callOpts.signal);
+        const runApproval = (): Promise<boolean> =>
+          this.requestHumanApproval(entry.info, validatedArgs, callOpts.signal);
+
+        const approved =
+          callOpts.client && typeof callOpts.client.requestUserInteraction === "function"
+            ? await callOpts.client.requestUserInteraction(runApproval)
+            : await runApproval();
+
+        if (approved === false) {
+          throw new BridgeControlError("APPROVAL_REJECTED", "rejected", "Rejected by user");
+        }
         approvedBy = "human";
       } catch (err) {
         if (err instanceof BridgeControlError) {
@@ -443,6 +785,8 @@ export class AgentBridge {
         return fail("rejected", "APPROVAL_REJECTED", msg, validatedArgs);
       }
     }
+
+    this.emitToolStart(name);
 
     const timeoutMs = callOpts.timeoutMs ?? entry.info.timeoutMs;
     try {
@@ -457,10 +801,6 @@ export class AgentBridge {
         callOpts.signal
       );
 
-      const sanitizeOpts = resolveSanitizeOptions(
-        entry.definition.sanitizeOutput,
-        this.options.sanitize
-      );
       const finalData = sanitizeOpts
         ? sanitizeAgentOutput(rawResult, sanitizeOpts)
         : rawResult;
@@ -478,12 +818,14 @@ export class AgentBridge {
         source
       });
 
-      return {
+      const result: AgentCallResult<T> = {
         ok: true,
         data: finalData as T,
         auditId,
         durationMs
       };
+      this.emitToolResult(name, result as AgentCallResult<unknown>);
+      return result;
     } catch (err) {
       if (err instanceof BridgeControlError) {
         return fail(err.auditStatus, err.code, err.message, validatedArgs, approvedBy);
@@ -496,6 +838,15 @@ export class AgentBridge {
   private sanitizeForLog(value: unknown): unknown {
     const opts = resolveSanitizeOptions(undefined, this.options.sanitize);
     return opts ? sanitizeAgentOutput(value, opts) : value;
+  }
+
+  private sanitizeErrorMessage(
+    message: string,
+    opts: SanitizeOptions | null
+  ): string {
+    if (!opts) return message;
+    const sanitized = sanitizeAgentOutput(message, opts);
+    return typeof sanitized === "string" ? sanitized : String(sanitized);
   }
 
   private requestHumanApproval(
@@ -785,42 +1136,31 @@ export class AgentBridge {
    * Generates declarative Chrome WebMCP `<form>` attributes alongside a universal
    * `data-agent-action` fallback attribute.
    */
-  getFormAttributes(name: string, description: string): FormToolAttributes {
+  getFormAttributes(
+    name: string,
+    description: string,
+    options?: { toolautosubmit?: boolean }
+  ): FormToolAttributes {
     return {
       toolname: name,
       tooldescription: description,
+      ...(options?.toolautosubmit ? { toolautosubmit: "" as const } : {}),
       "data-agent-action": name
     };
   }
 
   /**
-   * Unregisters all tools, rejects pending approvals, and detaches `window.__DOM2MCP__`.
+   * Unmounts native/global hooks, clears all tools/contexts/rate-limit buckets,
+   * and rejects pending approvals.
    */
   destroy(): void {
-    for (const [id, pending] of this.pendingApprovals.entries()) {
-      this.pendingApprovals.delete(id);
-      pending.cleanup();
-      pending.reject(
-        new BridgeControlError("BRIDGE_DESTROYED", "aborted", "AgentBridge was destroyed")
-      );
-    }
-
-    for (const name of Array.from(this.tools.keys())) {
-      this.unregisterNativeTool(name);
-    }
+    this.unmount();
     this.tools.clear();
     this.contexts.clear();
     this.callTimestamps.clear();
+    this.toolResultListeners.clear();
+    this.toolStartListeners.clear();
     this.contextToolRegistered = false;
-
-    if (
-      typeof window !== "undefined" &&
-      this.globalBinding &&
-      window.__DOM2MCP__ === this.globalBinding
-    ) {
-      delete window.__DOM2MCP__;
-    }
-
     this.notify();
   }
 }

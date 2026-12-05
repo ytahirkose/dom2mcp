@@ -1,4 +1,11 @@
-import { useState, useSyncExternalStore, type CSSProperties } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type CSSProperties
+} from "react";
+import { createPortal } from "react-dom";
 import { SSR_BRIDGE_SNAPSHOT, useAgentBridge } from "./context";
 
 export type AgentXRayPosition =
@@ -10,9 +17,20 @@ export type AgentXRayPosition =
 export interface AgentXRayProps {
   defaultOpen?: boolean;
   position?: AgentXRayPosition;
+  /** Duration in ms for the `[data-agent-action="<name>"]` target highlight pulse. */
+  pulseDurationMs?: number;
+}
+
+interface SavedElementStyles {
+  outline: string;
+  boxShadow: string;
+  transition: string;
+  prevPulseAttr: string | null;
+  timer: ReturnType<typeof setTimeout>;
 }
 
 const getServerSnapshot = () => SSR_BRIDGE_SNAPSHOT;
+const DEFAULT_PULSE_DURATION_MS = 650;
 
 function getCornerStyle(position: AgentXRayPosition): CSSProperties {
   const base: CSSProperties = {
@@ -35,12 +53,15 @@ function getCornerStyle(position: AgentXRayPosition): CSSProperties {
 }
 
 /**
- * Toggleable developer HUD inspecting native WebMCP vs fallback status,
- * registered tools, quick test invocations, and the live audit log.
+ * Toggleable developer HUD portaled to `document.body` (SSR-safe) inspecting
+ * native WebMCP (`document.modelContext` / `navigator.modelContext`) vs fallback
+ * status, registered tools, quick test invocations, live audit log, and visual
+ * highlight pulse on `[data-agent-action="<name>"]` when a tool executes.
  */
 export function AgentXRay({
   defaultOpen = false,
-  position = "bottom-right"
+  position = "bottom-right",
+  pulseDurationMs = DEFAULT_PULSE_DURATION_MS
 }: AgentXRayProps) {
   const bridge = useAgentBridge();
   const snapshot = useSyncExternalStore(
@@ -49,9 +70,91 @@ export function AgentXRay({
     getServerSnapshot
   );
 
+  const [isClient, setIsClient] = useState(false);
   const [isOpen, setIsOpen] = useState(defaultOpen);
   const [argsByTool, setArgsByTool] = useState<Record<string, string>>({});
   const [lastInvokeMessage, setLastInvokeMessage] = useState<string | null>(null);
+  const activePulsesRef = useRef(new Map<HTMLElement, SavedElementStyles>());
+
+  useEffect(() => {
+    setIsClient(true);
+  }, []);
+
+  useEffect(() => {
+    const activePulses = activePulsesRef.current;
+
+    const restoreElement = (el: HTMLElement, saved: SavedElementStyles): void => {
+      el.style.outline = saved.outline;
+      el.style.boxShadow = saved.boxShadow;
+      el.style.transition = saved.transition;
+      if (saved.prevPulseAttr === null) {
+        el.removeAttribute("data-dom2mcp-pulse");
+      } else {
+        el.setAttribute("data-dom2mcp-pulse", saved.prevPulseAttr);
+      }
+    };
+
+    const pulseTargets = (toolName: string): void => {
+      if (typeof document === "undefined" || pulseDurationMs <= 0) return;
+
+      const candidates = document.querySelectorAll("[data-agent-action]");
+      for (const node of candidates) {
+        if (
+          !(node instanceof HTMLElement) ||
+          node.getAttribute("data-agent-action") !== toolName
+        ) {
+          continue;
+        }
+
+        const existing = activePulses.get(node);
+        if (existing) {
+          clearTimeout(existing.timer);
+        }
+
+        const baseOutline = existing ? existing.outline : node.style.outline;
+        const baseBoxShadow = existing ? existing.boxShadow : node.style.boxShadow;
+        const baseTransition = existing ? existing.transition : node.style.transition;
+        const prevPulseAttr = existing
+          ? existing.prevPulseAttr
+          : node.getAttribute("data-dom2mcp-pulse");
+
+        node.setAttribute("data-dom2mcp-pulse", "active");
+        node.style.transition = "box-shadow 250ms ease, outline 250ms ease";
+        node.style.outline = "2px solid #38bdf8";
+        node.style.boxShadow = "0 0 0 4px rgba(56, 189, 248, 0.35)";
+
+        const timer = setTimeout(() => {
+          const current = activePulses.get(node);
+          if (current) {
+            activePulses.delete(node);
+            restoreElement(node, current);
+          }
+        }, pulseDurationMs);
+
+        activePulses.set(node, {
+          outline: baseOutline,
+          boxShadow: baseBoxShadow,
+          transition: baseTransition,
+          prevPulseAttr,
+          timer
+        });
+      }
+    };
+
+    const unsubscribe =
+      typeof bridge.subscribeToolStart === "function"
+        ? bridge.subscribeToolStart(pulseTargets)
+        : undefined;
+
+    return () => {
+      unsubscribe?.();
+      for (const [el, saved] of activePulses.entries()) {
+        clearTimeout(saved.timer);
+        restoreElement(el, saved);
+      }
+      activePulses.clear();
+    };
+  }, [bridge, pulseDurationMs]);
 
   const handleQuickInvoke = async (toolName: string): Promise<void> => {
     const raw = argsByTool[toolName] ?? "{}";
@@ -75,8 +178,13 @@ export function AgentXRay({
 
   const containerStyle = getCornerStyle(position);
   const recentAudit = snapshot.auditLog.slice(-10).reverse();
+  const activeNamespaceLabel = snapshot.webMcp.supported
+    ? snapshot.webMcp.namespace === "document"
+      ? "document.modelContext active"
+      : "navigator.modelContext active"
+    : "window.__DOM2MCP__ active";
 
-  return (
+  const content = (
     <div style={containerStyle} data-dom2mcp-xray="container">
       <button
         type="button"
@@ -144,9 +252,7 @@ export function AgentXRay({
           >
             <strong>dom2mcp Inspector</strong>
             <span style={{ color: snapshot.webMcp.supported ? "#4ade80" : "#38bdf8" }}>
-              {snapshot.webMcp.supported
-                ? "navigator.modelContext active"
-                : "window.__DOM2MCP__ active"}
+              {activeNamespaceLabel}
             </span>
           </div>
 
@@ -315,4 +421,10 @@ export function AgentXRay({
       )}
     </div>
   );
+
+  if (isClient && typeof document !== "undefined" && document.body) {
+    return createPortal(content, document.body);
+  }
+
+  return content;
 }

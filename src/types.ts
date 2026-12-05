@@ -9,7 +9,7 @@ export type ConfirmPolicy = "never" | "destructive" | "always";
 /**
  * Origin of a tool invocation for audit logging and diagnostics.
  */
-export type AgentCallSource = "webmcp" | "bridge" | "react";
+export type AgentCallSource = "webmcp" | "bridge" | "react" | "playwright";
 
 /**
  * Status recorded for each tool invocation in the structured audit log.
@@ -28,10 +28,12 @@ export type AgentAuditStatus =
  */
 export interface JsonSchemaObject {
   type?: string | string[];
+  title?: string;
   description?: string;
   properties?: Record<string, JsonSchemaObject>;
   required?: string[];
-  items?: JsonSchemaObject;
+  items?: boolean | JsonSchemaObject;
+  prefixItems?: JsonSchemaObject[];
   enum?: unknown[];
   const?: unknown;
   anyOf?: JsonSchemaObject[];
@@ -41,6 +43,8 @@ export interface JsonSchemaObject {
   maxLength?: number;
   minimum?: number;
   maximum?: number;
+  exclusiveMinimum?: number;
+  exclusiveMaximum?: number;
   pattern?: string;
   default?: unknown;
   additionalProperties?: boolean | JsonSchemaObject;
@@ -58,6 +62,7 @@ export interface ZodLikeSchema<TOutput = unknown> {
   _zod?: {
     def?: Record<string, unknown>;
   };
+  toJSONSchema?: (options?: Record<string, unknown>) => unknown;
   safeParse?: (
     input: unknown
   ) =>
@@ -91,7 +96,16 @@ export interface StandardSchemaResult<TOutput = unknown> {
 }
 
 /**
- * Standard Schema v1 interface (Valibot, ArkType, Zod v4+, etc.).
+ * Optional Standard JSON Schema v1 conversion interface (`~standard.jsonSchema`).
+ */
+export interface StandardJsonSchemaProps {
+  readonly input?: (options: { readonly target: string }) => unknown;
+  readonly output?: (options: { readonly target: string }) => unknown;
+}
+
+/**
+ * Standard Schema v1 (and optional Standard JSON Schema v1) interface
+ * (Valibot, ArkType, Zod v4+, etc.).
  */
 export interface StandardSchemaLike<TInput = unknown, TOutput = TInput> {
   readonly "~standard": {
@@ -100,6 +114,7 @@ export interface StandardSchemaLike<TInput = unknown, TOutput = TInput> {
     readonly validate: (
       value: unknown
     ) => StandardSchemaResult<TOutput> | Promise<StandardSchemaResult<TOutput>>;
+    readonly jsonSchema?: StandardJsonSchemaProps;
     readonly types?: {
       readonly input: TInput;
       readonly output: TOutput;
@@ -129,12 +144,15 @@ export interface AgentToolDefinition<
   TResult = unknown
 > {
   name: string;
+  title?: string;
   description: string;
   inputSchema?: AgentToolSchema;
+  outputSchema?: AgentToolSchema;
   handler: (args: TArgs, context: AgentToolHandlerContext) => Promise<TResult> | TResult;
   confirm?: ConfirmPolicy;
   destructive?: boolean;
   readOnlyHint?: boolean;
+  consequentialHint?: boolean;
   maxCallsPerMinute?: number;
   timeoutMs?: number;
   sanitizeOutput?: boolean | SanitizeOptions;
@@ -145,11 +163,14 @@ export interface AgentToolDefinition<
  */
 export interface RegisteredToolInfo {
   name: string;
+  title?: string;
   description: string;
   inputSchema: JsonSchemaObject;
+  outputSchema?: JsonSchemaObject;
   confirm: ConfirmPolicy;
   destructive: boolean;
   readOnlyHint: boolean;
+  consequentialHint: boolean;
   maxCallsPerMinute?: number;
   timeoutMs?: number;
 }
@@ -214,15 +235,18 @@ export interface AgentCallOptions {
   signal?: AbortSignal;
   timeoutMs?: number;
   source?: AgentCallSource;
+  client?: NativeModelContextClient;
 }
 
 /**
- * Native Chrome WebMCP (`navigator.modelContext`) capability report.
+ * Native Chrome WebMCP (`document.modelContext` / `navigator.modelContext`) capability report.
  */
 export interface WebMcpSupportInfo {
   supported: boolean;
   environment: "browser" | "ssr";
+  namespace: "document" | "navigator" | null;
   hasNavigator: boolean;
+  hasDocument: boolean;
   hasModelContext: boolean;
   hasRegisterTool: boolean;
   hasUnregisterTool: boolean;
@@ -234,7 +258,11 @@ export interface WebMcpSupportInfo {
  */
 export interface SanitizeOptions {
   redactKeys?: string[];
+  redactSecrets?: boolean;
   maxOutputChars?: number;
+  maxDepth?: number;
+  maxArrayLength?: number;
+  maxTotalChars?: number;
   stripHtmlTags?: boolean;
   stripInvisibleUnicode?: boolean;
   redactedPlaceholder?: string;
@@ -249,6 +277,16 @@ export interface AgentBridgeOptions {
   defaultMaxCallsPerMinute?: number;
   maxAuditEntries?: number;
   exposeGlobal?: boolean;
+  /**
+   * Explicitly opt in to exposing privileged approval/audit/bridge controls on
+   * `window.__DOM2MCP__`. Defaults strictly to `false` for production safety.
+   */
+  unsafeExposeDevtools?: boolean;
+  /**
+   * Controls whether `new AgentBridge()` mounts immediately on creation.
+   * `<AgentProvider>` sets this to `false` and manages `mount()`/`unmount()` in `useEffect`.
+   */
+  autoMount?: boolean;
   sanitize?: SanitizeOptions | boolean;
   contextToolName?: string;
 }
@@ -259,6 +297,7 @@ export interface AgentBridgeOptions {
 export interface FormToolAttributes {
   toolname: string;
   tooldescription: string;
+  toolautosubmit?: boolean | "" | "true";
   "data-agent-action": string;
 }
 
@@ -274,24 +313,53 @@ export interface AgentBridgeSnapshot {
 }
 
 /**
- * Subset of Chrome WebMCP `navigator.modelContext` API used by `dom2mcp`.
+ * Native Chrome WebMCP `client` argument passed to tool `execute(args, client)`.
  */
-export interface NativeModelContextTool {
-  name: string;
-  description: string;
-  inputSchema?: JsonSchemaObject;
-  annotations?: {
-    readOnlyHint?: boolean;
-  };
-  execute: (args: Record<string, unknown>, client?: unknown) => Promise<unknown> | unknown;
+export interface NativeModelContextClient {
+  requestUserInteraction?: <T = unknown>(callback: () => Promise<T> | T) => Promise<T>;
 }
 
 /**
- * Browser `navigator.modelContext` shape in Chrome WebMCP environments.
+ * Annotations attached to Chrome WebMCP tools.
+ */
+export interface NativeModelContextToolAnnotations {
+  readOnlyHint?: boolean;
+  destructiveHint?: boolean;
+  consequentialHint?: boolean;
+}
+
+/**
+ * Registration options accepted by Chrome WebMCP `registerTool(tool, options)`.
+ */
+export interface NativeModelContextRegisterOptions {
+  signal?: AbortSignal;
+}
+
+/**
+ * Subset of Chrome WebMCP `modelContext` tool API used by `dom2mcp`.
+ */
+export interface NativeModelContextTool {
+  name: string;
+  title?: string;
+  description: string;
+  inputSchema?: JsonSchemaObject;
+  outputSchema?: JsonSchemaObject;
+  annotations?: NativeModelContextToolAnnotations;
+  execute: (
+    args: Record<string, unknown>,
+    client?: NativeModelContextClient
+  ) => Promise<unknown> | unknown;
+}
+
+/**
+ * Browser `document.modelContext` / `navigator.modelContext` shape in Chrome WebMCP environments.
  */
 export interface NativeModelContext {
-  registerTool?: (tool: NativeModelContextTool) => void;
-  unregisterTool?: (name: string) => void;
-  provideContext?: (context: { tools: NativeModelContextTool[] }) => void;
-  clearContext?: () => void;
+  registerTool?: (
+    tool: NativeModelContextTool,
+    options?: NativeModelContextRegisterOptions
+  ) => void | Promise<void>;
+  unregisterTool?: (name: string) => void | Promise<void>;
+  provideContext?: (context: { tools: NativeModelContextTool[] }) => void | Promise<void>;
+  clearContext?: () => void | Promise<void>;
 }

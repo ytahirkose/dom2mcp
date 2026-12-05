@@ -1,40 +1,39 @@
-# AGENTS.md — AI Coding Agent Guide for `dom2mcp`
+# AGENTS.md — AI Coding Agent Integration Guide for `dom2mcp`
 
-This repository implements **`dom2mcp` v0.1.0**, a zero-dependency WebMCP (`navigator.modelContext`) and universal fallback bridge for React and web applications.
-
-When modifying or integrating `dom2mcp` in an application, AI coding agents MUST follow the safety and architectural rules below.
+This guide defines the mandatory safety and integration rules for AI coding agents integrating **`dom2mcp` v0.2.0** into React, TypeScript, Playwright, or vanilla web applications.
 
 ---
 
-## Core Safety Rules (Non-Negotiable)
+## Non-Negotiable Security Rules
 
 1. **NEVER expose raw DOM mutation or arbitrary `eval`-style tools.**
-   - Expose narrow, intent-based business actions (e.g., `add_to_cart`, `filter_invoices`, `delete_project`) instead of generic `click_selector` or `run_js` tools.
-2. **ALWAYS require human confirmation for destructive or state-altering financial/security actions.**
+   - Expose narrow, intent-based business actions (`add_to_cart`, `filter_invoices`, `delete_project`) instead of generic `click_selector` or `run_js` tools.
+2. **NEVER enable `unsafeExposeDevtools: true` in production.**
+   - By default, `window.__DOM2MCP__` exposes ONLY the unprivileged agent facade (`version`, `listTools`, `callTool`, `getContext`, `detectWebMcpSupport`). Approval controls (`approve`, `reject`, `getPendingApprovals`, `getAuditLog`, `bridge`) remain strictly private to your React/app code unless `unsafeExposeDevtools: true` is explicitly set for local debugging.
+3. **ALWAYS require human confirmation for destructive, financial, or security-sensitive actions.**
    - Set `destructive: true` (with default `confirm: "destructive"`) or `confirm: "always"` on any delete, payment, role-change, or external-send tool.
-   - Ensure `<AgentGuard />` is mounted inside `<AgentProvider>` whenever `confirm: "destructive"` or `confirm: "always"` tools exist, otherwise calls will wait until `approvalTimeoutMs` and fail with `APPROVAL_TIMEOUT`.
-3. **ALWAYS validate inputs with an explicit `inputSchema`.**
-   - Supply a JSON Schema object, Zod v3/v4 schema, or Standard Schema v1 (`~standard.validate`).
-4. **NEVER disable `sanitizeAgentOutput` for user-generated content or API responses.**
-   - Keep sanitization enabled (default) so tokens/passwords/cookies are redacted and `<script>` / invisible Unicode prompt-injection sequences are stripped.
-5. **Preserve SSR safety.**
-   - Guard all `window` and `navigator` access with `typeof window !== "undefined"` or run side effects inside `useEffect`.
-   - Keep `"use client";` at the top of React entrypoints (`src/react/index.ts` and built `dist/react.{js,cjs}`).
+   - Always mount `<AgentGuard />` inside `<AgentProvider>` whenever `confirm: "destructive"` or `confirm: "always"` tools exist.
+4. **ALWAYS provide explicit `inputSchema` and valid tool names (`/^[a-zA-Z0-9._-]{1,128}$/`).**
+   - Supply a JSON Schema object (prefer `additionalProperties: false`), Zod v3/v4 schema, Standard Schema v1 (`~standard.validate`), or Standard JSON Schema v1 (`~standard.jsonSchema`).
+5. **NEVER disable `sanitizeAgentOutput` for untrusted or API-backed content.**
+   - Keep sanitization enabled (default) so sensitive keys, JWTs/`Bearer`/`sk-`/`ghp_`/`AKIA`/PEM keys, HTML comments, `<script>`/`<style>`/`<noscript>`/`<template>`, and invisible Unicode prompt-injection chars are stripped and tree depth/size budgets are enforced.
+6. **Preserve SSR & React 19 StrictMode safety.**
+   - Guard browser globals with `typeof window !== "undefined"` or run side effects inside `useEffect`.
+   - Keep `"use client";` in Client Component modules importing `dom2mcp/react`.
 
 ---
 
-## Safe Integration Pattern (React 18/19)
+## Recommended React 18/19 Pattern
 
 ```tsx
 import { AgentProvider, AgentGuard, useAgentAction, useAgentContext } from "dom2mcp/react";
 
 function InvoiceActions({ selectedIds }: { selectedIds: string[] }) {
-  // 1. Expose read-only context safely
   useAgentContext("selectedInvoiceIds", selectedIds, "Currently selected invoice IDs");
 
-  // 2. Expose validated, guarded action
-  const { formProps } = useAgentAction({
+  const { formProps, isRunning, lastError } = useAgentAction({
     name: "void_invoices",
+    title: "Void Draft Invoices",
     description: "Void the specified draft invoices",
     destructive: true,
     confirm: "destructive",
@@ -50,16 +49,35 @@ function InvoiceActions({ selectedIds }: { selectedIds: string[] }) {
     handler: async ({ invoiceIds }) => voidInvoicesApi(invoiceIds)
   });
 
-  return <form {...formProps}>...</form>;
+  return (
+    <form {...formProps}>
+      <button type="submit" disabled={isRunning}>
+        {isRunning ? "Voiding..." : "Void Selected"}
+      </button>
+      {lastError && <p role="alert">{lastError}</p>}
+    </form>
+  );
+}
+
+export function Root({ children }: { children: React.ReactNode }) {
+  return (
+    <AgentProvider>
+      {children}
+      <AgentGuard />
+    </AgentProvider>
+  );
 }
 ```
 
 ---
 
-## Verification Commands
+## Browser Testing & Verification (`dom2mcp/playwright`)
 
-After any code change inside `/Users/yasartahirkose/Desktop/npm-packages/dom2mcp`, run:
+Use `dom2mcp/playwright` in end-to-end tests and browser automation agents to inspect and invoke registered actions without brittle CSS selectors:
 
-```bash
-npm run typecheck && npm run lint && npm test && npm run build
+```ts
+import { getPageTools, callPageTool } from "dom2mcp/playwright";
+
+const tools = await getPageTools(page);
+const result = await callPageTool(page, "search_catalog", { query: "keyboard" });
 ```

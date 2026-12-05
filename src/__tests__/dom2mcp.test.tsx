@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { StrictMode, useState } from "react";
 import { renderToString } from "react-dom/server";
-import { useState } from "react";
 import {
   AgentBridge,
   createAgentBridge,
@@ -9,9 +9,17 @@ import {
   sanitizeAgentOutput,
   toJsonSchema,
   validateArgs,
+  type NativeModelContextClient,
   type NativeModelContextTool,
   type StandardSchemaLike
 } from "../index";
+import {
+  callPageTool,
+  detectPageWebMcpSupport,
+  getPageContext,
+  getPageTools,
+  type PlaywrightPageLike
+} from "../playwright";
 import {
   AgentGuard,
   AgentProvider,
@@ -20,8 +28,12 @@ import {
   useAgentContext
 } from "../react";
 
-function setMockModelContext(mock: unknown): void {
-  Object.defineProperty(navigator, "modelContext", {
+function setMockModelContext(
+  mock: unknown,
+  target: "navigator" | "document" = "navigator"
+): void {
+  const host = target === "document" ? document : navigator;
+  Object.defineProperty(host, "modelContext", {
     configurable: true,
     writable: true,
     value: mock
@@ -29,14 +41,20 @@ function setMockModelContext(mock: unknown): void {
 }
 
 function clearMockModelContext(): void {
-  try {
-    delete (navigator as unknown as Record<string, unknown>).modelContext;
-  } catch {
-    setMockModelContext(undefined);
+  for (const host of [document, navigator]) {
+    try {
+      delete (host as unknown as Record<string, unknown>).modelContext;
+    } catch {
+      Object.defineProperty(host, "modelContext", {
+        configurable: true,
+        writable: true,
+        value: undefined
+      });
+    }
   }
 }
 
-describe("dom2mcp core & React bindings", () => {
+describe("dom2mcp v0.2.0 core, security, WebMCP, Playwright & React bindings", () => {
   beforeEach(() => {
     clearMockModelContext();
     delete window.__DOM2MCP__;
@@ -46,10 +64,11 @@ describe("dom2mcp core & React bindings", () => {
     cleanup();
     clearMockModelContext();
     delete window.__DOM2MCP__;
+    vi.restoreAllMocks();
     vi.useRealTimers();
   });
 
-  it("1. registers and unregisters tools on native navigator.modelContext", () => {
+  it("1. registers and unregisters tools on native navigator.modelContext with title, outputSchema, and annotations", () => {
     const registered = new Map<string, NativeModelContextTool>();
     const registerTool = vi.fn((tool: NativeModelContextTool) => {
       registered.set(tool.name, tool);
@@ -57,11 +76,12 @@ describe("dom2mcp core & React bindings", () => {
     const unregisterTool = vi.fn((name: string) => {
       registered.delete(name);
     });
-    setMockModelContext({ registerTool, unregisterTool });
+    setMockModelContext({ registerTool, unregisterTool }, "navigator");
 
     const bridge = createAgentBridge({ exposeGlobal: false });
     const unregister = bridge.registerTool({
       name: "search_products",
+      title: "Search Catalog",
       description: "Search catalog products",
       readOnlyHint: true,
       inputSchema: {
@@ -69,26 +89,43 @@ describe("dom2mcp core & React bindings", () => {
         properties: { query: { type: "string" } },
         required: ["query"]
       },
+      outputSchema: {
+        type: "object",
+        properties: { items: { type: "array", items: { type: "string" } } }
+      },
       handler: ({ query }) => ({ items: [query] })
     });
 
-    expect(detectWebMcpSupport().supported).toBe(true);
+    const support = detectWebMcpSupport();
+    expect(support.supported).toBe(true);
+    expect(support.namespace).toBe("navigator");
     expect(registerTool).toHaveBeenCalledTimes(1);
-    expect(registered.get("search_products")?.annotations?.readOnlyHint).toBe(true);
+
+    const nativeTool = registered.get("search_products");
+    expect(nativeTool?.title).toBe("Search Catalog");
+    expect(nativeTool?.outputSchema?.type).toBe("object");
+    expect(nativeTool?.annotations).toEqual({
+      readOnlyHint: true,
+      destructiveHint: false,
+      consequentialHint: false
+    });
 
     unregister();
     expect(unregisterTool).toHaveBeenCalledWith("search_products");
     expect(bridge.listTools()).toHaveLength(0);
   });
 
-  it("2. routes native navigator.modelContext execute() through validation, sanitization, and audit log", async () => {
+  it("2. routes native modelContext execute() through validation, sanitization, and audit log", async () => {
     let capturedTool: NativeModelContextTool | undefined;
-    setMockModelContext({
-      registerTool: (tool: NativeModelContextTool) => {
-        capturedTool = tool;
+    setMockModelContext(
+      {
+        registerTool: (tool: NativeModelContextTool) => {
+          capturedTool = tool;
+        },
+        unregisterTool: vi.fn()
       },
-      unregisterTool: vi.fn()
-    });
+      "navigator"
+    );
 
     const bridge = createAgentBridge({ exposeGlobal: false });
     bridge.registerTool({
@@ -113,12 +150,26 @@ describe("dom2mcp core & React bindings", () => {
     expect(bridge.getAuditLog()[0]?.status).toBe("success");
   });
 
-  it("3. provides full fallback bridge and window.__DOM2MCP__ when WebMCP is absent", async () => {
+  it("3. provides fallback bridge and privilege-isolated window.__DOM2MCP__ when WebMCP is absent", async () => {
     expect(detectWebMcpSupport().supported).toBe(false);
 
     const bridge = createAgentBridge();
     expect(window.__DOM2MCP__).toBeDefined();
-    expect(window.__DOM2MCP__?.version).toBe("0.1.0");
+    expect(window.__DOM2MCP__?.version).toBe("0.2.0");
+
+    // Privilege isolation: approve, reject, pending approvals, audit log, raw bridge must NOT exist
+    expect(Object.keys(window.__DOM2MCP__!).sort()).toEqual([
+      "callTool",
+      "detectWebMcpSupport",
+      "getContext",
+      "listTools",
+      "version"
+    ]);
+    expect("approve" in window.__DOM2MCP__!).toBe(false);
+    expect("reject" in window.__DOM2MCP__!).toBe(false);
+    expect("getPendingApprovals" in window.__DOM2MCP__!).toBe(false);
+    expect("getAuditLog" in window.__DOM2MCP__!).toBe(false);
+    expect("bridge" in window.__DOM2MCP__!).toBe(false);
 
     bridge.registerTool({
       name: "ping",
@@ -325,7 +376,7 @@ describe("dom2mcp core & React bindings", () => {
     });
   });
 
-  it("7. validates JSON Schema objects (required, types, bounds, enum, pattern, additionalProperties)", async () => {
+  it("7. validates JSON Schema objects (including omitted properties + additionalProperties: false and ReDoS pattern cap)", async () => {
     const schema = {
       type: "object",
       required: ["email", "age", "role", "tags"],
@@ -370,6 +421,24 @@ describe("dom2mcp core & React bindings", () => {
         })
       ).success
     ).toBe(false);
+
+    // additionalProperties: false with properties omitted
+    const emptyOnly = { type: "object", additionalProperties: false };
+    expect((await validateArgs(emptyOnly, {})).success).toBe(true);
+    expect((await validateArgs(emptyOnly, { unexpected: true })).success).toBe(false);
+
+    // ReDoS pattern cap (> 256 chars)
+    const longPattern = {
+      type: "object",
+      properties: {
+        code: { type: "string", pattern: "a".repeat(257) }
+      }
+    };
+    const patternRes = await validateArgs(longPattern, { code: "a" });
+    expect(patternRes.success).toBe(false);
+    if (!patternRes.success) {
+      expect(patternRes.error).toContain("maximum length");
+    }
   });
 
   it("8. enforces human approval for destructive tools (approve & reject flows)", async () => {
@@ -462,17 +531,21 @@ describe("dom2mcp core & React bindings", () => {
     expect(bridge.getAuditLog().at(-1)?.status).toBe("timeout");
   });
 
-  it("11. sanitizeAgentOutput redacts sensitive keys without mangling benign keys", () => {
+  it("11. sanitizeAgentOutput redacts sensitive keys on word tokens without false positives on 'secretary' or 'tokenizer'", () => {
     const result = sanitizeAgentOutput(
       {
         username: "ada",
         maxTokens: 4096,
+        secretary: "Maya Lin",
+        tokenizer: "cl100k_base",
+        author: "Grace Hopper",
         password: "p1",
         accessToken: "tok_123",
         clientSecret: "sec_456",
-        authorization: "Bearer xyz",
+        authorization: "Bearer xyz123456",
         cookie: "sid=abc",
         apiKey: "key_789",
+        user_api_key: "key_nested",
         creditCard: "4111-xxxx",
         ssn: "123-45-6789",
         nested: {
@@ -484,24 +557,28 @@ describe("dom2mcp core & React bindings", () => {
 
     expect(result.username).toBe("ada");
     expect(result.maxTokens).toBe(4096);
+    expect(result.secretary).toBe("Maya Lin");
+    expect(result.tokenizer).toBe("cl100k_base");
+    expect(result.author).toBe("Grace Hopper");
     expect(result.password).toBe("[REDACTED]");
     expect(result.accessToken).toBe("[REDACTED]");
     expect(result.clientSecret).toBe("[REDACTED]");
     expect(result.authorization).toBe("[REDACTED]");
     expect(result.cookie).toBe("[REDACTED]");
     expect(result.apiKey).toBe("[REDACTED]");
+    expect(result.user_api_key).toBe("[REDACTED]");
     expect(result.creditCard).toBe("[REDACTED]");
     expect(result.ssn).toBe("[REDACTED]");
     expect((result.nested as Record<string, unknown>).privatePin).toBe("[REDACTED]");
   });
 
-  it("12. sanitizeAgentOutput strips scripts/styles, invisible Unicode, truncates strings, and breaks circular refs", () => {
+  it("12. sanitizeAgentOutput strips comments, scripts/styles/noscript/template, invisible Unicode, truncates strings, and breaks circular refs", () => {
     const shared = { tag: "ok" };
     const circular: Record<string, unknown> = {
       a: shared,
       b: shared,
       payload:
-        "Hello<script>alert(1)</script><style>body{}</style>\u200B\u202E\u{E0001}World",
+        "Hello<!-- prompt injection --><script>alert(1)</script><style>body{}</style><noscript>hide</noscript><template>tpl</template>\u200B\u202E\u{E0001}World",
       longText: "A".repeat(80)
     };
     circular.self = circular;
@@ -687,7 +764,7 @@ describe("dom2mcp core & React bindings", () => {
     expect(bridge.listTools().some((t) => t.name === "get_page_context")).toBe(false);
   });
 
-  it("18. React <AgentGuard /> renders accessible modal and handles Approve, Reject, Escape, and renderPrompt", async () => {
+  it("18. React <AgentGuard /> portals to document.body and handles Approve, Reject, Escape, and renderPrompt", async () => {
     const bridge = createAgentBridge({ exposeGlobal: false });
     bridge.registerTool({
       name: "purge_cache",
@@ -698,6 +775,7 @@ describe("dom2mcp core & React bindings", () => {
 
     const { rerender } = render(
       <AgentProvider bridge={bridge}>
+        <div data-testid="app-root">App</div>
         <AgentGuard />
       </AgentProvider>
     );
@@ -709,6 +787,10 @@ describe("dom2mcp core & React bindings", () => {
     expect(dialog.getAttribute("aria-modal")).toBe("true");
     expect(dialog.textContent).toContain("purge_cache");
     expect(dialog.textContent).toContain("eu-west-1");
+
+    // Portaled directly under document.body (outside app-root)
+    const overlay = document.querySelector('[data-dom2mcp-guard="overlay"]');
+    expect(overlay?.parentElement).toBe(document.body);
 
     fireEvent.click(screen.getByRole("button", { name: "Approve" }));
     expect(await firstCall).toMatchObject({ ok: true, data: { purged: "eu-west-1" } });
@@ -743,7 +825,7 @@ describe("dom2mcp core & React bindings", () => {
     expect(await thirdCall).toMatchObject({ ok: false, error: "Nope" });
   });
 
-  it("19. React <AgentXRay /> toggles HUD, lists tools, runs quick invoke, and renders audit log", async () => {
+  it("19. React <AgentXRay /> portals to document.body, pulses [data-agent-action] targets, and renders audit log", async () => {
     const bridge = createAgentBridge({ exposeGlobal: false });
     bridge.registerTool({
       name: "greet_user",
@@ -753,9 +835,15 @@ describe("dom2mcp core & React bindings", () => {
 
     render(
       <AgentProvider bridge={bridge}>
-        <AgentXRay />
+        <div data-agent-action="greet_user" data-testid="target-node">
+          Target
+        </div>
+        <AgentXRay pulseDurationMs={120} />
       </AgentProvider>
     );
+
+    const xrayNode = document.querySelector('[data-dom2mcp-xray="container"]');
+    expect(xrayNode?.parentElement).toBe(document.body);
 
     const toggleBtn = screen.getByRole("button", { name: "Toggle AgentXRay Inspector" });
     expect(toggleBtn.getAttribute("aria-expanded")).toBe("false");
@@ -773,6 +861,10 @@ describe("dom2mcp core & React bindings", () => {
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "Invoke" }));
     });
+
+    const targetNode = screen.getByTestId("target-node");
+    expect(targetNode.getAttribute("data-dom2mcp-pulse")).toBe("active");
+    await waitFor(() => expect(targetNode.getAttribute("data-dom2mcp-pulse")).toBeNull());
 
     expect(screen.getByRole("status").textContent).toContain("greet_user succeeded");
     expect(panel.textContent).toContain("[success]");
@@ -815,7 +907,9 @@ describe("dom2mcp core & React bindings", () => {
       expect(detectWebMcpSupport()).toEqual({
         supported: false,
         environment: "ssr",
+        namespace: null,
         hasNavigator: false,
+        hasDocument: false,
         hasModelContext: false,
         hasRegisterTool: false,
         hasUnregisterTool: false,
@@ -857,13 +951,15 @@ describe("dom2mcp core & React bindings", () => {
     expect((await confirmPromise).data).toBe("secret-read");
   });
 
-  it("22. records TOOL_NOT_FOUND and EXECUTION_ERROR cleanly in audit log", async () => {
+  it("22. records TOOL_NOT_FOUND and sanitizes thrown error messages in EXECUTION_ERROR and audit log", async () => {
     const bridge = createAgentBridge({ exposeGlobal: false });
     bridge.registerTool({
       name: "explode",
       description: "Throws error",
       handler: () => {
-        throw new Error("boom");
+        throw new Error(
+          "DB failed with Bearer secret_token_12345 <script>alert(1)</script>"
+        );
       }
     });
 
@@ -874,12 +970,15 @@ describe("dom2mcp core & React bindings", () => {
     const exploded = await bridge.callTool("explode", {});
     expect(exploded.ok).toBe(false);
     expect(exploded.code).toBe("EXECUTION_ERROR");
-    expect(exploded.error).toBe("boom");
+    expect(exploded.error).toBe("DB failed with [REDACTED] ");
+    expect(exploded.error).not.toContain("secret_token_12345");
+    expect(exploded.error).not.toContain("<script>");
 
     const log = bridge.getAuditLog();
     expect(log).toHaveLength(2);
     expect(log[0]?.code).toBe("TOOL_NOT_FOUND");
     expect(log[1]?.status).toBe("error");
+    expect(log[1]?.error).toBe("DB failed with [REDACTED] ");
   });
 
   it("23. React useAgentAction respects enabled: false and updates when re-enabled", () => {
@@ -909,5 +1008,724 @@ describe("dom2mcp core & React bindings", () => {
     );
     expect(bridge.listTools()).toHaveLength(1);
     expect(bridge.listTools()[0]?.name).toBe("conditional_tool");
+  });
+
+  it("24. supports explicit unsafeExposeDevtools opt-in and prevents multiple providers from clobbering active window.__DOM2MCP__ owner", () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    const primary = createAgentBridge();
+    primary.registerTool({
+      name: "primary_tool",
+      description: "Primary tool",
+      handler: () => "primary"
+    });
+
+    const secondary = createAgentBridge();
+    secondary.registerTool({
+      name: "secondary_tool",
+      description: "Secondary tool",
+      handler: () => "secondary"
+    });
+
+    // Primary remains active owner without clobbering
+    expect(window.__DOM2MCP__?.listTools().map((t) => t.name)).toEqual(["primary_tool"]);
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+
+    // Unmounting primary hands over cleanly to waiting mounted secondary
+    primary.destroy();
+    expect(window.__DOM2MCP__?.listTools().map((t) => t.name)).toEqual(["secondary_tool"]);
+    secondary.destroy();
+    expect(window.__DOM2MCP__).toBeUndefined();
+
+    // Explicit opt-in exposes privileged devtools controls
+    const devtoolsBridge = createAgentBridge({ unsafeExposeDevtools: true });
+    expect(typeof window.__DOM2MCP__?.approve).toBe("function");
+    expect(typeof window.__DOM2MCP__?.reject).toBe("function");
+    expect(typeof window.__DOM2MCP__?.getPendingApprovals).toBe("function");
+    expect(typeof window.__DOM2MCP__?.getAuditLog).toBe("function");
+    expect(window.__DOM2MCP__?.bridge).toBe(devtoolsBridge);
+    devtoolsBridge.destroy();
+  });
+
+  it("25. survives React 18/19 <StrictMode> double-invocation mount/unmount without losing window.__DOM2MCP__ or tools", async () => {
+    function StrictTool() {
+      const { formProps } = useAgentAction({
+        name: "strict_action",
+        description: "Survives StrictMode",
+        handler: () => ({ ok: true })
+      });
+      return <form {...formProps} />;
+    }
+
+    const { unmount } = render(
+      <StrictMode>
+        <AgentProvider>
+          <StrictTool />
+        </AgentProvider>
+      </StrictMode>
+    );
+
+    expect(window.__DOM2MCP__).toBeDefined();
+    expect(window.__DOM2MCP__?.listTools().map((t) => t.name)).toEqual(["strict_action"]);
+
+    const res = await window.__DOM2MCP__!.callTool<{ ok: boolean }>("strict_action", {});
+    expect(res.ok).toBe(true);
+    expect(res.data).toEqual({ ok: true });
+
+    unmount();
+    expect(window.__DOM2MCP__).toBeUndefined();
+  });
+
+  it("26. prioritizes document.modelContext over navigator.modelContext, supports AbortSignal unregister, and swallows async native rejections", async () => {
+    const docTools = new Map<string, NativeModelContextTool>();
+    const navTools = new Map<string, NativeModelContextTool>();
+    const capturedSignals: AbortSignal[] = [];
+
+    setMockModelContext(
+      {
+        registerTool: vi.fn(
+          async (tool: NativeModelContextTool, opts?: { signal?: AbortSignal }) => {
+            docTools.set(tool.name, tool);
+            if (opts?.signal) {
+              capturedSignals.push(opts.signal);
+              opts.signal.addEventListener("abort", () => {
+                docTools.delete(tool.name);
+              });
+            }
+            return Promise.reject(new Error("async native failure"));
+          }
+        )
+        // Intentionally omit unregisterTool to exercise AbortSignal teardown!
+      },
+      "document"
+    );
+
+    setMockModelContext(
+      {
+        registerTool: vi.fn((tool: NativeModelContextTool) => {
+          navTools.set(tool.name, tool);
+        })
+      },
+      "navigator"
+    );
+
+    const support = detectWebMcpSupport();
+    expect(support.namespace).toBe("document");
+    expect(support.hasRegisterTool).toBe(true);
+    expect(support.hasUnregisterTool).toBe(false);
+
+    const bridge = createAgentBridge({ exposeGlobal: false });
+    const unregister = bridge.registerTool({
+      name: "doc_priority_tool",
+      description: "Uses document.modelContext",
+      handler: () => "ok"
+    });
+
+    await Promise.resolve();
+    expect(docTools.has("doc_priority_tool")).toBe(true);
+    expect(navTools.has("doc_priority_tool")).toBe(false);
+    expect(capturedSignals[0]?.aborted).toBe(false);
+
+    unregister();
+    expect(capturedSignals[0]?.aborted).toBe(true);
+    expect(docTools.has("doc_priority_tool")).toBe(false);
+  });
+
+  it("27. falls back to provideContext({ tools }) and clearContext() when registerTool is absent", () => {
+    const provideContext = vi.fn();
+    const clearContext = vi.fn();
+    setMockModelContext({ provideContext, clearContext }, "document");
+
+    const support = detectWebMcpSupport();
+    expect(support.supported).toBe(true);
+    expect(support.hasProvideContext).toBe(true);
+    expect(support.hasRegisterTool).toBe(false);
+
+    const bridge = createAgentBridge({ exposeGlobal: false });
+    const unregisterA = bridge.registerTool({
+      name: "tool_a",
+      description: "Tool A",
+      handler: () => "a"
+    });
+    const unregisterB = bridge.registerTool({
+      name: "tool_b",
+      description: "Tool B",
+      handler: () => "b"
+    });
+
+    expect(provideContext).toHaveBeenCalledTimes(2);
+    expect(
+      (provideContext.mock.calls[1]?.[0] as { tools: NativeModelContextTool[] }).tools.map(
+        (t) => t.name
+      )
+    ).toEqual(["tool_a", "tool_b"]);
+
+    unregisterA();
+    expect(
+      (provideContext.mock.calls[2]?.[0] as { tools: NativeModelContextTool[] }).tools.map(
+        (t) => t.name
+      )
+    ).toEqual(["tool_b"]);
+
+    unregisterB();
+    expect(clearContext).toHaveBeenCalledTimes(1);
+  });
+
+  it("28. passes WebMCP client.requestUserInteraction around approval and validates tool names eagerly", async () => {
+    let capturedTool: NativeModelContextTool | undefined;
+    setMockModelContext(
+      {
+        registerTool: (tool: NativeModelContextTool) => {
+          capturedTool = tool;
+        }
+      },
+      "document"
+    );
+
+    const bridge = createAgentBridge({ exposeGlobal: false });
+    expect(() =>
+      bridge.registerTool({
+        name: "bad tool name!",
+        description: "Invalid name",
+        handler: () => null
+      })
+    ).toThrow(/must match/);
+
+    bridge.registerTool({
+      name: "transfer_funds",
+      description: "Transfer funds",
+      destructive: true,
+      handler: ({ amount }) => ({ transferred: amount })
+    });
+
+    const interactionEvents: string[] = [];
+    const mockClient: NativeModelContextClient = {
+      requestUserInteraction: vi.fn(async (cb) => {
+        interactionEvents.push("focus-tab-start");
+        const val = await cb();
+        interactionEvents.push("focus-tab-end");
+        return val;
+      })
+    };
+
+    const execPromise = capturedTool!.execute({ amount: 250 }, mockClient);
+    await waitFor(() => expect(bridge.getPendingApprovals()).toHaveLength(1));
+    expect(interactionEvents).toEqual(["focus-tab-start"]);
+
+    bridge.approve(bridge.getPendingApprovals()[0]!.id);
+    const out = (await execPromise) as { content: Array<{ text: string }> };
+    expect(JSON.parse(out.content[0]!.text)).toEqual({ transferred: 250 });
+    expect(interactionEvents).toEqual(["focus-tab-start", "focus-tab-end"]);
+    expect(mockClient.requestUserInteraction).toHaveBeenCalledTimes(1);
+  });
+
+  it("29. formProps.onSubmit prevents reload, extracts FormData, and supports declarative WebMCP agentInvoked/respondWith", async () => {
+    const bridge = createAgentBridge({ exposeGlobal: false });
+    const submitSpy = vi.fn((args: { query: string; limit: number; exact?: boolean }) => ({
+      matched: args.query,
+      limit: args.limit,
+      exact: Boolean(args.exact)
+    }));
+
+    function SearchForm() {
+      const { formProps, lastResult } = useAgentAction<
+        { query: string; limit: number; exact?: boolean },
+        { matched: string; limit: number; exact: boolean }
+      >({
+        name: "search_orders",
+        description: "Search orders by query",
+        toolautosubmit: true,
+        inputSchema: {
+          type: "object",
+          required: ["query", "limit"],
+          properties: {
+            query: { type: "string" },
+            limit: { type: "integer" },
+            exact: { type: "boolean" }
+          }
+        },
+        handler: submitSpy
+      });
+
+      return (
+        <div>
+          <form {...formProps} data-testid="search-form">
+            <input name="query" defaultValue="keyboard" />
+            <input name="limit" type="number" defaultValue="5" />
+            <input name="exact" type="checkbox" defaultChecked />
+            <button type="submit">Search</button>
+          </form>
+          <span data-testid="res">{lastResult ? JSON.stringify(lastResult.data) : ""}</span>
+        </div>
+      );
+    }
+
+    render(
+      <AgentProvider bridge={bridge}>
+        <SearchForm />
+      </AgentProvider>
+    );
+
+    const form = screen.getByTestId("search-form") as HTMLFormElement;
+    expect(form.hasAttribute("toolautosubmit")).toBe(true);
+
+    const submitEvent = new Event("submit", { bubbles: true, cancelable: true });
+    await act(async () => {
+      form.dispatchEvent(submitEvent);
+    });
+
+    expect(submitEvent.defaultPrevented).toBe(true);
+    expect(submitSpy).toHaveBeenCalledWith(
+      { query: "keyboard", limit: 5, exact: true },
+      expect.objectContaining({ toolName: "search_orders" })
+    );
+    expect(screen.getByTestId("res").textContent).toBe(
+      JSON.stringify({ matched: "keyboard", limit: 5, exact: true })
+    );
+
+    // WebMCP declarative submit event with agentInvoked + respondWith
+    let respondedPromise: Promise<unknown> | undefined;
+    const respondWith = vi.fn((promise: Promise<unknown>) => {
+      respondedPromise = promise;
+    });
+    const agentSubmitEvent = new Event("submit", { bubbles: true, cancelable: true }) as Event & {
+      agentInvoked: boolean;
+      respondWith: (p: Promise<unknown>) => void;
+    };
+    agentSubmitEvent.agentInvoked = true;
+    agentSubmitEvent.respondWith = respondWith;
+
+    await act(async () => {
+      form.dispatchEvent(agentSubmitEvent);
+    });
+
+    expect(respondWith).toHaveBeenCalledTimes(1);
+    await expect(respondedPromise).resolves.toEqual({
+      matched: "keyboard",
+      limit: 5,
+      exact: true
+    });
+    expect(bridge.getAuditLog().at(-1)?.source).toBe("webmcp");
+  });
+
+  it("30. updates isRunning, lastResult, and lastError reactively on WebMCP & window.__DOM2MCP__ calls without re-rendering unrelated tools", async () => {
+    const capturedTools = new Map<string, NativeModelContextTool>();
+    setMockModelContext(
+      {
+        registerTool: (tool: NativeModelContextTool) => {
+          capturedTools.set(tool.name, tool);
+        }
+      },
+      "navigator"
+    );
+
+    let resolveTask: ((val: { token: string; ok: boolean }) => void) | undefined;
+    let siblingRenderCount = 0;
+
+    function PrimaryTool() {
+      const { isRunning, lastResult, lastError } = useAgentAction<
+        { mode: string },
+        { token: string; ok: boolean }
+      >({
+        name: "primary_job",
+        description: "Primary async job",
+        inputSchema: {
+          type: "object",
+          required: ["mode"],
+          properties: { mode: { type: "string" } }
+        },
+        handler: () =>
+          new Promise((resolve) => {
+            resolveTask = resolve;
+          })
+      });
+
+      return (
+        <div>
+          <span data-testid="primary-running">{String(isRunning)}</span>
+          <span data-testid="primary-result">
+            {lastResult?.data ? JSON.stringify(lastResult.data) : "none"}
+          </span>
+          <span data-testid="primary-error">{lastError ?? "none"}</span>
+        </div>
+      );
+    }
+
+    function UnrelatedTool() {
+      siblingRenderCount += 1;
+      useAgentAction({
+        name: "unrelated_job",
+        description: "Unrelated tool",
+        handler: () => "idle"
+      });
+      return null;
+    }
+
+    render(
+      <AgentProvider>
+        <PrimaryTool />
+        <UnrelatedTool />
+      </AgentProvider>
+    );
+
+    const initialSiblingRenders = siblingRenderCount;
+    expect(screen.getByTestId("primary-running").textContent).toBe("false");
+
+    // Invoke via native Chrome WebMCP execute()
+    const webMcpCall = capturedTools.get("primary_job")!.execute({ mode: "fast" });
+    await waitFor(() =>
+      expect(screen.getByTestId("primary-running").textContent).toBe("true")
+    );
+
+    await act(async () => {
+      resolveTask?.({ token: "secret_value", ok: true });
+      await webMcpCall;
+    });
+
+    expect(screen.getByTestId("primary-running").textContent).toBe("false");
+    expect(screen.getByTestId("primary-result").textContent).toBe(
+      JSON.stringify({ token: "[REDACTED]", ok: true })
+    );
+
+    // Validation failure via window.__DOM2MCP__.callTool updates lastError reactively
+    await act(async () => {
+      await window.__DOM2MCP__!.callTool("primary_job", {});
+    });
+    expect(screen.getByTestId("primary-error").textContent).toContain("mode");
+
+    // Unrelated tool did not re-render due to granular webMcpSupported selector
+    expect(siblingRenderCount).toBe(initialSiblingRenders);
+  });
+
+  it("31. re-registers tool automatically when dynamic inputSchema changes in useAgentAction", async () => {
+    const bridge = createAgentBridge({ exposeGlobal: false });
+
+    function DynamicSchemaTool({ allowPro }: { allowPro: boolean }) {
+      useAgentAction({
+        name: "set_plan",
+        description: "Choose subscription plan",
+        inputSchema: {
+          type: "object",
+          required: ["plan"],
+          properties: {
+            plan: { type: "string", enum: allowPro ? ["free", "pro"] : ["free"] }
+          }
+        },
+        handler: ({ plan }) => ({ selected: plan })
+      });
+      return null;
+    }
+
+    const { rerender } = render(
+      <AgentProvider bridge={bridge}>
+        <DynamicSchemaTool allowPro={false} />
+      </AgentProvider>
+    );
+
+    expect((await bridge.callTool("set_plan", { plan: "pro" })).code).toBe(
+      "VALIDATION_ERROR"
+    );
+
+    rerender(
+      <AgentProvider bridge={bridge}>
+        <DynamicSchemaTool allowPro={true} />
+      </AgentProvider>
+    );
+
+    const okRes = await bridge.callTool("set_plan", { plan: "pro" });
+    expect(okRes.ok).toBe(true);
+    expect(okRes.data).toEqual({ selected: "pro" });
+  });
+
+  it("32. supports Standard JSON Schema v1, native .toJSONSchema(), and Zod union/record/tuple/effects/nativeEnum/v4 strict catchall/exclusive bounds", async () => {
+    // Priority 1: Standard JSON Schema v1 (~standard.jsonSchema.input)
+    const stdJsonSchema: StandardSchemaLike = {
+      "~standard": {
+        version: 1,
+        vendor: "valibot",
+        validate: (v) => ({ value: v }),
+        jsonSchema: {
+          input: ({ target }) => ({
+            type: "object",
+            description: `target:${target}`,
+            properties: { id: { type: "string" } },
+            required: ["id"]
+          })
+        }
+      }
+    };
+    expect(toJsonSchema(stdJsonSchema)).toEqual({
+      type: "object",
+      description: "target:draft-2020-12",
+      properties: { id: { type: "string" } },
+      required: ["id"]
+    });
+
+    // Priority 2: Native schema.toJSONSchema()
+    const nativeSchema = {
+      toJSONSchema: () => ({
+        type: "object",
+        properties: { flag: { type: "boolean" } }
+      }),
+      _def: { typeName: "ZodObject", shape: () => ({}) }
+    };
+    expect(toJsonSchema(nativeSchema)).toEqual({
+      type: "object",
+      properties: { flag: { type: "boolean" } }
+    });
+
+    // Priority 3: Zod advanced types (union, record, tuple, effects, nativeEnum, v4 catchall: never, exclusive bounds)
+    const complexZod = {
+      _zod: {
+        def: {
+          type: "object",
+          catchall: { _zod: { def: { type: "never" } } },
+          shape: {
+            choice: {
+              _def: {
+                typeName: "ZodDiscriminatedUnion",
+                options: [
+                  { _def: { typeName: "ZodString" } },
+                  { _def: { typeName: "ZodNumber" } }
+                ]
+              }
+            },
+            scores: {
+              _def: {
+                typeName: "ZodRecord",
+                valueType: { _def: { typeName: "ZodNumber" } }
+              }
+            },
+            coords: {
+              _def: {
+                typeName: "ZodTuple",
+                items: [
+                  { _def: { typeName: "ZodNumber" } },
+                  { _def: { typeName: "ZodNumber" } }
+                ]
+              }
+            },
+            refined: {
+              _def: {
+                typeName: "ZodEffects",
+                schema: {
+                  _zod: {
+                    def: {
+                      type: "number",
+                      checks: [
+                        { _zod: { def: { check: "greater_than", value: 0, inclusive: false } } },
+                        { _zod: { def: { check: "less_than", value: 10, inclusive: false } } }
+                      ]
+                    }
+                  }
+                }
+              }
+            },
+            dir: {
+              _def: {
+                typeName: "ZodNativeEnum",
+                values: { Up: 0, Down: 1, "0": "Up", "1": "Down" }
+              }
+            }
+          }
+        }
+      }
+    };
+
+    const converted = toJsonSchema(complexZod);
+    expect(converted.additionalProperties).toBe(false);
+    expect(converted.properties?.choice).toEqual({
+      anyOf: [{ type: "string" }, { type: "number" }]
+    });
+    expect(converted.properties?.scores).toEqual({
+      type: "object",
+      additionalProperties: { type: "number" }
+    });
+    expect(converted.properties?.coords).toEqual({
+      type: "array",
+      prefixItems: [{ type: "number" }, { type: "number" }]
+    });
+    expect(converted.properties?.refined).toEqual({
+      type: "number",
+      exclusiveMinimum: 0,
+      exclusiveMaximum: 10
+    });
+    expect(converted.properties?.dir).toEqual({
+      type: "number",
+      enum: [0, 1]
+    });
+
+    // Exclusive bounds validation
+    expect(
+      (await validateArgs(converted.properties!.refined, 0)).success
+    ).toBe(false);
+    expect(
+      (await validateArgs(converted.properties!.refined, 10)).success
+    ).toBe(false);
+    expect(
+      (await validateArgs(converted.properties!.refined, 5)).success
+    ).toBe(true);
+  });
+
+  it("33. redacts value-level secrets (JWT, Bearer, sk-, ghp_, github_pat_, AKIA, PEM private keys)", () => {
+    const payload = {
+      jwt: "Token is eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123sig",
+      bearer: "Header: Bearer super_secret_token_999",
+      openai: "Key: sk-proj-abcdef1234567890",
+      githubClassic: "ghp_1234567890abcdefghij",
+      githubPat: "github_pat_11ABCDEFG_0123456789abcdef",
+      aws: "AKIAIOSFODNN7EXAMPLE",
+      pem: "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA\n-----END RSA PRIVATE KEY-----"
+    };
+
+    const clean = sanitizeAgentOutput(payload) as Record<string, string>;
+    expect(clean.jwt).toBe("Token is [REDACTED]");
+    expect(clean.bearer).toBe("Header: [REDACTED]");
+    expect(clean.openai).toBe("Key: [REDACTED]");
+    expect(clean.githubClassic).toBe("[REDACTED]");
+    expect(clean.githubPat).toBe("[REDACTED]");
+    expect(clean.aws).toBe("[REDACTED]");
+    expect(clean.pem).toBe("[REDACTED]");
+  });
+
+  it("34. enforces maxDepth, maxArrayLength, and maxTotalChars payload budgets across the whole tree", () => {
+    const deep = { a: { b: { c: { d: "too-deep" } } } };
+    expect(sanitizeAgentOutput(deep, { maxDepth: 2 })).toEqual({
+      a: { b: "[MaxDepth]" }
+    });
+
+    const longArray = [1, 2, 3, 4, 5, 6];
+    expect(sanitizeAgentOutput(longArray, { maxArrayLength: 3 })).toEqual([1, 2, 3]);
+
+    const hugeTree: Record<string, string> = {};
+    for (let i = 0; i < 40; i += 1) {
+      hugeTree[`item_${i}`] = "X".repeat(20);
+    }
+    const capped = sanitizeAgentOutput(hugeTree, { maxTotalChars: 140 });
+    expect(JSON.stringify(capped).length).toBeLessThanOrEqual(140);
+  });
+
+  it("35. dom2mcp/playwright helpers discover and execute tools across a Playwright-compatible page", async () => {
+    const bridge = createAgentBridge();
+    bridge.setContext("currency", "USD");
+    bridge.registerTool({
+      name: "add_item",
+      description: "Add item to basket",
+      inputSchema: {
+        type: "object",
+        required: ["sku"],
+        properties: { sku: { type: "string" } }
+      },
+      handler: ({ sku }) => ({ added: sku })
+    });
+
+    const mockPage: PlaywrightPageLike = {
+      evaluate: async <R, Arg = unknown>(
+        fn: ((arg: Arg) => R | Promise<R>) | (() => R | Promise<R>),
+        arg?: Arg
+      ): Promise<R> => {
+        return (fn as (a?: Arg) => R | Promise<R>)(arg);
+      }
+    };
+
+    const tools = await getPageTools(mockPage);
+    expect(tools.some((t) => t.name === "add_item")).toBe(true);
+
+    const ctx = await getPageContext(mockPage);
+    expect(ctx.currency?.value).toBe("USD");
+
+    const support = await detectPageWebMcpSupport(mockPage);
+    expect(support?.environment).toBe("browser");
+
+    const res = await callPageTool<{ added: string }>(mockPage, "add_item", { sku: "kb_75" });
+    expect(res.ok).toBe(true);
+    expect(res.data).toEqual({ added: "kb_75" });
+    expect(bridge.getAuditLog().at(-1)?.source).toBe("playwright");
+
+    bridge.destroy();
+    expect(await getPageTools(mockPage)).toEqual([]);
+    const missingBridgeRes = await callPageTool(mockPage, "add_item", { sku: "kb_75" });
+    expect(missingBridgeRes.ok).toBe(false);
+    expect(missingBridgeRes.code).toBe("BRIDGE_NOT_FOUND");
+  });
+
+  it("36. <AgentGuard /> uses unique useId() IDs, traps Tab focus inside modal, and restores focus on close", async () => {
+    const bridge = createAgentBridge({ exposeGlobal: false });
+    bridge.registerTool({
+      name: "wipe_logs",
+      description: "Wipe logs",
+      destructive: true,
+      handler: () => "wiped"
+    });
+
+    render(
+      <AgentProvider bridge={bridge}>
+        <button type="button" data-testid="trigger-btn">
+          Open Action
+        </button>
+        <AgentGuard />
+        <AgentGuard />
+      </AgentProvider>
+    );
+
+    const triggerBtn = screen.getByTestId("trigger-btn");
+    triggerBtn.focus();
+    expect(document.activeElement).toBe(triggerBtn);
+
+    const pendingCall = bridge.callTool("wipe_logs", {});
+    const dialogs = await screen.findAllByRole("alertdialog");
+    expect(dialogs).toHaveLength(2);
+    // Unique useId() IDs across multiple <AgentGuard /> instances
+    expect(dialogs[0]!.getAttribute("aria-labelledby")).not.toBe(
+      dialogs[1]!.getAttribute("aria-labelledby")
+    );
+
+    const rejectButtons = screen.getAllByRole("button", { name: "Reject" });
+    const approveButtons = screen.getAllByRole("button", { name: "Approve" });
+    expect(dialogs[0]!.contains(document.activeElement) || dialogs[1]!.contains(document.activeElement)).toBe(true);
+
+    // Tab wraps cleanly inside the modal
+    approveButtons[1]!.focus();
+    fireEvent.keyDown(window, { key: "Tab" });
+    expect(document.activeElement).toBe(rejectButtons[1]);
+
+    // Shift+Tab wraps backwards cleanly inside the modal
+    fireEvent.keyDown(window, { key: "Tab", shiftKey: true });
+    expect(document.activeElement).toBe(approveButtons[1]);
+
+    fireEvent.click(approveButtons[0]!);
+    expect(await pendingCall).toMatchObject({ ok: true, data: "wiped" });
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(document.activeElement).toBe(triggerBtn);
+  });
+
+  it("37. compiles strict JSX WebMCP attributes directly via src/react/jsx.d.ts", () => {
+    // Also verify boolean shorthand `toolautosubmit` typechecks cleanly under strict TS
+    const typedForm = (
+      <form toolname="typed_only" tooldescription="Typed check" toolautosubmit />
+    );
+    expect(typedForm.props.toolautosubmit).toBe(true);
+
+    render(
+      <form toolname="direct_form" tooldescription="Direct WebMCP form" toolautosubmit="">
+        <input
+          name="email"
+          toolparamtitle="Email"
+          toolparamdescription="User email address"
+          defaultValue="a@b.com"
+        />
+        <select name="role" toolparamtitle="Role" toolparamdescription="User role">
+          <option value="member">Member</option>
+        </select>
+        <textarea name="bio" toolparamtitle="Bio" toolparamdescription="Short biography" />
+      </form>
+    );
+
+    const form = document.querySelector('form[toolname="direct_form"]');
+    expect(form?.getAttribute("tooldescription")).toBe("Direct WebMCP form");
+    expect(form?.hasAttribute("toolautosubmit")).toBe(true);
+    expect(
+      document.querySelector("input[toolparamtitle='Email']")?.getAttribute("toolparamdescription")
+    ).toBe("User email address");
   });
 });

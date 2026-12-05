@@ -1,20 +1,21 @@
 ---
 name: dom2mcp
-description: Safely expose React and web app actions/forms to Chrome WebMCP (navigator.modelContext) and non-Chrome browser AI agents with schema validation and human approval guards.
+description: Safely expose React and web app actions/forms to Chrome WebMCP (document.modelContext / navigator.modelContext) and non-Chrome browser AI agents with schema validation, Playwright helpers, and human approval guards.
 ---
 
-# `dom2mcp` Integration Skill
+# `dom2mcp` Integration Skill (v0.2.0)
 
-Use this skill when making a React or vanilla web application controllable by browser AI agents via `dom2mcp`.
+Use this skill when making a React, TypeScript, or vanilla web application controllable by browser AI agents via `dom2mcp`.
 
-## Step 1: Detect the Pattern You Need
+## Step 1: Choose the Entrypoint
 
 - **React 18/19 app**: Import from `dom2mcp/react` (`AgentProvider`, `useAgentAction`, `useAgentContext`, `AgentGuard`, `AgentXRay`).
 - **Vanilla JS/TS or custom framework**: Import from `dom2mcp` (`createAgentBridge`, `getDefaultBridge`, `detectWebMcpSupport`).
+- **Playwright / Browser E2E Runners**: Import from `dom2mcp/playwright` (`getPageTools`, `callPageTool`, `getPageContext`).
 
 ## Step 2: Wrap the Root with `<AgentProvider>` and `<AgentGuard />`
 
-Always mount `<AgentGuard />` inside `<AgentProvider>` so any `destructive: true` or `confirm: "always"` tool can request human approval:
+Always mount `<AgentGuard />` inside `<AgentProvider>` so any `destructive: true` or `confirm: "always"` tool can request human approval. `<AgentProvider>` uses `mount()`/`unmount()` and is `<StrictMode>`-safe.
 
 ```tsx
 import { AgentProvider, AgentGuard, AgentXRay } from "dom2mcp/react";
@@ -32,16 +33,17 @@ export function RootLayout({ children }: { children: React.ReactNode }) {
 
 ## Step 3: Expose Actions with `useAgentAction`
 
-1. Choose a clear `snake_case` `name` and accurate `description`.
-2. Define a strict `inputSchema` (JSON Schema with `additionalProperties: false`, Zod schema, or Standard Schema v1).
+1. Choose a `name` matching `/^[a-zA-Z0-9._-]{1,128}$/` (prefer `snake_case`) and write a clear `description` (plus optional `title` and `outputSchema`).
+2. Define a strict `inputSchema` (JSON Schema with `additionalProperties: false`, Zod v3/v4 schema, Standard Schema v1, or Standard JSON Schema v1).
 3. Mark mutations that delete data, transfer funds, or change permissions with `destructive: true` (or `confirm: "always"`).
 4. Set `readOnlyHint: true` and `confirm: "never"` for pure read queries.
 5. Set `maxCallsPerMinute` on expensive or external-side-effect actions.
-6. Spread `formProps` onto `<form {...formProps}>` to emit declarative WebMCP attributes (`toolname`, `tooldescription`, `data-agent-action`).
+6. Spread `formProps` onto `<form {...formProps}>` — it emits `toolname`, `tooldescription`, `toolautosubmit?`, `data-agent-action`, and wires `onSubmit` (`preventDefault()`, `FormData`, and WebMCP `event.agentInvoked` / `event.respondWith()`).
 
 ```tsx
 const { formProps, invoke, isRunning, lastError } = useAgentAction({
   name: "create_ticket",
+  title: "Create Support Ticket",
   description: "Create a support ticket with title and priority",
   confirm: "destructive",
   destructive: false,
@@ -63,10 +65,11 @@ const { formProps, invoke, isRunning, lastError } = useAgentAction({
 
 Use `useAgentContext(key, value, description)` for non-sensitive UI state (active filters, cart summary, current route) so agents can call `get_page_context` instead of scraping the DOM. Never put raw passwords, tokens, or secrets into `useAgentContext`.
 
-## Anti-Patterns to Avoid
+## Step 5: Anti-Patterns to Avoid
 
 - Do NOT expose generic `click_element` or `execute_script` tools.
+- Do NOT enable `unsafeExposeDevtools: true` in production (`window.__DOM2MCP__` must remain an unprivileged facade).
 - Do NOT omit `inputSchema` on parameterized tools.
 - Do NOT set `confirm: "never"` on destructive operations.
 - Do NOT omit `<AgentGuard />` when registering `destructive: true` or `confirm: "always"` tools.
-- Do NOT pass `sanitize: false` unless explicitly required for trusted internal binary/text payloads.
+- Do NOT pass `sanitize: false` unless explicitly required for trusted internal payloads.

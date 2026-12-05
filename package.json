@@ -1,7 +1,7 @@
 {
   "name": "dom2mcp",
-  "version": "0.1.0",
-  "description": "Make any React or web app controllable by Chrome WebMCP (navigator.modelContext) and browser AI agents in 1 line — with schema validation, human approval guards, and non-Chrome fallback.",
+  "version": "0.2.0",
+  "description": "Make any React or web app controllable by Chrome WebMCP (document.modelContext / navigator.modelContext) and browser AI agents in 1 line — with schema validation, human approval guards, Playwright helpers, and non-Chrome fallback.",
   "type": "module",
   "main": "./dist/index.cjs",
   "module": "./dist/index.js",
@@ -16,7 +16,14 @@
       "types": "./dist/react.d.ts",
       "import": "./dist/react.js",
       "require": "./dist/react.cjs"
-    }
+    },
+    "./playwright": {
+      "types": "./dist/playwright.d.ts",
+      "import": "./dist/playwright.js",
+      "require": "./dist/playwright.cjs"
+    },
+    "./llms.txt": "./llms.txt",
+    "./package.json": "./package.json"
   },
   "files": [
     "dist",
@@ -25,7 +32,9 @@
     "LICENSE",
     "AGENTS.md",
     "llms.txt",
-    "skills"
+    "llms-full.txt",
+    "skills",
+    "registry"
   ],
   "sideEffects": false,
   "scripts": {
@@ -42,9 +51,11 @@
     "model-context",
     "ai-agents",
     "browser-agents",
+    "playwright",
     "react",
     "human-in-the-loop",
     "zod",
+    "standard-schema",
     "typescript",
     "zero-dependencies"
   ],

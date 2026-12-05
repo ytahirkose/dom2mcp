@@ -1,4 +1,13 @@
-import { useEffect, useSyncExternalStore, type CSSProperties, type ReactNode } from "react";
+import {
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type CSSProperties,
+  type ReactNode
+} from "react";
+import { createPortal } from "react-dom";
 import type { PendingApproval } from "../types";
 import { SSR_BRIDGE_SNAPSHOT, useAgentBridge } from "./context";
 
@@ -17,6 +26,9 @@ export interface AgentGuardProps {
 }
 
 const getServerSnapshot = () => SSR_BRIDGE_SNAPSHOT;
+
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 const OVERLAY_STYLE: CSSProperties = {
   position: "fixed",
@@ -56,9 +68,17 @@ const PRE_STYLE: CSSProperties = {
   maxHeight: "220px"
 };
 
+function getFocusableElements(container: HTMLElement): HTMLElement[] {
+  return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+    (el) => !el.hasAttribute("disabled") && el.tabIndex !== -1
+  );
+}
+
 /**
  * Accessible human-in-the-loop approval modal for pending `AgentBridge` actions.
- * Press `Escape` or click Reject to deny execution, or Approve to proceed.
+ * Portals into `document.body` on the client (SSR-safe), uses React `useId()`
+ * for ARIA attributes, captures and traps Tab focus, restores focus on close,
+ * and supports `Escape` to reject.
  */
 export function AgentGuard({
   renderPrompt,
@@ -72,8 +92,57 @@ export function AgentGuard({
     getServerSnapshot
   );
 
-  const pending = snapshot.pendingApprovals[0];
+  const [isClient, setIsClient] = useState(false);
+  useEffect(() => {
+    setIsClient(true);
+  }, []);
 
+  const baseId = useId();
+  const titleId = `${baseId}-title`;
+  const descId = `${baseId}-desc`;
+
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const wasOpenRef = useRef(false);
+
+  const pending = snapshot.pendingApprovals[0];
+  const isOpen = Boolean(pending) && isClient;
+
+  // Capture focus on open, focus dialog/first control, and restore focus on close
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+
+    if (isOpen && !wasOpenRef.current) {
+      wasOpenRef.current = true;
+      previousFocusRef.current =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null;
+
+      if (!renderPrompt && dialogRef.current) {
+        const focusables = getFocusableElements(dialogRef.current);
+        const initialTarget = focusables[0] ?? dialogRef.current;
+        initialTarget.focus();
+      }
+    } else if (!isOpen && wasOpenRef.current) {
+      wasOpenRef.current = false;
+      const prev = previousFocusRef.current;
+      previousFocusRef.current = null;
+      if (prev && prev.isConnected) {
+        prev.focus();
+      }
+    }
+  }, [isOpen, renderPrompt]);
+
+  useEffect(() => {
+    return () => {
+      const prev = previousFocusRef.current;
+      previousFocusRef.current = null;
+      if (prev && prev.isConnected) {
+        prev.focus();
+      }
+    };
+  }, []);
+
+  // Keyboard handling: Escape to reject + Tab focus trap
   useEffect(() => {
     if (!pending || typeof window === "undefined") return;
 
@@ -81,6 +150,31 @@ export function AgentGuard({
       if (event.key === "Escape") {
         event.preventDefault();
         bridge.reject(pending.id, "Rejected via Escape key");
+        return;
+      }
+
+      if (event.key === "Tab" && !renderPrompt && dialogRef.current) {
+        const focusables = getFocusableElements(dialogRef.current);
+        if (focusables.length === 0) {
+          event.preventDefault();
+          dialogRef.current.focus();
+          return;
+        }
+        const first = focusables[0]!;
+        const last = focusables[focusables.length - 1]!;
+        const active = document.activeElement;
+
+        if (event.shiftKey) {
+          if (active === first || !dialogRef.current.contains(active)) {
+            event.preventDefault();
+            last.focus();
+          }
+        } else {
+          if (active === last || !dialogRef.current.contains(active)) {
+            event.preventDefault();
+            first.focus();
+          }
+        }
       }
     };
 
@@ -88,9 +182,9 @@ export function AgentGuard({
     return () => {
       window.removeEventListener("keydown", handleKeyDown);
     };
-  }, [bridge, pending]);
+  }, [bridge, pending, renderPrompt]);
 
-  if (!pending) {
+  if (!pending || !isClient || typeof document === "undefined" || !document.body) {
     return null;
   }
 
@@ -110,18 +204,23 @@ export function AgentGuard({
   };
 
   if (renderPrompt) {
-    return <>{renderPrompt({ pending, formattedArgs, approve, reject })}</>;
+    return createPortal(
+      <>{renderPrompt({ pending, formattedArgs, approve, reject })}</>,
+      document.body
+    );
   }
 
   const riskLabel = pending.destructive ? "Destructive Action" : "Confirmation Required";
 
-  return (
+  return createPortal(
     <div style={OVERLAY_STYLE} data-dom2mcp-guard="overlay">
       <div
+        ref={dialogRef}
         role="alertdialog"
         aria-modal="true"
-        aria-labelledby="dom2mcp-guard-title"
-        aria-describedby="dom2mcp-guard-desc"
+        aria-labelledby={titleId}
+        aria-describedby={descId}
+        tabIndex={-1}
         style={DIALOG_STYLE}
       >
         <div
@@ -151,14 +250,14 @@ export function AgentGuard({
         </div>
 
         <h2
-          id="dom2mcp-guard-title"
+          id={titleId}
           style={{ margin: "0 0 6px", fontSize: "17px", fontWeight: 600 }}
         >
           Allow agent to run <code>{pending.toolName}</code>?
         </h2>
 
         <p
-          id="dom2mcp-guard-desc"
+          id={descId}
           style={{ margin: 0, fontSize: "13px", color: "#cbd5e1", lineHeight: 1.5 }}
         >
           {pending.description}
@@ -203,6 +302,7 @@ export function AgentGuard({
           </button>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 }

@@ -14,7 +14,9 @@ const AgentBridgeContext = createContext<AgentBridge | null>(null);
 const SSR_WEBMCP_INFO: WebMcpSupportInfo = {
   supported: false,
   environment: "ssr",
+  namespace: null,
   hasNavigator: false,
+  hasDocument: false,
   hasModelContext: false,
   hasRegisterTool: false,
   hasUnregisterTool: false,
@@ -39,6 +41,8 @@ export interface AgentProviderProps {
 
 /**
  * Provides an `AgentBridge` instance to all descendant React hooks and components.
+ * Uses `mount()` / `unmount()` in `useEffect` so React 18/19 `<StrictMode>`
+ * double-invocations cleanly re-attach `window.__DOM2MCP__` and native WebMCP tools.
  */
 export function AgentProvider({
   bridge,
@@ -46,7 +50,7 @@ export function AgentProvider({
   children
 }: AgentProviderProps) {
   const [ownedBridge] = useState<AgentBridge | null>(() =>
-    bridge ? null : createAgentBridge(options)
+    bridge ? null : createAgentBridge({ ...options, autoMount: false })
   );
 
   const activeBridge = useMemo(
@@ -56,8 +60,9 @@ export function AgentProvider({
 
   useEffect(() => {
     if (!ownedBridge) return;
+    ownedBridge.mount();
     return () => {
-      ownedBridge.destroy();
+      ownedBridge.unmount();
     };
   }, [ownedBridge]);
 

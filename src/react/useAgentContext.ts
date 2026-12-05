@@ -1,5 +1,8 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useLayoutEffect, useRef } from "react";
 import { useAgentBridge } from "./context";
+
+const useIsomorphicLayoutEffect =
+  typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
 function safeSerializeValue(value: unknown): string {
   if (value === undefined) return "undefined";
@@ -29,8 +32,11 @@ export function useAgentContext(
 ): void {
   const bridge = useAgentBridge();
   const valueRef = useRef(value);
-  valueRef.current = value;
   const serialized = safeSerializeValue(value);
+
+  useIsomorphicLayoutEffect(() => {
+    valueRef.current = value;
+  });
 
   useEffect(() => {
     bridge.setContext(key, valueRef.current, description);

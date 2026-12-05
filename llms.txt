@@ -1,17 +1,62 @@
-# dom2mcp
+# dom2mcp (v0.2.0)
 
-> Zero-dependency TypeScript bridge making any React or web app controllable by Chrome WebMCP (`navigator.modelContext` + declarative `<form toolname="..." tooldescription="...">`) and non-Chrome browser AI agents (`window.__DOM2MCP__`), with schema validation, human-in-the-loop approval guards, rate limiting, output sanitization, and audit logging.
+> Zero-dependency TypeScript bridge making any React or web app controllable by Chrome WebMCP (`document.modelContext` / `navigator.modelContext` + declarative `<form toolname="..." tooldescription="...">`) and non-Chrome browser AI agents (`window.__DOM2MCP__`), with schema validation, human-in-the-loop approval guards, Playwright helpers, output sanitization, and audit logging.
 
-## Entrypoints
+## Documentation & Assets
 
-- `dom2mcp`: Core engine (`AgentBridge`, `createAgentBridge`, `getDefaultBridge`, `detectWebMcpSupport`, `toJsonSchema`, `validateArgs`, `sanitizeAgentOutput`, TypeScript types)
-- `dom2mcp/react`: React 18/19 bindings (`"use client"`, `AgentProvider`, `useAgentBridge`, `useAgentAction`, `useAgentContext`, `AgentGuard`, `AgentXRay`)
+- [llms-full.txt](./llms-full.txt): Complete TypeScript reference, schemas, error codes, and recipes
+- [README.md](./README.md): Quick start, API reference, and shadcn/ui integration
+- [AGENTS.md](./AGENTS.md): Consumer-focused AI coding agent safety and integration rules
+- [SKILL.md](./skills/dom2mcp/SKILL.md): Step-by-step agent skill for wiring `dom2mcp` into apps
+- [registry/agent-guard.json](./registry/agent-guard.json): shadcn v4 custom registry block wrapping `<AgentGuard />` with `AlertDialog`
+- [demo/index.html](./demo/index.html): Standalone storefront + simulated browser agent interactive playground
 
-## Key Capabilities
+## Package Entrypoints
 
-- Dual-mode registration: registers tools on Chrome `navigator.modelContext.registerTool` when available and maintains a full fallback registry (`listTools`, `callTool`, `window.__DOM2MCP__`) in all browsers and test environments.
-- Universal schema adapter (`toJsonSchema`, `validateArgs`): supports plain JSON Schema objects, duck-typed Zod v3 (`_def.typeName`) and Zod v4 (`_zod.def` / `.def`) schemas without bundling `zod`, and Standard Schema v1 (`~standard.validate`).
-- Human-in-the-loop safety: `confirm: "never" | "destructive" | "always"`, `approve(id)`, `reject(id, reason)`, `approvalTimeoutMs`, `AbortSignal`, and accessible `<AgentGuard />` (`role="alertdialog"`, `aria-modal="true"`, Escape to reject, `renderPrompt` customization).
-- Security hardening: `sanitizeAgentOutput` redacts `password`, `token`, `secret`, `authorization`, `cookie`, `apiKey`, `creditCard`, `ssn`, strips `<script>`/`<style>` and invisible Unicode prompt-injection characters, caps string lengths (`maxOutputChars`), and breaks circular references.
-- Observability & control: per-tool sliding-window rate limiter (`maxCallsPerMinute`), live read-only page context (`setContext` / `get_page_context`), structured audit log (`getAuditLog`), and `<AgentXRay />` developer HUD.
+- `dom2mcp`: Core engine (`AgentBridge`, `createAgentBridge`, `getDefaultBridge`, `detectWebMcpSupport`, `toJsonSchema`, `validateArgs`, `sanitizeAgentOutput`, types)
+- `dom2mcp/react`: React 18/19 Client bindings (`"use client"`, `AgentProvider`, `useAgentBridge`, `useAgentAction`, `useAgentContext`, `AgentGuard`, `AgentXRay`, JSX attributes)
+- `dom2mcp/playwright`: Zero-dependency Playwright helpers (`getPageTools`, `callPageTool`, `getPageContext`, `detectPageWebMcpSupport`)
+
+## Core Quick Pattern (React 18/19)
+
+```tsx
+import { AgentProvider, AgentGuard, useAgentAction } from "dom2mcp/react";
+
+function OrderForm() {
+  const { formProps, isRunning } = useAgentAction({
+    name: "submit_order",
+    description: "Place the current shopping cart order",
+    destructive: true,
+    handler: async (args) => api.checkout(args)
+  });
+  return <form {...formProps}><button type="submit" disabled={isRunning}>Place Order</button></form>;
+}
+```
+
+## Chrome WebMCP 2026 Spec Alignment
+
+- Namespace order: checks `document.modelContext` first, then `navigator.modelContext`; `detectWebMcpSupport()` reports `namespace: "document" | "navigator" | null`.
+- Native registration: calls `registerTool(tool, { signal })` with `AbortController` cleanup, guards sync/async rejections (`Promise.resolve(...).catch(() => {})`), calls `unregisterTool(name)`, and falls back to `provideContext({ tools })` / `clearContext()` when `registerTool` is absent.
+- Tab-focus confirmation: passes WebMCP's 2nd `execute(args, client)` parameter (`client?.requestUserInteraction?.(...)`) around `requestHumanApproval`.
+- Tool contract: validates names eagerly against `/^[a-zA-Z0-9._-]{1,128}$/` and emits optional `title`, `outputSchema`, and annotations (`readOnlyHint`, `destructiveHint`, `consequentialHint`).
+
+## Privilege Isolation & React 18/19 Safety
+
+- `window.__DOM2MCP__` exposes ONLY `{ version, listTools, callTool, getContext, detectWebMcpSupport }` by default (`unsafeExposeDevtools: false`). Privileged methods (`approve`, `reject`, `getPendingApprovals`, `getAuditLog`, `bridge`) are strictly omitted unless explicitly opted in.
+- Multi-provider ownership guard prevents secondary `<AgentProvider>` mounts from clobbering an active `window.__DOM2MCP__` owner and hands off ownership cleanly on unmount.
+- `AgentBridge.mount()` / `unmount()` makes `<AgentProvider>` 100% React 18/19 `<StrictMode>` safe across double-invocations.
+- `useAgentAction` moves ref mutations out of render (`useLayoutEffect`), tracks `isRunning` / `lastResult` / `lastError` reactively even when invoked by Chrome WebMCP or `window.__DOM2MCP__.callTool()`, uses a granular `useSyncExternalStore` selector for `webMcpSupported`, re-registers when dynamic schemas change, and attaches `formProps.onSubmit` (`preventDefault()`, `FormData` coercion, `toolautosubmit`, and WebMCP `event.agentInvoked` / `event.respondWith()`).
+- JSX module augmentation (`src/react/jsx.d.ts`) types `toolname`, `tooldescription`, `toolautosubmit`, `toolparamdescription`, and `toolparamtitle` on React form/input/select/textarea elements.
+
+## Universal Schema Engine
+
+- `toJsonSchema(schema)` order: Standard JSON Schema v1 (`~standard.jsonSchema.input({ target: "draft-2020-12" })`) -> native `.toJSONSchema()` -> duck-typed Zod v3/v4 (`ZodObject`, `ZodString`, `ZodNumber` inclusive/exclusive bounds, `ZodBoolean`, `ZodEnum`, `ZodNativeEnum`, `ZodLiteral`, `ZodArray`, `ZodTuple` `prefixItems`, `ZodRecord` `additionalProperties`, `ZodUnion`/`ZodDiscriminatedUnion` `anyOf`, `ZodEffects`/`ZodPipe`/`ZodTransform`, Zod v4 `catchall: never`) -> Standard Schema v1 -> plain JSON Schema.
+- `validateArgs(schema, input)` enforces `additionalProperties: false` even when `properties` is omitted and caps `schema.pattern` length at `<= 256` against ReDoS.
+
+## Security, HITL, Observability & Error Codes
+
+- Human approval policies: `confirm: "never" | "destructive" | "always"`, `approvalTimeoutMs`, `AbortSignal`, and portaled `<AgentGuard />` (`useId()`, Tab focus trap, focus restoration, Escape-to-reject).
+- `sanitizeAgentOutput`: tokenized sensitive key matching (avoids `"secretary"` / `"tokenizer"` false positives), value-level secret redaction (JWT `eyJ...`, `Bearer ...`, `sk-...`, `ghp_...`, `github_pat_...`, `AKIA...`, PEM private keys), HTML comment (`<!--...-->`) + `<script>`/`<style>`/`<noscript>`/`<template>` + invisible Unicode stripping, `Error.message` sanitization, `maxOutputChars`, `maxDepth`, `maxArrayLength`, `maxTotalChars`, and circular ref breaking.
+- Audit & inspection: sliding-window rate limiter (`maxCallsPerMinute`), `setContext`/`useAgentContext` (`get_page_context`), structured `getAuditLog()`, and portaled `<AgentXRay />` pulsing `[data-agent-action]` targets.
+- Error codes: `TOOL_NOT_FOUND`, `RATE_LIMIT_EXCEEDED`, `VALIDATION_ERROR`, `APPROVAL_REJECTED`, `APPROVAL_TIMEOUT`, `EXECUTION_TIMEOUT`, `EXECUTION_ERROR`, `ABORTED`, `BRIDGE_NOT_FOUND`.
 - 100% SSR-safe (`typeof window !== "undefined"`, `renderToString` compatible).

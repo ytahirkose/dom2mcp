@@ -2,24 +2,63 @@ import type { SanitizeOptions } from "../types";
 
 const DEFAULT_SENSITIVE_PATTERNS = [
   "password",
+  "passwords",
   "token",
   "secret",
+  "secrets",
   "authorization",
   "cookie",
+  "cookies",
   "apikey",
   "creditcard",
-  "ssn"
+  "ssn",
+  "credential",
+  "credentials",
+  "passphrase"
 ];
 
 const DEFAULT_MAX_OUTPUT_CHARS = 8000;
+const DEFAULT_MAX_DEPTH = 12;
+const DEFAULT_MAX_ARRAY_LENGTH = 100;
+const DEFAULT_MAX_TOTAL_CHARS = 32_000;
 const DEFAULT_REDACTED_PLACEHOLDER = "[REDACTED]";
 const TRUNCATION_SUFFIX = "... [TRUNCATED]";
 
-// Matches <script>...</script> and <style>...</style> blocks, plus unclosed tags.
-const SCRIPT_STYLE_BLOCK_RE = /<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>|<\/?(script|style)\b[^>]*>/gi;
+// Matches HTML comments <!--...-->
+const HTML_COMMENT_RE = /<!--[\s\S]*?-->/g;
+
+// Matches <script>, <style>, <noscript>, <template> blocks, plus unclosed tags.
+const DANGEROUS_TAG_BLOCK_RE =
+  /<(script|style|noscript|template)\b[^>]*>[\s\S]*?<\/\1\s*>|<\/?(script|style|noscript|template)\b[^>]*>/gi;
 
 // Matches zero-width characters, bidirectional overrides, formatting chars, BOM, and Unicode tag smuggling blocks.
-const INVISIBLE_UNICODE_RE = /[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF\u{E0000}-\u{E007F}]/gu;
+const INVISIBLE_UNICODE_RE =
+  /[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF\u{E0000}-\u{E007F}]/gu;
+
+// Value-level secret detectors applied before truncation.
+const PEM_PRIVATE_KEY_RE =
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g;
+const JWT_TOKEN_RE = /\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{2,}\b/g;
+const BEARER_TOKEN_RE = /\bBearer\s+[A-Za-z0-9._~+/=-]{6,}/gi;
+const OPENAI_KEY_RE = /\bsk-[A-Za-z0-9_-]{10,}\b/g;
+const GITHUB_CLASSIC_TOKEN_RE = /\bgh[pousr]_[A-Za-z0-9]{12,}\b/g;
+const GITHUB_PAT_RE = /\bgithub_pat_[A-Za-z0-9_]{12,}\b/g;
+const AWS_ACCESS_KEY_RE = /\bAKIA[0-9A-Z]{12,}\b/g;
+
+interface SanitizeStringOptions {
+  maxOutputChars: number;
+  stripHtmlTags: boolean;
+  stripInvisibleUnicode: boolean;
+  redactSecrets: boolean;
+  placeholder: string;
+}
+
+interface TreeBudget {
+  used: number;
+  limit: number;
+  maxDepth: number;
+  maxArrayLength: number;
+}
 
 function normalizeKey(key: string): { compact: string; words: string[] } {
   const words = key
@@ -38,33 +77,48 @@ function isSensitiveKey(key: string, sensitiveSet: Set<string>): boolean {
   if (sensitiveSet.has(key.toLowerCase()) || sensitiveSet.has(compact)) {
     return true;
   }
+
   for (const word of words) {
     if (sensitiveSet.has(word)) {
       return true;
     }
   }
-  for (const pattern of sensitiveSet) {
-    if (pattern.length >= 4 && compact.includes(pattern)) {
-      // Avoid redacting benign plural counts like "maxTokens" unless exact/singular token
-      if (pattern === "token" && compact.endsWith("tokens") && !words.includes("token")) {
-        continue;
+
+  // Match multi-word combinations (e.g. "user_api_key" -> "apikey", "userCreditCard" -> "creditcard")
+  for (let start = 0; start < words.length; start += 1) {
+    let joined = words[start]!;
+    for (let end = start + 1; end < words.length; end += 1) {
+      joined += words[end]!;
+      if (sensitiveSet.has(joined)) {
+        return true;
       }
-      return true;
     }
   }
+
   return false;
 }
 
-function sanitizeString(
-  raw: string,
-  opts: Required<Pick<SanitizeOptions, "maxOutputChars" | "stripHtmlTags" | "stripInvisibleUnicode">>
-): string {
+function redactStringSecrets(text: string, placeholder: string): string {
+  return text
+    .replace(PEM_PRIVATE_KEY_RE, placeholder)
+    .replace(JWT_TOKEN_RE, placeholder)
+    .replace(BEARER_TOKEN_RE, placeholder)
+    .replace(OPENAI_KEY_RE, placeholder)
+    .replace(GITHUB_PAT_RE, placeholder)
+    .replace(GITHUB_CLASSIC_TOKEN_RE, placeholder)
+    .replace(AWS_ACCESS_KEY_RE, placeholder);
+}
+
+function sanitizeString(raw: string, opts: SanitizeStringOptions): string {
   let text = raw;
   if (opts.stripHtmlTags) {
-    text = text.replace(SCRIPT_STYLE_BLOCK_RE, "");
+    text = text.replace(HTML_COMMENT_RE, "").replace(DANGEROUS_TAG_BLOCK_RE, "");
   }
   if (opts.stripInvisibleUnicode) {
     text = text.replace(INVISIBLE_UNICODE_RE, "");
+  }
+  if (opts.redactSecrets) {
+    text = redactStringSecrets(text, opts.placeholder);
   }
   if (opts.maxOutputChars > 0 && text.length > opts.maxOutputChars) {
     const sliceLimit = Math.max(0, opts.maxOutputChars - TRUNCATION_SUFFIX.length);
@@ -73,65 +127,116 @@ function sanitizeString(
   return text;
 }
 
+function consumeStringBudget(text: string, budget: TreeBudget): string {
+  if (budget.limit <= 0 || !Number.isFinite(budget.limit)) {
+    return text;
+  }
+  const needed = text.length + 2;
+  if (budget.used + needed <= budget.limit) {
+    budget.used += needed;
+    return text;
+  }
+
+  const available = Math.max(0, budget.limit - budget.used - 2);
+  budget.used = budget.limit;
+  if (available === 0) {
+    return "";
+  }
+  if (available >= TRUNCATION_SUFFIX.length) {
+    return text.slice(0, available - TRUNCATION_SUFFIX.length) + TRUNCATION_SUFFIX;
+  }
+  return text.slice(0, available);
+}
+
+function consumeScalarBudget(serializedLength: number, budget: TreeBudget): void {
+  if (budget.limit > 0 && Number.isFinite(budget.limit)) {
+    budget.used += serializedLength;
+  }
+}
+
 function sanitizeValue(
   value: unknown,
   ancestors: WeakSet<object>,
   sensitiveSet: Set<string>,
-  placeholder: string,
-  strOpts: Required<Pick<SanitizeOptions, "maxOutputChars" | "stripHtmlTags" | "stripInvisibleUnicode">>
+  strOpts: SanitizeStringOptions,
+  budget: TreeBudget,
+  depth: number
 ): unknown {
   if (value === null || value === undefined) {
+    consumeScalarBudget(4, budget);
     return value;
   }
 
   if (typeof value === "string") {
-    return sanitizeString(value, strOpts);
+    return consumeStringBudget(sanitizeString(value, strOpts), budget);
   }
 
   if (typeof value === "number" || typeof value === "boolean") {
+    consumeScalarBudget(String(value).length, budget);
     return value;
   }
 
   if (typeof value === "bigint") {
-    return value.toString();
+    return consumeStringBudget(value.toString(), budget);
   }
 
   if (typeof value === "function") {
-    return "[Function]";
+    return consumeStringBudget("[Function]", budget);
   }
 
   if (typeof value === "symbol") {
-    return value.toString();
+    return consumeStringBudget(value.toString(), budget);
   }
 
   if (typeof value !== "object") {
-    return String(value);
+    return consumeStringBudget(sanitizeString(String(value), strOpts), budget);
   }
 
   if (value instanceof Date) {
-    return Number.isNaN(value.getTime()) ? "Invalid Date" : value.toISOString();
+    const iso = Number.isNaN(value.getTime()) ? "Invalid Date" : value.toISOString();
+    return consumeStringBudget(iso, budget);
   }
 
   if (value instanceof RegExp) {
-    return value.toString();
+    return consumeStringBudget(value.toString(), budget);
   }
 
   if (ancestors.has(value)) {
-    return "[Circular]";
+    return consumeStringBudget("[Circular]", budget);
+  }
+
+  if (depth >= budget.maxDepth) {
+    return consumeStringBudget("[MaxDepth]", budget);
   }
 
   ancestors.add(value);
   try {
-    if (Array.isArray(value)) {
-      return value.map((item) =>
-        sanitizeValue(item, ancestors, sensitiveSet, placeholder, strOpts)
-      );
-    }
+    if (Array.isArray(value) || value instanceof Set) {
+      const sourceArr = Array.isArray(value) ? value : Array.from(value);
+      const maxLen =
+        budget.maxArrayLength >= 0 && Number.isFinite(budget.maxArrayLength)
+          ? Math.min(sourceArr.length, budget.maxArrayLength)
+          : sourceArr.length;
 
-    if (value instanceof Set) {
-      return Array.from(value).map((item) =>
-        sanitizeValue(item, ancestors, sensitiveSet, placeholder, strOpts)
-      );
+      consumeScalarBudget(2, budget);
+      const out: unknown[] = [];
+      for (let i = 0; i < maxLen; i += 1) {
+        const commaCost = i > 0 ? 1 : 0;
+        if (
+          budget.limit > 0 &&
+          Number.isFinite(budget.limit) &&
+          budget.used + commaCost + 2 > budget.limit
+        ) {
+          break;
+        }
+        if (commaCost > 0) {
+          consumeScalarBudget(1, budget);
+        }
+        out.push(
+          sanitizeValue(sourceArr[i], ancestors, sensitiveSet, strOpts, budget, depth + 1)
+        );
+      }
+      return out;
     }
 
     const entries: Array<[string, unknown]> =
@@ -145,13 +250,33 @@ function sanitizeValue(
             ]
           : Object.entries(value);
 
+    consumeScalarBudget(2, budget);
     const out: Record<string, unknown> = {};
+    let written = 0;
     for (const [key, entryVal] of entries) {
-      if (isSensitiveKey(key, sensitiveSet)) {
-        out[key] = placeholder;
-      } else {
-        out[key] = sanitizeValue(entryVal, ancestors, sensitiveSet, placeholder, strOpts);
+      const keyCost = key.length + 3 + (written > 0 ? 1 : 0);
+      if (
+        budget.limit > 0 &&
+        Number.isFinite(budget.limit) &&
+        budget.used + keyCost + 2 > budget.limit
+      ) {
+        break;
       }
+      consumeScalarBudget(keyCost, budget);
+
+      if (isSensitiveKey(key, sensitiveSet)) {
+        out[key] = consumeStringBudget(strOpts.placeholder, budget);
+      } else {
+        out[key] = sanitizeValue(
+          entryVal,
+          ancestors,
+          sensitiveSet,
+          strOpts,
+          budget,
+          depth + 1
+        );
+      }
+      written += 1;
     }
     return out;
   } finally {
@@ -160,10 +285,11 @@ function sanitizeValue(
 }
 
 /**
- * Sanitizes tool outputs before returning them to AI agents or audit logs:
- * - Redacts sensitive fields (`password`, `token`, `secret`, `authorization`, `cookie`, `apiKey`, `creditCard`, `ssn`, plus custom keys)
- * - Strips `<script>` / `<style>` tags and invisible Unicode prompt-injection characters
- * - Truncates oversized strings to `maxOutputChars`
+ * Sanitizes tool outputs, error messages, and audit entries:
+ * - Tokenized sensitive key redaction (`password`, `token`, `secret`, `authorization`, `cookie`, `apiKey`, `creditCard`, `ssn`, plus `redactKeys`) without false positives on words like `secretary` or `tokenizer`
+ * - Value-level secret redaction (JWT `eyJ...`, `Bearer ...`, `sk-...`, `ghp_...`, `github_pat_...`, `AKIA...`, PEM private keys)
+ * - Strips HTML comments (`<!--...-->`), `<script>`, `<style>`, `<noscript>`, `<template>`, and invisible Unicode prompt-injection chars
+ * - Enforces `maxOutputChars`, `maxDepth`, `maxArrayLength`, and total serialized character budget (`maxTotalChars`)
  * - Safely breaks circular object references
  */
 export function sanitizeAgentOutput(
@@ -182,11 +308,21 @@ export function sanitizeAgentOutput(
   }
 
   const placeholder = options.redactedPlaceholder ?? DEFAULT_REDACTED_PLACEHOLDER;
-  const strOpts = {
-    maxOutputChars: options.maxOutputChars ?? DEFAULT_MAX_OUTPUT_CHARS,
+  const maxOutputChars = options.maxOutputChars ?? DEFAULT_MAX_OUTPUT_CHARS;
+  const strOpts: SanitizeStringOptions = {
+    maxOutputChars,
     stripHtmlTags: options.stripHtmlTags ?? true,
-    stripInvisibleUnicode: options.stripInvisibleUnicode ?? true
+    stripInvisibleUnicode: options.stripInvisibleUnicode ?? true,
+    redactSecrets: options.redactSecrets ?? true,
+    placeholder
   };
 
-  return sanitizeValue(value, new WeakSet<object>(), sensitiveSet, placeholder, strOpts);
+  const budget: TreeBudget = {
+    used: 0,
+    limit: options.maxTotalChars ?? DEFAULT_MAX_TOTAL_CHARS,
+    maxDepth: options.maxDepth ?? DEFAULT_MAX_DEPTH,
+    maxArrayLength: options.maxArrayLength ?? DEFAULT_MAX_ARRAY_LENGTH
+  };
+
+  return sanitizeValue(value, new WeakSet<object>(), sensitiveSet, strOpts, budget, 0);
 }

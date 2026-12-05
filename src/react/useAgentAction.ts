@@ -1,38 +1,68 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type FormEvent,
+  type FormEventHandler
+} from "react";
+import { toJsonSchema } from "../core/schema";
 import type {
   AgentCallResult,
   AgentToolHandlerContext,
   AgentToolSchema,
   ConfirmPolicy,
   FormToolAttributes,
+  JsonSchemaObject,
   SanitizeOptions
 } from "../types";
-import { SSR_BRIDGE_SNAPSHOT, useAgentBridge } from "./context";
+import { useAgentBridge } from "./context";
+
+const useIsomorphicLayoutEffect =
+  typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
 export interface UseAgentActionOptions<
   TArgs = Record<string, unknown>,
   TResult = unknown
 > {
   name: string;
+  title?: string;
   description: string;
   inputSchema?: AgentToolSchema;
+  outputSchema?: AgentToolSchema;
   handler: (args: TArgs, context: AgentCallContext) => Promise<TResult> | TResult;
   confirm?: ConfirmPolicy;
   destructive?: boolean;
   readOnlyHint?: boolean;
+  consequentialHint?: boolean;
   maxCallsPerMinute?: number;
   timeoutMs?: number;
   sanitizeOutput?: boolean | SanitizeOptions;
+  /** Declarative WebMCP attribute indicating the agent may auto-submit the form. */
+  toolautosubmit?: boolean;
+  /**
+   * Automatically attaches an `onSubmit` handler to `formProps` that prevents
+   * full-page reloads, extracts `FormData`, and invokes the tool handler
+   * (including WebMCP declarative `agentInvoked` / `respondWith`). Defaults to `true`.
+   */
+  autoHandleSubmit?: boolean;
   enabled?: boolean;
 }
 
 export type AgentCallContext = AgentToolHandlerContext;
 
+export interface UseAgentActionFormProps extends FormToolAttributes {
+  onSubmit?: FormEventHandler<HTMLFormElement>;
+}
+
 export interface UseAgentActionReturn<
   TArgs = Record<string, unknown>,
   TResult = unknown
 > {
-  formProps: FormToolAttributes;
+  formProps: UseAgentActionFormProps;
   invoke: (args?: TArgs) => Promise<AgentCallResult<TResult>>;
   isRunning: boolean;
   lastResult: AgentCallResult<TResult> | null;
@@ -40,11 +70,119 @@ export interface UseAgentActionReturn<
   webMcpSupported: boolean;
 }
 
-const getServerSnapshot = () => SSR_BRIDGE_SNAPSHOT;
+interface WebMcpSubmitLike {
+  agentInvoked?: boolean;
+  respondWith?: (result: Promise<unknown> | unknown) => void;
+}
+
+function isWebMcpSubmitLike(value: unknown): value is WebMcpSubmitLike {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    ("agentInvoked" in value || "respondWith" in value)
+  );
+}
+
+function safeSerialize(value: unknown): string {
+  if (value === undefined) return "";
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
+
+function coerceFieldValue(
+  form: HTMLFormElement,
+  key: string,
+  rawVal: FormDataEntryValue,
+  schemaProp?: JsonSchemaObject
+): unknown {
+  if (typeof rawVal !== "string") {
+    return rawVal;
+  }
+
+  const control = form.elements?.namedItem?.(key);
+  const inputType =
+    typeof HTMLInputElement !== "undefined" && control instanceof HTMLInputElement
+      ? control.type
+      : undefined;
+  const hasExplicitValue =
+    typeof Element !== "undefined" && control instanceof Element
+      ? control.hasAttribute("value")
+      : false;
+
+  const expectedTypes = schemaProp?.type
+    ? Array.isArray(schemaProp.type)
+      ? schemaProp.type
+      : [schemaProp.type]
+    : [];
+
+  if (
+    inputType === "number" ||
+    inputType === "range" ||
+    expectedTypes.includes("number") ||
+    expectedTypes.includes("integer")
+  ) {
+    if (rawVal.trim().length > 0) {
+      const parsed = Number(rawVal);
+      if (Number.isFinite(parsed)) {
+        return parsed;
+      }
+    }
+  }
+
+  if (inputType === "checkbox" && !hasExplicitValue && rawVal === "on") {
+    return true;
+  }
+
+  if (expectedTypes.includes("boolean")) {
+    if (rawVal === "true" || rawVal === "on") return true;
+    if (rawVal === "false") return false;
+  }
+
+  return rawVal;
+}
+
+function extractFormArgs(
+  form: HTMLFormElement | null | undefined,
+  schemaProps?: Record<string, JsonSchemaObject>
+): Record<string, unknown> {
+  if (!form || typeof FormData === "undefined") {
+    return {};
+  }
+
+  let formData: FormData;
+  try {
+    formData = new FormData(form);
+  } catch {
+    return {};
+  }
+
+  const grouped = new Map<string, unknown[]>();
+  for (const [key, rawVal] of formData.entries()) {
+    const coerced = coerceFieldValue(form, key, rawVal, schemaProps?.[key]);
+    const list = grouped.get(key);
+    if (list) {
+      list.push(coerced);
+    } else {
+      grouped.set(key, [coerced]);
+    }
+  }
+
+  const args: Record<string, unknown> = {};
+  for (const [key, values] of grouped.entries()) {
+    args[key] = values.length === 1 ? values[0] : values;
+  }
+  return args;
+}
 
 /**
  * Registers a React component action as an AI-callable WebMCP + fallback tool.
- * Keeps `handler` and `inputSchema` in stable refs to avoid re-registration churn across renders.
+ * React 19 Compiler compliant (no render-phase ref mutations), updates
+ * `isRunning`/`lastResult`/`lastError` even for native WebMCP or `window.__DOM2MCP__`
+ * calls, uses a granular `useSyncExternalStore` selector for `webMcpSupported`,
+ * and automatically wires `formProps.onSubmit` (supporting `agentInvoked`/`respondWith`).
  */
 export function useAgentAction<
   TArgs = Record<string, unknown>,
@@ -54,29 +192,37 @@ export function useAgentAction<
 ): UseAgentActionReturn<TArgs, TResult> {
   const {
     name,
+    title,
     description,
     inputSchema,
+    outputSchema,
     handler,
     confirm,
     destructive,
     readOnlyHint,
+    consequentialHint,
     maxCallsPerMinute,
     timeoutMs,
     sanitizeOutput,
+    toolautosubmit,
+    autoHandleSubmit = true,
     enabled = true
   } = options;
 
   const bridge = useAgentBridge();
   const handlerRef = useRef(handler);
-  handlerRef.current = handler;
-
   const schemaRef = useRef(inputSchema);
-  schemaRef.current = inputSchema;
-
+  const outputSchemaRef = useRef(outputSchema);
   const sanitizeRef = useRef(sanitizeOutput);
-  sanitizeRef.current = sanitizeOutput;
-
   const mountedRef = useRef(true);
+
+  useIsomorphicLayoutEffect(() => {
+    handlerRef.current = handler;
+    schemaRef.current = inputSchema;
+    outputSchemaRef.current = outputSchema;
+    sanitizeRef.current = sanitizeOutput;
+  });
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -88,55 +234,131 @@ export function useAgentAction<
   const [lastResult, setLastResult] = useState<AgentCallResult<TResult> | null>(null);
   const [lastError, setLastError] = useState<string | null>(null);
 
-  const snapshot = useSyncExternalStore(
+  const getWebMcpSupported = useCallback(
+    () => bridge.getSnapshot().webMcp.supported,
+    [bridge]
+  );
+  const getServerWebMcpSupported = useCallback(() => false, []);
+
+  const webMcpSupported = useSyncExternalStore(
     bridge.subscribe,
-    bridge.getSnapshot,
-    getServerSnapshot
+    getWebMcpSupported,
+    getServerWebMcpSupported
+  );
+
+  const resolvedInputJsonSchema = useMemo(
+    () => (inputSchema ? toJsonSchema(inputSchema) : undefined),
+    [inputSchema]
+  );
+  const serializedInputSchema = useMemo(
+    () => (resolvedInputJsonSchema ? safeSerialize(resolvedInputJsonSchema) : ""),
+    [resolvedInputJsonSchema]
+  );
+  const serializedOutputSchema = useMemo(
+    () => (outputSchema ? safeSerialize(toJsonSchema(outputSchema)) : ""),
+    [outputSchema]
+  );
+  const serializedSanitize = useMemo(
+    () => safeSerialize(sanitizeOutput),
+    [sanitizeOutput]
   );
 
   useEffect(() => {
     if (!enabled) return;
 
-    const unregister = bridge.registerTool<TArgs, TResult>({
+    const hasResultSubscription = typeof bridge.subscribeToolResult === "function";
+    const unsubscribeResult = hasResultSubscription
+      ? bridge.subscribeToolResult(name, (result) => {
+          if (!mountedRef.current) return;
+          setLastResult(result as AgentCallResult<TResult>);
+          setLastError(result.ok ? null : (result.error ?? "Tool call failed"));
+          setIsRunning(false);
+        })
+      : undefined;
+
+    const unregisterTool = bridge.registerTool<TArgs, TResult>({
       name,
+      title,
       description,
       inputSchema: schemaRef.current,
+      outputSchema: outputSchemaRef.current,
       confirm,
       destructive,
       readOnlyHint,
+      consequentialHint,
       maxCallsPerMinute,
       timeoutMs,
       sanitizeOutput: sanitizeRef.current,
-      handler: (args, ctx) => handlerRef.current(args, ctx)
+      handler: async (args, ctx) => {
+        if (mountedRef.current) {
+          setIsRunning(true);
+          setLastError(null);
+        }
+        try {
+          const result = await handlerRef.current(args, ctx);
+          if (mountedRef.current && !hasResultSubscription) {
+            setLastResult({
+              ok: true,
+              data: result,
+              auditId: ctx.auditId,
+              durationMs: 0
+            });
+          }
+          return result;
+        } catch (err) {
+          if (mountedRef.current && !hasResultSubscription) {
+            const msg = err instanceof Error ? err.message : String(err);
+            setLastError(msg);
+            setLastResult({
+              ok: false,
+              error: msg,
+              code: "EXECUTION_ERROR",
+              auditId: ctx.auditId,
+              durationMs: 0
+            });
+          }
+          throw err;
+        } finally {
+          if (mountedRef.current) {
+            setIsRunning(false);
+          }
+        }
+      }
     });
 
-    return unregister;
+    return () => {
+      unsubscribeResult?.();
+      unregisterTool();
+    };
   }, [
     bridge,
     name,
+    title,
     description,
     confirm,
     destructive,
     readOnlyHint,
+    consequentialHint,
     maxCallsPerMinute,
     timeoutMs,
-    enabled
+    enabled,
+    serializedInputSchema,
+    serializedOutputSchema,
+    serializedSanitize
   ]);
 
-  const formProps = useMemo(
-    () => bridge.getFormAttributes(name, description),
-    [bridge, name, description]
-  );
-
-  const invoke = useCallback(
-    async (args?: TArgs): Promise<AgentCallResult<TResult>> => {
+  const invokeWithSource = useCallback(
+    async (
+      args?: TArgs,
+      source: "react" | "webmcp" = "react"
+    ): Promise<AgentCallResult<TResult>> => {
       if (mountedRef.current) {
         setIsRunning(true);
         setLastError(null);
       }
       try {
         const result = await bridge.callTool<TResult>(name, args ?? {}, {
-          source: "react"
+          source
         });
         if (mountedRef.current) {
           setLastResult(result);
@@ -152,12 +374,58 @@ export function useAgentAction<
     [bridge, name]
   );
 
+  const invoke = useCallback(
+    (args?: TArgs): Promise<AgentCallResult<TResult>> =>
+      invokeWithSource(args, "react"),
+    [invokeWithSource]
+  );
+
+  const handleSubmit = useCallback<FormEventHandler<HTMLFormElement>>(
+    (event: FormEvent<HTMLFormElement>) => {
+      event.preventDefault();
+
+      const nativeEvent = (event as { nativeEvent?: unknown }).nativeEvent;
+      const webMcpEvent = isWebMcpSubmitLike(event)
+        ? event
+        : isWebMcpSubmitLike(nativeEvent)
+          ? nativeEvent
+          : undefined;
+      const isAgentInvoked = Boolean(webMcpEvent?.agentInvoked);
+
+      const args = extractFormArgs(
+        event.currentTarget,
+        resolvedInputJsonSchema?.properties
+      ) as TArgs;
+
+      const callPromise = invokeWithSource(args, isAgentInvoked ? "webmcp" : "react");
+
+      if (isAgentInvoked && typeof webMcpEvent?.respondWith === "function") {
+        webMcpEvent.respondWith(
+          callPromise.then((res) => {
+            if (!res.ok) {
+              throw new Error(res.error ?? "Tool execution failed");
+            }
+            return res.data;
+          })
+        );
+      } else {
+        void callPromise;
+      }
+    },
+    [invokeWithSource, resolvedInputJsonSchema]
+  );
+
+  const formProps = useMemo<UseAgentActionFormProps>(() => {
+    const attrs = bridge.getFormAttributes(name, description, { toolautosubmit });
+    return autoHandleSubmit ? { ...attrs, onSubmit: handleSubmit } : attrs;
+  }, [bridge, name, description, toolautosubmit, autoHandleSubmit, handleSubmit]);
+
   return {
     formProps,
     invoke,
     isRunning,
     lastResult,
     lastError,
-    webMcpSupported: snapshot.webMcp.supported
+    webMcpSupported
   };
 }

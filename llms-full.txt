@@ -1,0 +1,188 @@
+# dom2mcp v0.2.0 — Complete Reference
+
+Zero-dependency TypeScript bridge connecting any React 18/19 or web application to Chrome WebMCP (`document.modelContext` / `navigator.modelContext` + declarative `<form toolname="..." tooldescription="...">`) and non-Chrome browser AI agents (`window.__DOM2MCP__` + `dom2mcp/playwright`).
+
+---
+
+## 1. Package Entrypoints
+
+- `dom2mcp`:
+  - `AgentBridge`, `createAgentBridge(options?)`, `getDefaultBridge()`
+  - `detectWebMcpSupport()`
+  - `toJsonSchema(schema?)`, `validateArgs(schema, input)`
+  - `sanitizeAgentOutput(value, options?)`
+- `dom2mcp/react` (`"use client"` + JSX attribute augmentations):
+  - `AgentProvider`, `useAgentBridge()`
+  - `useAgentAction(options)`
+  - `useAgentContext(key, value, description?)`
+  - `AgentGuard`, `AgentXRay`
+- `dom2mcp/playwright`:
+  - `getPageTools(page)`
+  - `callPageTool(page, name, args?, options?)`
+  - `getPageContext(page)`
+  - `detectPageWebMcpSupport(page)`
+
+---
+
+## 2. Core `AgentBridge` API & Options
+
+```ts
+export interface AgentBridgeOptions {
+  defaultConfirm?: "never" | "destructive" | "always"; // default: "destructive"
+  approvalTimeoutMs?: number; // default: 60000
+  defaultMaxCallsPerMinute?: number;
+  maxAuditEntries?: number; // default: 200
+  exposeGlobal?: boolean; // default: true
+  unsafeExposeDevtools?: boolean; // default: false (NEVER enable in production)
+  autoMount?: boolean; // default: true
+  sanitize?: SanitizeOptions | boolean; // default: true
+  contextToolName?: string; // default: "get_page_context"
+}
+```
+
+### `window.__DOM2MCP__` Privilege Model
+
+By default (`unsafeExposeDevtools: false`), `window.__DOM2MCP__` exposes **only**:
+
+```ts
+{
+  version: string;
+  listTools: () => RegisteredToolInfo[];
+  callTool: <T>(name: string, args?: unknown, options?: AgentCallOptions) => Promise<AgentCallResult<T>>;
+  getContext: () => Record<string, AgentContextEntry>;
+  detectWebMcpSupport: () => WebMcpSupportInfo;
+}
+```
+
+`approve`, `reject`, `getPendingApprovals`, `getAuditLog`, and `bridge` are NEVER exposed on `window.__DOM2MCP__` unless `unsafeExposeDevtools: true` is explicitly configured.
+
+If multiple `<AgentProvider>` or `AgentBridge` instances mount with `exposeGlobal: true`, secondary bridges do NOT clobber the active `window.__DOM2MCP__` owner; if the active owner unmounts cleanly, the next mounted global-enabled bridge assumes ownership.
+
+### Lifecycle (`mount`, `unmount`, `destroy`)
+
+- `bridge.mount()`: Attaches `window.__DOM2MCP__` (if `exposeGlobal: true`) and syncs registered tools onto native WebMCP `modelContext`.
+- `bridge.unmount()`: Detaches `window.__DOM2MCP__` (if owner), rejects pending approvals, and removes native `modelContext` registrations while keeping tool definitions intact so React `<StrictMode>` remounts restore cleanly.
+- `bridge.destroy()`: Calls `unmount()` and permanently clears all tools, contexts, rate-limit buckets, and tool listeners.
+
+---
+
+## 3. Chrome WebMCP 2026 Alignment
+
+1. **Namespace Priority**: Checks `document.modelContext` first, then `navigator.modelContext`. `detectWebMcpSupport()` returns:
+   ```ts
+   {
+     supported: boolean;
+     environment: "browser" | "ssr";
+     namespace: "document" | "navigator" | null;
+     hasNavigator: boolean;
+     hasDocument: boolean;
+     hasModelContext: boolean;
+     hasRegisterTool: boolean;
+     hasUnregisterTool: boolean;
+     hasProvideContext: boolean;
+   }
+   ```
+2. **Tool Name Validation**: Every registered tool name must match `/^[a-zA-Z0-9._-]{1,128}$/`.
+3. **Annotations & Metadata**: Supports `title`, `outputSchema`, `readOnlyHint`, `destructiveHint` (`destructive`), and `consequentialHint`.
+4. **Cancellation & Fallback**: Registers with `mc.registerTool(nativeTool, { signal })` using an `AbortController`, unregisters via `controller.abort()` + `mc.unregisterTool?.(name)`, wraps native calls in `Promise.resolve(...).catch(() => {})`, and falls back to `mc.provideContext({ tools })` / `mc.clearContext()` when `registerTool` is absent.
+5. **User Interaction Focus**: Calls `client?.requestUserInteraction?.(() => requestHumanApproval(...))` when native WebMCP executes a tool requiring human confirmation.
+
+---
+
+## 4. React 18/19 Bindings (`dom2mcp/react`)
+
+### `useAgentAction`
+
+```tsx
+const { formProps, invoke, isRunning, lastResult, lastError, webMcpSupported } = useAgentAction({
+  name: "create_invoice",
+  title: "Create Invoice",
+  description: "Creates a new draft invoice",
+  inputSchema: {
+    type: "object",
+    required: ["customerEmail", "amount"],
+    additionalProperties: false,
+    properties: {
+      customerEmail: { type: "string", minLength: 5 },
+      amount: { type: "number", exclusiveMinimum: 0 }
+    }
+  },
+  destructive: false,
+  confirm: "never",
+  toolautosubmit: false,
+  handler: async ({ customerEmail, amount }) => api.createInvoice({ customerEmail, amount })
+});
+```
+
+- `formProps` contains `{ toolname, tooldescription, toolautosubmit?, "data-agent-action", onSubmit? }`.
+- `formProps.onSubmit` calls `event.preventDefault()`, extracts `FormData` (coercing numeric/boolean inputs when typed in HTML or `inputSchema`), detects WebMCP declarative `event.agentInvoked` / `event.respondWith(promise)`, and invokes the bridge safely without full-page reloads.
+- `isRunning`, `lastResult`, and `lastError` update reactively whether invoked via `invoke()`, `<form>` submit, `window.__DOM2MCP__.callTool()`, or native Chrome WebMCP `execute()`.
+- Uses `useSyncExternalStore` with a granular boolean selector for `webMcpSupported` so unrelated audit log entries never re-render other tools.
+
+### JSX Type Augmentations (`src/react/jsx.d.ts`)
+
+Importing `dom2mcp/react` augments `react` types so strict TypeScript accepts:
+- `<form toolname="..." tooldescription="..." toolautosubmit />`
+- `<input toolparamdescription="..." toolparamtitle="..." />`
+- `<select toolparamdescription="..." toolparamtitle="..." />`
+- `<textarea toolparamdescription="..." toolparamtitle="..." />`
+
+### `<AgentGuard />` & `<AgentXRay />`
+
+- `<AgentGuard />` portals to `document.body` (SSR-safe), uses React `useId()`, captures focus on open, traps `Tab` / `Shift+Tab`, restores focus on close, and rejects on `Escape`. Supports `renderPrompt` for custom UI libraries such as shadcn/ui `AlertDialog` (see `registry/agent-guard.json`).
+- `<AgentXRay />` portals to `document.body` (SSR-safe), displays active WebMCP namespace vs fallback status, lists tools with JSON quick-invoke, displays the live audit log, and highlights `[data-agent-action="<name>"]` targets with a visual pulse when tools execute.
+
+---
+
+## 5. Universal Schema Engine (`toJsonSchema`, `validateArgs`)
+
+`toJsonSchema(schema)` resolves in order:
+1. Standard JSON Schema v1: `schema["~standard"]?.jsonSchema?.input?.({ target: "draft-2020-12" })`
+2. Native `.toJSONSchema()` method
+3. Duck-typed Zod v3 (`_def.typeName`) and Zod v4 (`_zod.def.type` / `def.type`):
+   - `ZodObject` (including v3 `unknownKeys === "strict"` and v4 `catchall: ZodNever`)
+   - `ZodString`, `ZodNumber` (`minimum`/`maximum` + `exclusiveMinimum`/`exclusiveMaximum` when `inclusive === false` + `integer`)
+   - `ZodBoolean`, `ZodEnum`, `ZodNativeEnum`, `ZodLiteral`, `ZodArray`, `ZodOptional`, `ZodNullable`, `ZodDefault`
+   - `ZodUnion` / `ZodDiscriminatedUnion` -> `anyOf`
+   - `ZodRecord` -> `{ type: "object", additionalProperties }`
+   - `ZodTuple` -> `{ type: "array", prefixItems, items? }`
+   - `ZodEffects` / `ZodPipe` / `ZodTransform` -> unwrapped cleanly
+4. Standard Schema v1 fallback (`{ type: "object", additionalProperties: true }`)
+5. Plain JSON Schema object
+
+`validateArgs(schema, input)` validates via Zod `.safeParse()`, Standard Schema v1 `~standard.validate`, or JSON Schema (enforcing `additionalProperties: false` even when `properties` is omitted, and capping `schema.pattern` length at `<= 256` to guard against ReDoS).
+
+---
+
+## 6. Sanitization & Error Codes
+
+`sanitizeAgentOutput(value, options?)` enforces:
+- Tokenized key matching (`password`, `token`, `secret`, `authorization`, `cookie`, `apiKey`, `creditCard`, `ssn`, plus `redactKeys`) without mangling `"secretary"`, `"tokenizer"`, or `"maxTokens"`.
+- Value-level secret redaction (`redactSecrets: true`): JWT (`eyJ...`), `Bearer ...`, `sk-...`, `ghp_...`, `github_pat_...`, `AKIA...`, `-----BEGIN ... PRIVATE KEY-----`.
+- Prompt-injection stripping: HTML comments (`<!--...-->`), `<script>`, `<style>`, `<noscript>`, `<template>`, and invisible Unicode (`\u200B-\u200F`, `\u202A-\u202E`, `\u2060-\u206F`, `\uFEFF`, Unicode Tag blocks).
+- Structural budgets: `maxOutputChars` (`8000`), `maxDepth` (`12`), `maxArrayLength` (`100`), `maxTotalChars` (`32000`), and circular reference breaking (`"[Circular]"`).
+- Thrown `Error.message` strings are sanitized before returning `AgentCallResult.error` or storing `AgentAuditEntry.error`.
+
+### Standard Error Codes
+
+- `TOOL_NOT_FOUND`
+- `RATE_LIMIT_EXCEEDED`
+- `VALIDATION_ERROR`
+- `APPROVAL_REJECTED`
+- `APPROVAL_TIMEOUT`
+- `EXECUTION_TIMEOUT`
+- `EXECUTION_ERROR`
+- `ABORTED`
+- `BRIDGE_NOT_FOUND` (from `dom2mcp/playwright`)
+
+---
+
+## 7. Playwright Integration (`dom2mcp/playwright`)
+
+```ts
+import { getPageTools, callPageTool, getPageContext } from "dom2mcp/playwright";
+
+const tools = await getPageTools(page);
+const res = await callPageTool(page, "search_products", { query: "keyboard" });
+const context = await getPageContext(page);
+```

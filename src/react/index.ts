@@ -1,9 +1,11 @@
 "use client";
 
+export type { WebMcpFieldAttributes, WebMcpFormAttributes } from "./jsx";
 export { AgentProvider, useAgentBridge, type AgentProviderProps } from "./context";
 export {
   useAgentAction,
   type AgentCallContext,
+  type UseAgentActionFormProps,
   type UseAgentActionOptions,
   type UseAgentActionReturn
 } from "./useAgentAction";
