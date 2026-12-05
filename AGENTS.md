@@ -1,6 +1,6 @@
 # AGENTS.md — AI Coding Agent Integration Guide for `dom2mcp`
 
-This guide defines the mandatory safety and integration rules for AI coding agents integrating **`dom2mcp` v0.2.0** into React, TypeScript, Playwright, or vanilla web applications.
+This guide defines the mandatory safety and integration rules for AI coding agents integrating **`dom2mcp` v1.0.0** into React, TypeScript, Playwright, or vanilla web applications.
 
 ---
 

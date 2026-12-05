@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.0] - 2026-12-05
+
+### Added
+- **Documentation & Live Playground**: Added comprehensive [`docs/GUIDE.md`](https://github.com/ytahirkose/dom2mcp/blob/main/docs/GUIDE.md), slimmed `README.md`, and upgraded `demo/index.html` to a live `<script type="module">` wired directly to the real `dom2mcp` runtime (`createAgentBridge`, `sanitizeAgentOutput`, `detectWebMcpSupport`) with `https://esm.sh/dom2mcp@1.0.0` + inline fallback and `padding-bottom: 120px` clearance for `<AgentXRay />`.
+- **Dynamic Build Version (`tsup.config.ts`)**: Reads version directly from `package.json` (`1.0.0`) with matching `homepage` (`https://ytahirkose.github.io/dom2mcp/`).
+
+### Fixed
+- **Critical Playground Script Termination Bug (`demo/index.html`)**: Escaped literal `</script>` inside the untrusted mock review payload (`\x3Cscript>...\x3C/script>`) so HTML parsing never terminates `<script type="module">` early, restoring all 5 simulated agent buttons, `<AgentGuard />` interception, sanitizer demo, bypass proof, and `<AgentXRay />` audit log.
+
 ## [0.2.0] - 2026-12-05
 
 ### Security

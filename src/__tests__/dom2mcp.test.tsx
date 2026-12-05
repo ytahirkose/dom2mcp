@@ -54,7 +54,7 @@ function clearMockModelContext(): void {
   }
 }
 
-describe("dom2mcp v0.2.0 core, security, WebMCP, Playwright & React bindings", () => {
+describe("dom2mcp v1.0.0 core, security, WebMCP, Playwright & React bindings", () => {
   beforeEach(() => {
     clearMockModelContext();
     delete window.__DOM2MCP__;
@@ -155,7 +155,7 @@ describe("dom2mcp v0.2.0 core, security, WebMCP, Playwright & React bindings", (
 
     const bridge = createAgentBridge();
     expect(window.__DOM2MCP__).toBeDefined();
-    expect(window.__DOM2MCP__?.version).toBe("0.2.0");
+    expect(window.__DOM2MCP__?.version).toBe("1.0.0");
 
     // Privilege isolation: approve, reject, pending approvals, audit log, raw bridge must NOT exist
     expect(Object.keys(window.__DOM2MCP__!).sort()).toEqual([

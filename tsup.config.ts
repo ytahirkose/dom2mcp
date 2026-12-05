@@ -1,5 +1,10 @@
+import { readFileSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { defineConfig } from "tsup";
+
+const pkg = JSON.parse(
+  readFileSync(new URL("./package.json", import.meta.url), "utf8")
+) as { version: string };
 
 export default defineConfig({
   entry: {
@@ -15,7 +20,7 @@ export default defineConfig({
   treeshake: true,
   clean: true,
   define: {
-    __DOM2MCP_VERSION__: JSON.stringify("0.2.0")
+    __DOM2MCP_VERSION__: JSON.stringify(pkg.version)
   },
   async onSuccess() {
     for (const file of ["dist/react.js", "dist/react.cjs"]) {

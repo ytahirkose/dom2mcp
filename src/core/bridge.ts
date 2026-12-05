@@ -24,7 +24,7 @@ import type {
 declare const __DOM2MCP_VERSION__: string | undefined;
 
 const DOM2MCP_VERSION =
-  typeof __DOM2MCP_VERSION__ !== "undefined" ? __DOM2MCP_VERSION__ : "0.2.0";
+  typeof __DOM2MCP_VERSION__ !== "undefined" ? __DOM2MCP_VERSION__ : "1.0.0";
 
 const TOOL_NAME_RE = /^[a-zA-Z0-9._-]{1,128}$/;
 

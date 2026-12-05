@@ -1,6 +1,6 @@
 {
   "name": "dom2mcp",
-  "version": "0.2.0",
+  "version": "1.0.0",
   "description": "Make any React or web app controllable by Chrome WebMCP (document.modelContext / navigator.modelContext) and browser AI agents in 1 line — with schema validation, human approval guards, Playwright helpers, and non-Chrome fallback.",
   "type": "module",
   "main": "./dist/index.cjs",
@@ -69,7 +69,7 @@
     "type": "git",
     "url": "git+https://github.com/ytahirkose/dom2mcp.git"
   },
-  "homepage": "https://github.com/ytahirkose/dom2mcp#readme",
+  "homepage": "https://ytahirkose.github.io/dom2mcp/",
   "bugs": {
     "url": "https://github.com/ytahirkose/dom2mcp/issues"
   },

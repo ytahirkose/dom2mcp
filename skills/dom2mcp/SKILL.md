@@ -3,7 +3,7 @@ name: dom2mcp
 description: Safely expose React and web app actions/forms to Chrome WebMCP (document.modelContext / navigator.modelContext) and non-Chrome browser AI agents with schema validation, Playwright helpers, and human approval guards.
 ---
 
-# `dom2mcp` Integration Skill (v0.2.0)
+# `dom2mcp` Integration Skill (v1.0.0)
 
 Use this skill when making a React, TypeScript, or vanilla web application controllable by browser AI agents via `dom2mcp`.
 

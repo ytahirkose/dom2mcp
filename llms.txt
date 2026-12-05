@@ -1,6 +1,9 @@
-# dom2mcp (v0.2.0)
+# dom2mcp (v1.0.0)
 
 > Zero-dependency TypeScript bridge making any React or web app controllable by Chrome WebMCP (`document.modelContext` / `navigator.modelContext` + declarative `<form toolname="..." tooldescription="...">`) and non-Chrome browser AI agents (`window.__DOM2MCP__`), with schema validation, human-in-the-loop approval guards, Playwright helpers, output sanitization, and audit logging.
+
+- Live Demo: https://ytahirkose.github.io/dom2mcp/
+- Full Guide: https://github.com/ytahirkose/dom2mcp/blob/main/docs/GUIDE.md
 
 ## Documentation & Assets
 
