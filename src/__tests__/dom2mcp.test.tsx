@@ -1991,4 +1991,193 @@ describe("dom2mcp v1.1.0 core, security, WebMCP, Playwright, CLI & React binding
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("41. handleMcpMessage handles JSON-RPC 2.0 ping, notifications/initialized, unknown method (-32601), missing tool name (-32602), and unknown tool isError: true", async () => {
+    const bridge = createAgentBridge();
+    const mockPage: PlaywrightPageLike = {
+      evaluate: async <R, Arg = unknown>(
+        fn: ((arg: Arg) => R | Promise<R>) | (() => R | Promise<R>),
+        arg?: Arg,
+      ): Promise<R> => (fn as (a?: Arg) => R | Promise<R>)(arg),
+    };
+    const closeSpy = vi.fn(async () => undefined);
+    const connectSpy = vi.fn(async () => ({
+      page: mockPage,
+      close: closeSpy,
+    }));
+
+    // ping healthcheck returns empty object {} without opening a browser page
+    const pingRes = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 101, method: "ping" },
+      { url: "http://localhost:3000", connectPage: connectSpy },
+    );
+    expect(pingRes).toEqual({ jsonrpc: "2.0", id: 101, result: {} });
+    expect(connectSpy).not.toHaveBeenCalled();
+
+    // notifications/initialized (and any notification without id) returns null
+    expect(
+      await handleMcpMessage({
+        jsonrpc: "2.0",
+        method: "notifications/initialized",
+      }),
+    ).toBeNull();
+    expect(
+      await handleMcpMessage({
+        jsonrpc: "2.0",
+        id: null,
+        method: "notifications/cancelled",
+      }),
+    ).toBeNull();
+
+    // Unknown JSON-RPC method returns -32601 Method not found
+    const unknownMethodRes = await handleMcpMessage({
+      jsonrpc: "2.0",
+      id: 102,
+      method: "resources/list",
+    });
+    expect(unknownMethodRes).toEqual({
+      jsonrpc: "2.0",
+      id: 102,
+      error: {
+        code: -32601,
+        message: "Method not found: resources/list",
+      },
+    });
+
+    // tools/call with missing tool name returns -32602 Invalid params
+    const missingNameRes = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 103,
+        method: "tools/call",
+        params: { arguments: {} },
+      },
+      { page: mockPage },
+    );
+    expect(missingNameRes).toEqual({
+      jsonrpc: "2.0",
+      id: 103,
+      error: {
+        code: -32602,
+        message: "Missing required parameter: name",
+      },
+    });
+
+    // Unknown tool call returns MCP tool error result (isError: true) and closes temp session
+    const unknownToolRes = await handleMcpMessage(
+      {
+        jsonrpc: "2.0",
+        id: 104,
+        method: "tools/call",
+        params: { name: "missing_tool_edge", arguments: {} },
+      },
+      { url: "http://localhost:3000", connectPage: connectSpy },
+    );
+    expect(unknownToolRes?.jsonrpc).toBe("2.0");
+    expect(unknownToolRes?.id).toBe(104);
+    expect((unknownToolRes?.result as { isError: boolean }).isError).toBe(true);
+    expect(
+      (unknownToolRes?.result as { content: Array<{ text: string }> }).content[0]?.text,
+    ).toContain("TOOL_NOT_FOUND");
+    expect(connectSpy).toHaveBeenCalledTimes(1);
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+
+    bridge.destroy();
+  });
+
+  it("42. sanitizeAgentOutput redacts deeply nested JWT/Bearer/AWS secrets and survives circular structures while preserving benign fields", async () => {
+    const sharedSafe = { label: "safe-leaf", count: 7 };
+    const cyclicArray: unknown[] = ["AKIAIOSFODNN7EXAMPLE"];
+    cyclicArray.push(cyclicArray);
+
+    const root: Record<string, unknown> = {
+      benign: {
+        status: "healthy",
+        retries: 3,
+        active: true,
+        secretary: "Ada Lovelace",
+        tokenizer: "cl100k_base",
+      },
+      sharedOne: sharedSafe,
+      sharedTwo: sharedSafe,
+      deep: {
+        level1: {
+          items: [
+            {
+              note: "jwt=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyXzQifQ.sig987654",
+              header: "Authorization: Bearer tok_live_secret_987654",
+              cloud: "aws_id=AKIA1234567890ABCDEF",
+              safeText: "orders processed",
+            },
+          ],
+          metaMap: new Map<string, unknown>([
+            ["sessionJwt", "eyJhbGciOiJIUzI1NiJ9.eyJpc3MiOiJkb20ybWNwIn0.abc123"],
+            ["region", "eu-central-1"],
+          ]),
+          cyclicArray,
+        },
+      },
+    };
+    const childCycle: Record<string, unknown> = { tag: "child" };
+    childCycle.parent = root;
+    root.child = childCycle;
+    root.self = root;
+
+    const sanitized = sanitizeAgentOutput(root) as {
+      benign: Record<string, unknown>;
+      sharedOne: { label: string; count: number };
+      sharedTwo: { label: string; count: number };
+      deep: {
+        level1: {
+          items: Array<Record<string, string>>;
+          metaMap: Record<string, string>;
+          cyclicArray: unknown[];
+        };
+      };
+      child: { tag: string; parent: string };
+      self: string;
+    };
+
+    expect(sanitized.benign).toEqual({
+      status: "healthy",
+      retries: 3,
+      active: true,
+      secretary: "Ada Lovelace",
+      tokenizer: "cl100k_base",
+    });
+    // Non-circular shared sibling objects are preserved (not misclassified as [Circular])
+    expect(sanitized.sharedOne).toEqual({ label: "safe-leaf", count: 7 });
+    expect(sanitized.sharedTwo).toEqual({ label: "safe-leaf", count: 7 });
+    // Deeply nested JWT, Bearer, and AWS AKIA secrets are redacted while benign fields remain
+    expect(sanitized.deep.level1.items[0]).toEqual({
+      note: "jwt=[REDACTED]",
+      header: "Authorization: [REDACTED]",
+      cloud: "aws_id=[REDACTED]",
+      safeText: "orders processed",
+    });
+    expect(sanitized.deep.level1.metaMap).toEqual({
+      sessionJwt: "[REDACTED]",
+      region: "eu-central-1",
+    });
+    expect(sanitized.deep.level1.cyclicArray).toEqual(["[REDACTED]", "[Circular]"]);
+    expect(sanitized.child).toEqual({ tag: "child", parent: "[Circular]" });
+    expect(sanitized.self).toBe("[Circular]");
+
+    // Verify tool call output sanitization through AgentBridge applies the same protections
+    const bridge = createAgentBridge({ exposeGlobal: false });
+    bridge.registerTool({
+      name: "fetch_debug_bundle",
+      description: "Return nested diagnostic bundle",
+      handler: () => root,
+    });
+    const callRes = await bridge.callTool("fetch_debug_bundle", {});
+    expect(callRes.ok).toBe(true);
+    const data = callRes.data as typeof sanitized;
+    expect(data.benign.status).toBe("healthy");
+    expect(data.deep.level1.items[0]?.note).toBe("jwt=[REDACTED]");
+    expect(data.deep.level1.items[0]?.header).toBe("Authorization: [REDACTED]");
+    expect(data.deep.level1.items[0]?.cloud).toBe("aws_id=[REDACTED]");
+    expect(data.self).toBe("[Circular]");
+    bridge.destroy();
+  });
 });
