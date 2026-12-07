@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-07
+
+### Added
+- **Multi-Provider Tool Schema Export (`src/core/export.ts`)**: Added `exportToolsForProvider(tools, format)` and `bridge.exportTools(format)` supporting `'mcp'`, `'openai'`, and `'anthropic'` formats along with `ToolExportFormat`, `McpExportedTool`, `OpenAiExportedTool`, and `AnthropicExportedTool` types.
+- **Batch Tool Execution (`bridge.callToolsBatch`)**: Added `AgentBatchCallItem`, `AgentBatchOptions`, and `bridge.callToolsBatch(calls, options?)` supporting sequential (`stopOnError`) and `parallel: true` execution with every call routed through `callTool()` validation, HITL approval, sanitization, and audit logging.
+- **Structured Audit Log Filtering (`AuditLogFilter`)**: Updated `bridge.getAuditLog(filter?)` to filter by `toolName`, `status`, `source`, `since`, and `limit` while returning `this.snapshot.auditLog` unchanged when `filter` is omitted to preserve referential stability.
+
+### Security
+- **Expanded Secret Redaction (`sanitizeAgentOutput`)**: Added value-level redaction in `redactStringSecrets` for Stripe keys (`sk_live_...`, `sk_test_...`, `rk_live_...`, `rk_test_...`), Slack tokens (`xoxb-...`, `xoxp-...`, `xoxa-...`, `xoxr-...`, `xoxs-...`), Google API keys (`AIza...`), and URL basic-auth credentials (`https://user:pass@host` -> `https://[REDACTED]@host` preserving protocol and host).
+
 ## [1.1.0] - 2026-12-05
 
 ### Added

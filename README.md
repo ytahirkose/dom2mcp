@@ -46,7 +46,8 @@ export function App() {
 - **Chrome WebMCP 2026 + Universal Fallback**: Registers on `document.modelContext` / `navigator.modelContext` (`AbortController`, `provideContext`, `client.requestUserInteraction`) and `window.__DOM2MCP__`.
 - **Privilege-Isolated Facade**: `window.__DOM2MCP__` exposes only `{ version, listTools, callTool, getContext, detectWebMcpSupport }` — `approve`/`reject`/audit logs stay private.
 - **Universal Schema & Forms**: Validates Standard JSON Schema v1, Zod v3/v4, and JSON Schema; `<form {...formProps}>` handles `preventDefault()`, `FormData`, and WebMCP `event.agentInvoked`.
-- **HITL Guard & Sanitizer**: Portaled `<AgentGuard />` focus-trapped confirmation modal, `<AgentXRay />` inspector, and `sanitizeAgentOutput` stripping JWT/`Bearer`/`sk-`/HTML injections.
+- **HITL Guard & Sanitizer**: Portaled `<AgentGuard />` focus-trapped confirmation modal, `<AgentXRay />` inspector, and `sanitizeAgentOutput` stripping JWT/`Bearer`/`sk-`/Stripe/Slack/Google API keys, URL basic-auth credentials, and HTML injections.
+- **Multi-Provider Exports, Batch Execution & Filtered Audit Logs**: Export registered tools via `bridge.exportTools('mcp' | 'openai' | 'anthropic')` or `exportToolsForProvider()`, run sequential/parallel batches with `bridge.callToolsBatch()`, and query logs with `bridge.getAuditLog(filter)`.
 
 ---
 
@@ -56,7 +57,7 @@ export function App() {
 | --- | --- | --- |
 | `<AgentProvider>`, `useAgentAction`, `useAgentContext` | `dom2mcp/react` | Register tools, forms (`toolname`/`tooldescription`), and live page context |
 | `<AgentGuard />`, `<AgentXRay />` | `dom2mcp/react` | Accessible HITL approval dialog and live audit log / target-pulse HUD |
-| `createAgentBridge`, `detectWebMcpSupport`, `sanitizeAgentOutput` | `dom2mcp` | Framework-agnostic WebMCP + fallback bridge and secret/XSS redactor |
+| `createAgentBridge`, `detectWebMcpSupport`, `sanitizeAgentOutput`, `exportToolsForProvider` | `dom2mcp` | Framework-agnostic WebMCP + fallback bridge, multi-provider schema export, and secret/XSS redactor |
 | `getPageTools`, `callPageTool`, `getPageContext` | `dom2mcp/playwright` | Zero-selector Playwright test & browser automation helpers |
 | `dom2mcp mcp <url>` / `list` / `call` | CLI binary | Zero-dep stdio JSON-RPC 2.0 MCP bridge over Playwright or Chrome CDP |
 
