@@ -18,12 +18,20 @@ import {
   AgentBridge,
   createAgentBridge,
   detectWebMcpSupport,
+  exportToolsForProvider,
   sanitizeAgentOutput,
   toJsonSchema,
   validateArgs,
+  type AgentBatchCallItem,
+  type AgentBatchOptions,
+  type AnthropicExportedTool,
+  type AuditLogFilter,
+  type McpExportedTool,
   type NativeModelContextClient,
   type NativeModelContextTool,
-  type StandardSchemaLike
+  type OpenAiExportedTool,
+  type StandardSchemaLike,
+  type ToolExportFormat
 } from "../index";
 import {
   callPageTool,
@@ -167,7 +175,7 @@ describe("dom2mcp v1.1.0 core, security, WebMCP, Playwright, CLI & React binding
 
     const bridge = createAgentBridge();
     expect(window.__DOM2MCP__).toBeDefined();
-    expect(window.__DOM2MCP__?.version).toBe("1.1.0");
+    expect(window.__DOM2MCP__?.version).toBe("1.2.0");
 
     // Privilege isolation: approve, reject, pending approvals, audit log, raw bridge must NOT exist
     expect(Object.keys(window.__DOM2MCP__!).sort()).toEqual([
@@ -1776,7 +1784,7 @@ describe("dom2mcp v1.1.0 core, security, WebMCP, Playwright, CLI & React binding
     });
     expect(init?.result).toMatchObject({
       protocolVersion: "2025-03-26",
-      serverInfo: { name: "dom2mcp", version: "1.1.0" },
+      serverInfo: { name: "dom2mcp", version: "1.2.0" },
     });
 
     expect(
@@ -1868,7 +1876,7 @@ describe("dom2mcp v1.1.0 core, security, WebMCP, Playwright, CLI & React binding
   it("39. runCli and parseCliArgs handle --version, --help, list, call, and validation errors offline", async () => {
     const version = await runCli(["--version"]);
     expect(version.exitCode).toBe(0);
-    expect(version.output.trim()).toBe("dom2mcp v1.1.0");
+    expect(version.output.trim()).toBe("dom2mcp v1.2.0");
 
     const help = await runCli(["--help"]);
     expect(help.exitCode).toBe(0);
@@ -1968,7 +1976,7 @@ describe("dom2mcp v1.1.0 core, security, WebMCP, Playwright, CLI & React binding
         const versionOut = execFileSync(process.execPath, [binLink, "--version"], {
           encoding: "utf8",
         });
-        expect(versionOut.trim()).toBe("dom2mcp v1.1.0");
+        expect(versionOut.trim()).toBe("dom2mcp v1.2.0");
 
         const stdioOut = execFileSync(
           process.execPath,
@@ -1984,7 +1992,7 @@ describe("dom2mcp v1.1.0 core, security, WebMCP, Playwright, CLI & React binding
           .split("\n")
           .map((line) => JSON.parse(line) as { id: number; result?: { serverInfo?: { version: string } } });
         expect(responses).toHaveLength(2);
-        expect(responses[0]?.result?.serverInfo?.version).toBe("1.1.0");
+        expect(responses[0]?.result?.serverInfo?.version).toBe("1.2.0");
         expect(responses[1]?.id).toBe(2);
       }
     } finally {
@@ -2178,6 +2186,239 @@ describe("dom2mcp v1.1.0 core, security, WebMCP, Playwright, CLI & React binding
     expect(data.deep.level1.items[0]?.header).toBe("Authorization: [REDACTED]");
     expect(data.deep.level1.items[0]?.cloud).toBe("aws_id=[REDACTED]");
     expect(data.self).toBe("[Circular]");
+    bridge.destroy();
+  });
+
+  it("43. sanitizeAgentOutput redacts Stripe keys, Slack tokens, Google API keys, and URL basic-auth credentials while preserving protocol & host", () => {
+    const stripeLiveKey = ["sk", "live", "51AbCdEfGhIjKlMnOpQrStUv"].join("_");
+    const stripeRestrictedKey = ["rk", "test", "99ZzYyXxWwVvUuTtSsRrQq"].join("_");
+    const slackBotToken = ["xoxb", "1234567890", "1234567890", "abcdef1234"].join("-");
+    const slackUserToken = ["xoxp", "9988776655", "1122334455", "xyz9876543"].join("-");
+    const googleMapsKey = "AIza" + "SyDaB1CdEfGhIjKlMnOpQrStUvWxYz12345";
+    const payload = {
+      stripeLive: `charge failed with ${stripeLiveKey}`,
+      stripeRestricted: `key=${stripeRestrictedKey}`,
+      slackBot: `token=${slackBotToken}`,
+      slackUser: slackUserToken,
+      googleApi: `mapsKey=${googleMapsKey}`,
+      webhook: "POST https://admin:s3cr3tPass!@hooks.example.com:8443/ingest?ok=1",
+      httpUrl: "http://alice:hunter2@internal.local/status",
+      cleanUrl: "https://public.example.com/v1/items",
+    };
+
+    const sanitized = sanitizeAgentOutput(payload) as typeof payload;
+    expect(sanitized.stripeLive).toBe("charge failed with [REDACTED]");
+    expect(sanitized.stripeRestricted).toBe("key=[REDACTED]");
+    expect(sanitized.slackBot).toBe("token=[REDACTED]");
+    expect(sanitized.slackUser).toBe("[REDACTED]");
+    expect(sanitized.googleApi).toBe("mapsKey=[REDACTED]");
+    expect(sanitized.webhook).toBe(
+      "POST https://[REDACTED]@hooks.example.com:8443/ingest?ok=1"
+    );
+    expect(sanitized.httpUrl).toBe("http://[REDACTED]@internal.local/status");
+    expect(sanitized.cleanUrl).toBe("https://public.example.com/v1/items");
+  });
+
+  it("44. exports registered tools to MCP, OpenAI, and Anthropic formats via exportToolsForProvider and bridge.exportTools()", () => {
+    const bridge = createAgentBridge({ exposeGlobal: false });
+    bridge.registerTool({
+      name: "search_catalog",
+      title: "Search Catalog",
+      description: "Search products by query",
+      inputSchema: {
+        type: "object",
+        properties: {
+          query: { type: "string", description: "Search term" }
+        },
+        required: ["query"]
+      },
+      outputSchema: {
+        type: "object",
+        properties: { total: { type: "number" } }
+      },
+      readOnlyHint: true,
+      handler: () => ({ total: 0 })
+    });
+
+    const mcp = bridge.exportTools("mcp") satisfies McpExportedTool[];
+    expect(mcp).toEqual([
+      {
+        name: "search_catalog",
+        title: "Search Catalog",
+        description: "Search products by query",
+        inputSchema: {
+          type: "object",
+          properties: {
+            query: { type: "string", description: "Search term" }
+          },
+          required: ["query"]
+        },
+        outputSchema: {
+          type: "object",
+          properties: { total: { type: "number" } }
+        },
+        annotations: {
+          readOnlyHint: true,
+          destructiveHint: false,
+          consequentialHint: false
+        }
+      }
+    ]);
+
+    const openai = bridge.exportTools("openai") satisfies OpenAiExportedTool[];
+    expect(openai).toEqual([
+      {
+        type: "function",
+        function: {
+          name: "search_catalog",
+          description: "Search products by query",
+          parameters: {
+            type: "object",
+            properties: {
+              query: { type: "string", description: "Search term" }
+            },
+            required: ["query"]
+          }
+        }
+      }
+    ]);
+
+    const anthropic = exportToolsForProvider(
+      bridge.listTools(),
+      "anthropic"
+    ) satisfies AnthropicExportedTool[];
+    expect(anthropic).toEqual([
+      {
+        name: "search_catalog",
+        description: "Search products by query",
+        input_schema: {
+          type: "object",
+          properties: {
+            query: { type: "string", description: "Search term" }
+          },
+          required: ["query"]
+        }
+      }
+    ]);
+
+    expect(() =>
+      exportToolsForProvider(bridge.listTools(), "vertex" as ToolExportFormat)
+    ).toThrow(/unsupported tool export format/i);
+
+    bridge.destroy();
+  });
+
+  it("45. bridge.getAuditLog(filter) supports toolName, status, source, since, and limit while preserving referential stability when omitted", async () => {
+    const bridge = createAgentBridge({ exposeGlobal: false });
+    bridge.registerTool({
+      name: "alpha",
+      description: "Alpha tool",
+      handler: () => "ok"
+    });
+    bridge.registerTool({
+      name: "beta",
+      description: "Beta tool",
+      handler: () => {
+        throw new Error("boom");
+      }
+    });
+
+    await bridge.callTool("alpha", {}, { source: "bridge" });
+    await new Promise((r) => setTimeout(r, 10));
+    const midTimestamp = Date.now();
+    await bridge.callTool("beta", {}, { source: "playwright" });
+    await bridge.callTool("alpha", {}, { source: "mcp-cli" });
+
+    // Referential stability when filter is omitted
+    const fullA = bridge.getAuditLog();
+    const fullB = bridge.getAuditLog();
+    expect(fullA).toBe(fullB);
+    expect(fullA).toHaveLength(3);
+
+    const alphaFilter: AuditLogFilter = { toolName: "alpha" };
+    expect(bridge.getAuditLog(alphaFilter)).toHaveLength(2);
+    expect(bridge.getAuditLog({ status: "error" }).map((e) => e.toolName)).toEqual(["beta"]);
+    expect(bridge.getAuditLog({ source: "mcp-cli" })).toHaveLength(1);
+    expect(bridge.getAuditLog({ since: midTimestamp })).toHaveLength(2);
+    expect(bridge.getAuditLog({ toolName: "alpha", limit: 1 })).toHaveLength(1);
+    expect(bridge.getAuditLog({ toolName: "alpha", limit: 1 })[0]?.source).toBe("mcp-cli");
+    expect(bridge.getAuditLog({ limit: 0 })).toEqual([]);
+
+    bridge.destroy();
+  });
+
+  it("46. bridge.callToolsBatch executes sequentially, honors stopOnError, and supports parallel: true execution", async () => {
+    const bridge = createAgentBridge({ exposeGlobal: false });
+    const order: string[] = [];
+
+    bridge.registerTool({
+      name: "step_one",
+      description: "First step",
+      handler: async ({ label }: { label?: string }) => {
+        await new Promise((r) => setTimeout(r, 25));
+        order.push(`one:${label ?? ""}`);
+        return { step: 1, label };
+      }
+    });
+
+    bridge.registerTool({
+      name: "step_fail",
+      description: "Failing step",
+      handler: () => {
+        order.push("fail");
+        throw new Error("step failed");
+      }
+    });
+
+    bridge.registerTool({
+      name: "step_two",
+      description: "Second step",
+      handler: ({ label }: { label?: string }) => {
+        order.push(`two:${label ?? ""}`);
+        return { step: 2, label };
+      }
+    });
+
+    // Empty batch
+    expect(await bridge.callToolsBatch([])).toEqual([]);
+
+    // Sequential without stopOnError executes all calls in order
+    const seqCalls: AgentBatchCallItem[] = [
+      { name: "step_one", args: { label: "a" } },
+      { name: "step_fail" },
+      { name: "step_two", args: { label: "b" } }
+    ];
+    const seqResults = await bridge.callToolsBatch(seqCalls, { source: "playwright" });
+    expect(seqResults).toHaveLength(3);
+    expect(seqResults[0]?.ok).toBe(true);
+    expect(seqResults[1]?.ok).toBe(false);
+    expect(seqResults[2]?.ok).toBe(true);
+    expect(order).toEqual(["one:a", "fail", "two:b"]);
+    expect(bridge.getAuditLog({ source: "playwright" })).toHaveLength(3);
+
+    // Sequential with stopOnError halts at the first failure
+    order.length = 0;
+    const stopOpts: AgentBatchOptions = { stopOnError: true };
+    const stoppedResults = await bridge.callToolsBatch(seqCalls, stopOpts);
+    expect(stoppedResults).toHaveLength(2);
+    expect(stoppedResults[0]?.ok).toBe(true);
+    expect(stoppedResults[1]?.ok).toBe(false);
+    expect(order).toEqual(["one:a", "fail"]);
+
+    // Parallel execution runs fast calls concurrently without waiting on slow ones
+    order.length = 0;
+    const parallelResults = await bridge.callToolsBatch(
+      [
+        { name: "step_one", args: { label: "slow" } },
+        { name: "step_two", args: { label: "fast" } }
+      ],
+      { parallel: true }
+    );
+    expect(parallelResults).toHaveLength(2);
+    expect(parallelResults[0]?.data).toEqual({ step: 1, label: "slow" });
+    expect(parallelResults[1]?.data).toEqual({ step: 2, label: "fast" });
+    expect(order).toEqual(["two:fast", "one:slow"]);
+
     bridge.destroy();
   });
 });

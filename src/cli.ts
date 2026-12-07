@@ -15,7 +15,7 @@ import type { RegisteredToolInfo } from "./types";
 declare const __DOM2MCP_VERSION__: string | undefined;
 
 export const DOM2MCP_VERSION: string =
-  typeof __DOM2MCP_VERSION__ !== "undefined" ? __DOM2MCP_VERSION__ : "1.1.0";
+  typeof __DOM2MCP_VERSION__ !== "undefined" ? __DOM2MCP_VERSION__ : "1.2.0";
 
 const SUPPORTED_MCP_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const CONTEXT_TOOL_NAME = "dom2mcp_get_context";

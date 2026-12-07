@@ -5,11 +5,20 @@ export {
   getDefaultBridge,
   type Dom2McpWindowGlobal
 } from "./core/bridge";
+export {
+  exportToolsForProvider,
+  type AnthropicExportedTool,
+  type McpExportedTool,
+  type OpenAiExportedTool,
+  type ToolExportFormat
+} from "./core/export";
 export { sanitizeAgentOutput } from "./core/sanitize";
 export { toJsonSchema, validateArgs, type ValidationResult } from "./core/schema";
 export type {
   AgentAuditEntry,
   AgentAuditStatus,
+  AgentBatchCallItem,
+  AgentBatchOptions,
   AgentBridgeOptions,
   AgentBridgeSnapshot,
   AgentCallOptions,
@@ -19,6 +28,7 @@ export type {
   AgentToolDefinition,
   AgentToolHandlerContext,
   AgentToolSchema,
+  AuditLogFilter,
   ConfirmPolicy,
   FormToolAttributes,
   JsonSchemaObject,

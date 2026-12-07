@@ -245,6 +245,36 @@ export interface AgentCallOptions {
 }
 
 /**
+ * Filter criteria accepted by `bridge.getAuditLog(filter)`.
+ */
+export interface AuditLogFilter {
+  toolName?: string;
+  status?: AgentAuditStatus;
+  source?: AgentCallSource;
+  since?: number;
+  limit?: number;
+}
+
+/**
+ * Single tool invocation descriptor inside `bridge.callToolsBatch(calls, options)`.
+ */
+export interface AgentBatchCallItem {
+  name: string;
+  args?: unknown;
+  options?: AgentCallOptions;
+}
+
+/**
+ * Execution options for `bridge.callToolsBatch(calls, options)`.
+ */
+export interface AgentBatchOptions {
+  parallel?: boolean;
+  stopOnError?: boolean;
+  signal?: AbortSignal;
+  source?: AgentCallSource;
+}
+
+/**
  * Native Chrome WebMCP (`document.modelContext` / `navigator.modelContext`) capability report.
  */
 export interface WebMcpSupportInfo {

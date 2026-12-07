@@ -44,6 +44,10 @@ const OPENAI_KEY_RE = /\bsk-[A-Za-z0-9_-]{10,}\b/g;
 const GITHUB_CLASSIC_TOKEN_RE = /\bgh[pousr]_[A-Za-z0-9]{12,}\b/g;
 const GITHUB_PAT_RE = /\bgithub_pat_[A-Za-z0-9_]{12,}\b/g;
 const AWS_ACCESS_KEY_RE = /\bAKIA[0-9A-Z]{12,}\b/g;
+const STRIPE_KEY_RE = /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b/g;
+const SLACK_TOKEN_RE = /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g;
+const GOOGLE_API_KEY_RE = /\bAIza[0-9A-Za-z_-]{35}\b/g;
+const URL_BASIC_AUTH_RE = /\b(https?:\/\/)([^:@/\s]+):([^@/\s]+)@/gi;
 
 interface SanitizeStringOptions {
   maxOutputChars: number;
@@ -100,10 +104,14 @@ function isSensitiveKey(key: string, sensitiveSet: Set<string>): boolean {
 
 function redactStringSecrets(text: string, placeholder: string): string {
   return text
+    .replace(URL_BASIC_AUTH_RE, (_match, protocol: string) => `${protocol}${placeholder}@`)
     .replace(PEM_PRIVATE_KEY_RE, placeholder)
     .replace(JWT_TOKEN_RE, placeholder)
     .replace(BEARER_TOKEN_RE, placeholder)
+    .replace(STRIPE_KEY_RE, placeholder)
     .replace(OPENAI_KEY_RE, placeholder)
+    .replace(SLACK_TOKEN_RE, placeholder)
+    .replace(GOOGLE_API_KEY_RE, placeholder)
     .replace(GITHUB_PAT_RE, placeholder)
     .replace(GITHUB_CLASSIC_TOKEN_RE, placeholder)
     .replace(AWS_ACCESS_KEY_RE, placeholder);
@@ -287,7 +295,7 @@ function sanitizeValue(
 /**
  * Sanitizes tool outputs, error messages, and audit entries:
  * - Tokenized sensitive key redaction (`password`, `token`, `secret`, `authorization`, `cookie`, `apiKey`, `creditCard`, `ssn`, plus `redactKeys`) without false positives on words like `secretary` or `tokenizer`
- * - Value-level secret redaction (JWT `eyJ...`, `Bearer ...`, `sk-...`, `ghp_...`, `github_pat_...`, `AKIA...`, PEM private keys)
+ * - Value-level secret redaction (JWT `eyJ...`, `Bearer ...`, `sk-...`, Stripe `sk_live_...`/`rk_test_...`, Slack `xoxb-...`, Google `AIza...`, `ghp_...`, `github_pat_...`, `AKIA...`, URL basic-auth credentials, PEM private keys)
  * - Strips HTML comments (`<!--...-->`), `<script>`, `<style>`, `<noscript>`, `<template>`, and invisible Unicode prompt-injection chars
  * - Enforces `maxOutputChars`, `maxDepth`, `maxArrayLength`, and total serialized character budget (`maxTotalChars`)
  * - Safely breaks circular object references

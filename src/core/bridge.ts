@@ -1,8 +1,17 @@
+import {
+  exportToolsForProvider,
+  type AnthropicExportedTool,
+  type McpExportedTool,
+  type OpenAiExportedTool,
+  type ToolExportFormat
+} from "./export";
 import { sanitizeAgentOutput } from "./sanitize";
 import { toJsonSchema, validateArgs } from "./schema";
 import type {
   AgentAuditEntry,
   AgentAuditStatus,
+  AgentBatchCallItem,
+  AgentBatchOptions,
   AgentBridgeOptions,
   AgentBridgeSnapshot,
   AgentCallOptions,
@@ -10,6 +19,7 @@ import type {
   AgentCallSource,
   AgentContextEntry,
   AgentToolDefinition,
+  AuditLogFilter,
   ConfirmPolicy,
   FormToolAttributes,
   NativeModelContext,
@@ -24,7 +34,7 @@ import type {
 declare const __DOM2MCP_VERSION__: string | undefined;
 
 const DOM2MCP_VERSION =
-  typeof __DOM2MCP_VERSION__ !== "undefined" ? __DOM2MCP_VERSION__ : "1.1.0";
+  typeof __DOM2MCP_VERSION__ !== "undefined" ? __DOM2MCP_VERSION__ : "1.2.0";
 
 const TOOL_NAME_RE = /^[a-zA-Z0-9._-]{1,128}$/;
 
@@ -676,6 +686,56 @@ export class AgentBridge {
   }
 
   /**
+   * Exports all currently registered tools in MCP, OpenAI, or Anthropic schema format.
+   */
+  exportTools(format: "mcp"): McpExportedTool[];
+  exportTools(format: "openai"): OpenAiExportedTool[];
+  exportTools(format: "anthropic"): AnthropicExportedTool[];
+  exportTools(
+    format: ToolExportFormat
+  ): McpExportedTool[] | OpenAiExportedTool[] | AnthropicExportedTool[];
+  exportTools(
+    format: ToolExportFormat
+  ): McpExportedTool[] | OpenAiExportedTool[] | AnthropicExportedTool[] {
+    return exportToolsForProvider(this.listTools(), format);
+  }
+
+  /**
+   * Executes multiple tool calls either sequentially (with optional `stopOnError`)
+   * or concurrently (`parallel: true`), routing every invocation through `callTool()`.
+   */
+  async callToolsBatch(
+    calls: readonly AgentBatchCallItem[],
+    options: AgentBatchOptions = {}
+  ): Promise<AgentCallResult<unknown>[]> {
+    if (calls.length === 0) {
+      return [];
+    }
+
+    const resolveCallOptions = (item: AgentBatchCallItem): AgentCallOptions => ({
+      ...(options.source !== undefined ? { source: options.source } : {}),
+      ...(options.signal !== undefined ? { signal: options.signal } : {}),
+      ...item.options
+    });
+
+    if (options.parallel) {
+      return Promise.all(
+        calls.map((item) => this.callTool(item.name, item.args, resolveCallOptions(item)))
+      );
+    }
+
+    const results: AgentCallResult<unknown>[] = [];
+    for (const item of calls) {
+      const result = await this.callTool(item.name, item.args, resolveCallOptions(item));
+      results.push(result);
+      if (options.stopOnError && !result.ok) {
+        break;
+      }
+    }
+    return results;
+  }
+
+  /**
    * Executes a registered tool with rate limiting, schema validation,
    * optional human confirmation (integrating `client.requestUserInteraction` when available),
    * timeout/abort handling, output/error sanitization, and structured audit logging.
@@ -1047,10 +1107,45 @@ export class AgentBridge {
   }
 
   /**
-   * Returns the structured audit log of tool invocation attempts.
+   * Returns the structured audit log of tool invocation attempts, optionally filtered
+   * by `toolName`, `status`, `source`, `since`, or `limit`.
+   * Returns `this.snapshot.auditLog` unchanged when `filter` is omitted.
    */
-  getAuditLog(): AgentAuditEntry[] {
-    return this.snapshot.auditLog;
+  getAuditLog(filter?: AuditLogFilter): AgentAuditEntry[] {
+    if (!filter) {
+      return this.snapshot.auditLog;
+    }
+
+    let entries = this.snapshot.auditLog;
+    const { toolName, status, source, since, limit } = filter;
+
+    if (
+      toolName !== undefined ||
+      status !== undefined ||
+      source !== undefined ||
+      since !== undefined
+    ) {
+      entries = entries.filter((entry) => {
+        if (toolName !== undefined && entry.toolName !== toolName) return false;
+        if (status !== undefined && entry.status !== status) return false;
+        if (source !== undefined && entry.source !== source) return false;
+        if (since !== undefined && entry.timestamp < since) return false;
+        return true;
+      });
+    }
+
+    if (limit !== undefined) {
+      if (limit <= 0 || Number.isNaN(limit)) {
+        return [];
+      }
+      if (!Number.isFinite(limit)) {
+        return entries;
+      }
+      const count = Math.floor(limit);
+      return count >= entries.length ? entries : entries.slice(-count);
+    }
+
+    return entries;
   }
 
   /**
