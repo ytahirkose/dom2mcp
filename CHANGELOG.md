@@ -5,6 +5,42 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- **Disabled actions still work for humans**: with `useAgentAction({ enabled: false })`, submitting the form (or calling `invoke`) now runs the handler directly instead of failing with `TOOL_NOT_FOUND`. Agents still cannot see or call the tool.
+- **Zod v4 duck-typed arrays** (`toJsonSchema`): array item schemas are now read from `def.element` (v4) or `def.type` only when it is a schema object (v3). Previously v4 arrays produced a wrong `items` schema because `def.type` is the string `"array"`. The same guard now applies to `ZodRecord`, wrappers, and defaults. Added structural support for `int`, `bigint`, `date`, `set`, `catch`, `readonly`, `nonoptional`, `prefault`, `lazy`, `intersection`, v3 `ZodBranded`, string `length`, `multipleOf`, and array `min`/`max`/`length` checks.
+- **Schema-less tools**: tools without `inputSchema` are now advertised as `{ type: "object", properties: {}, additionalProperties: true }`, matching the runtime behaviour (any arguments accepted). Previously they were advertised with `additionalProperties: false`.
+- **Timeouts now cancel handlers**: tool handlers receive a combined `ctx.signal` that aborts on the caller's signal **or** on `timeoutMs` expiry (previously only the caller's signal, and `undefined` when none was passed).
+- **Rate limiting** (`maxCallsPerMinute`) only consumes quota for calls whose arguments pass validation. Calls that then wait for human approval still count, even if rejected or timed out, so agents cannot flood users with approval prompts.
+- **Context tool re-registration**: `get_page_context` is restored on the next `setContext()` after a manual `unregisterTool()`. Previously a stale internal flag prevented re-registration.
+- **`<AgentGuard />` Escape handling**: Escape only rejects while focus is inside the built-in dialog. With `renderPrompt`, no global key listener is installed and the custom prompt handles its own keys. Previously any Escape key press anywhere on the page rejected the pending approval.
+- **`useAgentAction` with `enabled: false`** no longer emits `toolname` / `tooldescription` / `toolautosubmit` / `data-agent-action` in `formProps`.
+- **CLI**:
+  - The per-command CDP timeout is now 120s (`DOM2MCP_CDP_TIMEOUT_MS`), longer than the default 60s approval timeout. Previously it was a fixed 30s.
+  - `window.__DOM2MCP__` discovery now waits 5s by default (previously 1.5s). The wait is configurable with `--wait <ms>` or `DOM2MCP_BRIDGE_TIMEOUT_MS`, and the CLI warns on stderr when the bridge is not found.
+  - `SIGINT` / `SIGTERM` / `SIGHUP` close the headless browser and remove the temporary Chrome profile. The profile is removed only after the browser process exits.
+  - The CDP fallback now checks for a global `WebSocket` (Node >= 22) before looking for a browser, and its error message names the running Node version.
+  - `initialize` replies with the latest supported protocol version (`2025-06-18`) when the client requests an unsupported version, instead of the oldest one.
+- **Package exports**: `exports` now uses per-condition types (`import` → `.d.ts`, `require` → `.d.cts`) for `.`, `./react`, and `./playwright`.
+- **Docs**: all version references now say 1.2.0 (GUIDE, AGENTS, llms.txt, llms-full.txt, skills, demo esm.sh fallback, SECURITY). `BRIDGE_UNMOUNTED` is now documented in the error-code lists.
+
+### Added
+- `createProviderToolNameMap(names)`: maps dom2mcp tool names to names that OpenAI and Anthropic accept.
+- `useAgentAction({ declarative: false })`: omits the declarative WebMCP form attributes, so the browser does not also register the `<form>` as a tool under the same name.
+- The JSON Schema validator now enforces `minItems`, `maxItems`, `uniqueItems`, and `multipleOf`.
+
+### Security
+- **Sanitizer** (`stripHtmlTags`) now also removes `<iframe>`, `<frame>`, `<frameset>`, `<object>`, `<embed>`, `<applet>`, `<link>`, `<meta>`, and `<base>`. It also removes inline `on*=` event-handler attributes and neutralizes `javascript:`, `vbscript:`, and `data:text/html` URLs in attributes and Markdown links. Tag stripping repeats until the output stops changing, so nested or split tags cannot reassemble. This is still best-effort, not a full HTML sanitizer, and the README now says so.
+- **Key redaction** now covers `auth`, `jwt`, `bearer`, `passwd`, `privateKey`, `accessKey`, `signingKey`, `encryptionKey`, `sessionId`, `sessionToken`, `sessionKey`, `sid`, `csrf`, `xsrf`, `cvv`, and `cvc`. Matching is word-based, so `author`, `authority`, and `side` are not redacted.
+- Docs now state that `<AgentGuard />` is not a security boundary against agents that can drive the DOM.
+
+### Changed (behaviour)
+- **OpenAI / Anthropic exports** rewrite tool names that don't match `^[a-zA-Z0-9_-]{1,64}$`. For example, `cart.add` becomes `cart_add`. A deterministic 8-character hash suffix is added on collisions or truncation. MCP exports keep the original names.
+- `UseAgentActionFormProps` attributes are now optional (`Partial<FormToolAttributes>`).
+- Values under keys such as `auth`, `jwt`, or `sessionId` are now redacted.
+- CI now runs the build before the tests, so the built-CLI test (`40b`) runs in CI instead of being silently skipped.
+
 ## [1.2.0] - 2026-12-07
 
 ### Added

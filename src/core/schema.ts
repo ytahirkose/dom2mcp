@@ -21,6 +21,17 @@ const EMPTY_OBJECT_SCHEMA: JsonSchemaObject = {
   additionalProperties: false
 };
 
+/**
+ * Advertised schema for tools registered without an `inputSchema`. Such tools
+ * accept any arguments at runtime (see `validateArgs`), so the advertised
+ * schema must be permissive too.
+ */
+const PERMISSIVE_OBJECT_SCHEMA: JsonSchemaObject = {
+  type: "object",
+  properties: {},
+  additionalProperties: true
+};
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -102,6 +113,9 @@ function getZodKind(def: Record<string, unknown>): string {
       number: "ZodNumber",
       boolean: "ZodBoolean",
       enum: "ZodEnum",
+      int: "ZodNumber",
+      bigint: "ZodBigInt",
+      date: "ZodDate",
       nativeEnum: "ZodNativeEnum",
       native_enum: "ZodNativeEnum",
       literal: "ZodLiteral",
@@ -120,7 +134,16 @@ function getZodKind(def: Record<string, unknown>): string {
       never: "ZodNever",
       any: "ZodAny",
       unknown: "ZodUnknown",
-      null: "ZodNull"
+      null: "ZodNull",
+      undefined: "ZodUndefined",
+      void: "ZodVoid",
+      catch: "ZodCatch",
+      readonly: "ZodReadonly",
+      nonoptional: "ZodNonOptional",
+      prefault: "ZodDefault",
+      lazy: "ZodLazy",
+      intersection: "ZodIntersection",
+      set: "ZodSet"
     };
     return map[def.type] ?? def.type;
   }
@@ -144,22 +167,46 @@ function unwrapZodInner(def: Record<string, unknown>): unknown {
   return def.innerType ?? def.schema ?? def.in;
 }
 
+/**
+ * Returns `value` only when it looks like a schema object. Zod v4 stores the
+ * kind discriminator as a string in `def.type` (e.g. `"array"`), while Zod v3
+ * re-uses `def.type` for the element schema of `ZodArray` / `ZodBranded`, so
+ * every `def.type` read must be guarded against the v4 string form.
+ */
+function asSchemaObject(value: unknown): AgentToolSchema | undefined {
+  return isPlainObject(value) ? (value as AgentToolSchema) : undefined;
+}
+
+function resolveLazySchema(def: Record<string, unknown>): AgentToolSchema | undefined {
+  if (typeof def.getter === "function") {
+    try {
+      return asSchemaObject((def.getter as () => unknown)());
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
 function isOptionalZodField(fieldSchema: unknown): boolean {
   const def = getZodDef(fieldSchema);
   if (!def) return false;
   const kind = getZodKind(def);
-  if (kind === "ZodOptional" || kind === "ZodDefault") {
+  if (kind === "ZodOptional" || kind === "ZodDefault" || kind === "ZodCatch") {
     return true;
   }
   if (
     kind === "ZodNullable" ||
     kind === "ZodEffects" ||
     kind === "ZodPipe" ||
-    kind === "ZodTransform"
+    kind === "ZodTransform" ||
+    kind === "ZodReadonly" ||
+    kind === "ZodBranded"
   ) {
     const inner = unwrapZodInner(def);
-    if (inner !== undefined) {
-      return isOptionalZodField(inner);
+    const target = inner ?? asSchemaObject(def.type);
+    if (target !== undefined) {
+      return isOptionalZodField(target);
     }
   }
   return false;
@@ -211,6 +258,13 @@ function applyZodChecks(
         typeof (checkDef.value ?? checkDef.maximum) === "number"
       ) {
         target.maxLength = (checkDef.value ?? checkDef.maximum) as number;
+      } else if (
+        (kind === "length" || kind === "length_equals") &&
+        typeof (checkDef.value ?? checkDef.length) === "number"
+      ) {
+        const len = (checkDef.value ?? checkDef.length) as number;
+        target.minLength = len;
+        target.maxLength = len;
       } else if (kind === "regex" && checkDef.regex instanceof RegExp) {
         target.pattern = checkDef.regex.source;
       } else if (kind === "string_format" && checkDef.pattern instanceof RegExp) {
@@ -230,9 +284,19 @@ function applyZodChecks(
           target.maximum = checkDef.value;
         }
       } else if (kind === "int" || kind === "number_format") {
-        if (kind === "int" || checkDef.format === "safeint") {
+        if (
+          kind === "int" ||
+          checkDef.format === "safeint" ||
+          checkDef.format === "int32" ||
+          checkDef.format === "uint32"
+        ) {
           target.type = "integer";
         }
+      } else if (
+        (kind === "multipleOf" || kind === "multiple_of") &&
+        typeof checkDef.value === "number"
+      ) {
+        target.multipleOf = checkDef.value;
       }
     }
   }
@@ -263,8 +327,21 @@ function zodToJsonSchema(schema: ZodLikeSchema): JsonSchemaObject {
     case "ZodNumber": {
       const out: JsonSchemaObject = { type: "number" };
       applyZodChecks(out, def, "number");
+      if (def.type === "int" && out.type === "number") {
+        out.type = "integer";
+      }
       return withDescription(out);
     }
+
+    case "ZodBigInt":
+      return withDescription({ type: "integer" });
+
+    case "ZodDate":
+      return withDescription({ type: "string", format: "date-time" });
+
+    case "ZodUndefined":
+    case "ZodVoid":
+      return withDescription({});
 
     case "ZodBoolean":
       return withDescription({ type: "boolean" });
@@ -311,10 +388,51 @@ function zodToJsonSchema(schema: ZodLikeSchema): JsonSchemaObject {
     }
 
     case "ZodArray": {
-      const itemSchema = def.type ?? def.element;
+      // Zod v4: `def.element` (and `def.type === "array"`); Zod v3: `def.type` is the element schema.
+      const itemSchema = asSchemaObject(def.element) ?? asSchemaObject(def.type);
+      const out: JsonSchemaObject = {
+        type: "array",
+        items: itemSchema ? toJsonSchema(itemSchema) : {}
+      };
+      // Zod v3 array length constraints
+      for (const [defKey, jsonKey] of [
+        ["minLength", "minItems"],
+        ["maxLength", "maxItems"]
+      ] as const) {
+        const bound = def[defKey];
+        if (isPlainObject(bound) && typeof bound.value === "number") {
+          out[jsonKey] = bound.value;
+        }
+      }
+      if (isPlainObject(def.exactLength) && typeof def.exactLength.value === "number") {
+        out.minItems = def.exactLength.value;
+        out.maxItems = def.exactLength.value;
+      }
+      // Zod v4 array length checks
+      for (const rawCheck of Array.isArray(def.checks) ? def.checks : []) {
+        if (!isPlainObject(rawCheck)) continue;
+        const checkDef =
+          isPlainObject(rawCheck._zod) && isPlainObject(rawCheck._zod.def)
+            ? rawCheck._zod.def
+            : rawCheck;
+        if (checkDef.check === "min_length" && typeof checkDef.minimum === "number") {
+          out.minItems = checkDef.minimum;
+        } else if (checkDef.check === "max_length" && typeof checkDef.maximum === "number") {
+          out.maxItems = checkDef.maximum;
+        } else if (checkDef.check === "length_equals" && typeof checkDef.length === "number") {
+          out.minItems = checkDef.length;
+          out.maxItems = checkDef.length;
+        }
+      }
+      return withDescription(out);
+    }
+
+    case "ZodSet": {
+      const valueSchema = asSchemaObject(def.valueType);
       return withDescription({
         type: "array",
-        items: itemSchema ? toJsonSchema(itemSchema as AgentToolSchema) : {}
+        uniqueItems: true,
+        items: valueSchema ? toJsonSchema(valueSchema) : {}
       });
     }
 
@@ -324,19 +442,18 @@ function zodToJsonSchema(schema: ZodLikeSchema): JsonSchemaObject {
         type: "array",
         prefixItems: rawItems.map((item) => toJsonSchema(item as AgentToolSchema))
       };
-      if (def.rest !== undefined && def.rest !== null) {
-        out.items = toJsonSchema(def.rest as AgentToolSchema);
+      const restSchema = asSchemaObject(def.rest);
+      if (restSchema) {
+        out.items = toJsonSchema(restSchema);
       }
       return withDescription(out);
     }
 
     case "ZodRecord": {
-      const valueSchema = def.valueType ?? def.type;
+      const valueSchema = asSchemaObject(def.valueType) ?? asSchemaObject(def.type);
       return withDescription({
         type: "object",
-        additionalProperties: valueSchema
-          ? toJsonSchema(valueSchema as AgentToolSchema)
-          : true
+        additionalProperties: valueSchema ? toJsonSchema(valueSchema) : true
       });
     }
 
@@ -399,31 +516,55 @@ function zodToJsonSchema(schema: ZodLikeSchema): JsonSchemaObject {
       return withDescription(out);
     }
 
-    case "ZodOptional": {
-      const inner = def.innerType
-        ? toJsonSchema(def.innerType as AgentToolSchema)
-        : {};
+    case "ZodOptional":
+    case "ZodCatch":
+    case "ZodReadonly":
+    case "ZodNonOptional": {
+      const innerSchema = asSchemaObject(def.innerType);
+      const inner = innerSchema ? toJsonSchema(innerSchema) : {};
       return withDescription(inner);
+    }
+
+    case "ZodBranded": {
+      // Zod v3 `.brand()` stores the wrapped schema in `def.type`
+      const innerSchema = asSchemaObject(def.type);
+      return withDescription(innerSchema ? toJsonSchema(innerSchema) : {});
+    }
+
+    case "ZodLazy": {
+      const innerSchema = resolveLazySchema(def);
+      return withDescription(innerSchema ? toJsonSchema(innerSchema) : {});
+    }
+
+    case "ZodIntersection": {
+      const left = asSchemaObject(def.left);
+      const right = asSchemaObject(def.right);
+      const parts = [left, right]
+        .filter((part): part is AgentToolSchema => part !== undefined)
+        .map((part) => toJsonSchema(part));
+      return withDescription(parts.length > 0 ? { allOf: parts } : {});
     }
 
     case "ZodEffects":
     case "ZodPipe":
     case "ZodTransform": {
-      const innerSchema = unwrapZodInner(def);
-      const inner = innerSchema
-        ? toJsonSchema(innerSchema as AgentToolSchema)
-        : {};
+      const innerSchema = asSchemaObject(unwrapZodInner(def));
+      const inner = innerSchema ? toJsonSchema(innerSchema) : {};
       return withDescription(inner);
     }
 
     case "ZodDefault": {
-      const inner = def.innerType
-        ? toJsonSchema(def.innerType as AgentToolSchema)
-        : {};
-      const defaultVal =
-        typeof def.defaultValue === "function"
-          ? (def.defaultValue as () => unknown)()
-          : def.defaultValue;
+      const innerSchema = asSchemaObject(def.innerType);
+      const inner = innerSchema ? toJsonSchema(innerSchema) : {};
+      let defaultVal: unknown;
+      try {
+        defaultVal =
+          typeof def.defaultValue === "function"
+            ? (def.defaultValue as () => unknown)()
+            : def.defaultValue;
+      } catch {
+        defaultVal = undefined;
+      }
       return withDescription({
         ...inner,
         ...(defaultVal !== undefined ? { default: defaultVal } : {})
@@ -431,9 +572,8 @@ function zodToJsonSchema(schema: ZodLikeSchema): JsonSchemaObject {
     }
 
     case "ZodNullable": {
-      const inner = def.innerType
-        ? toJsonSchema(def.innerType as AgentToolSchema)
-        : {};
+      const innerSchema = asSchemaObject(def.innerType);
+      const inner = innerSchema ? toJsonSchema(innerSchema) : {};
       if (typeof inner.type === "string" && !inner.anyOf) {
         return withDescription({
           ...inner,
@@ -457,7 +597,7 @@ function zodToJsonSchema(schema: ZodLikeSchema): JsonSchemaObject {
  */
 export function toJsonSchema(schema?: AgentToolSchema): JsonSchemaObject {
   if (!schema) {
-    return { ...EMPTY_OBJECT_SCHEMA };
+    return { ...PERMISSIVE_OBJECT_SCHEMA, properties: {} };
   }
 
   const standardJsonSchema = tryStandardJsonSchema(schema);
@@ -609,9 +749,30 @@ function validateAgainstJsonSchema(
     if (typeof schema.exclusiveMaximum === "number" && value >= schema.exclusiveMaximum) {
       return `${path}: value ${value} must be less than ${schema.exclusiveMaximum}`;
     }
+    if (typeof schema.multipleOf === "number" && schema.multipleOf > 0) {
+      const quotient = value / schema.multipleOf;
+      if (Math.abs(quotient - Math.round(quotient)) > 1e-9) {
+        return `${path}: value ${value} is not a multiple of ${schema.multipleOf}`;
+      }
+    }
   }
 
   if (Array.isArray(value)) {
+    if (typeof schema.minItems === "number" && value.length < schema.minItems) {
+      return `${path}: array has ${value.length} items, fewer than minItems ${schema.minItems}`;
+    }
+    if (typeof schema.maxItems === "number" && value.length > schema.maxItems) {
+      return `${path}: array has ${value.length} items, more than maxItems ${schema.maxItems}`;
+    }
+    if (schema.uniqueItems === true) {
+      for (let i = 0; i < value.length; i += 1) {
+        for (let j = i + 1; j < value.length; j += 1) {
+          if (deepEqual(value[i], value[j])) {
+            return `${path}: array items must be unique (duplicate at index ${j})`;
+          }
+        }
+      }
+    }
     let startIdx = 0;
     if (Array.isArray(schema.prefixItems)) {
       const tupleLen = Math.min(value.length, schema.prefixItems.length);

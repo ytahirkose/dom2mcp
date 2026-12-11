@@ -17,8 +17,37 @@ declare const __DOM2MCP_VERSION__: string | undefined;
 export const DOM2MCP_VERSION: string =
   typeof __DOM2MCP_VERSION__ !== "undefined" ? __DOM2MCP_VERSION__ : "1.2.0";
 
+/** Supported MCP protocol versions, newest first. */
 const SUPPORTED_MCP_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
+const LATEST_MCP_VERSION = SUPPORTED_MCP_VERSIONS[0]!;
 const CONTEXT_TOOL_NAME = "dom2mcp_get_context";
+
+/**
+ * Default per-command CDP timeout. Must exceed the bridge's default 60s
+ * human-approval timeout so `tools/call` on a guarded tool is not cut off
+ * while the user is still deciding. Override with `DOM2MCP_CDP_TIMEOUT_MS`.
+ */
+const DEFAULT_CDP_TIMEOUT_MS = 120_000;
+/**
+ * Default time to wait for `window.__DOM2MCP__` after page load. Override with
+ * `--wait <ms>` or `DOM2MCP_BRIDGE_TIMEOUT_MS`.
+ */
+const DEFAULT_BRIDGE_WAIT_MS = 5_000;
+
+function readPositiveIntEnv(name: string): number | undefined {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === "") return undefined;
+  const value = Number(raw);
+  return Number.isFinite(value) && value >= 0 ? Math.floor(value) : undefined;
+}
+
+function resolveCdpTimeoutMs(): number {
+  return readPositiveIntEnv("DOM2MCP_CDP_TIMEOUT_MS") ?? DEFAULT_CDP_TIMEOUT_MS;
+}
+
+function resolveBridgeWaitMs(explicit?: number): number {
+  return explicit ?? readPositiveIntEnv("DOM2MCP_BRIDGE_TIMEOUT_MS") ?? DEFAULT_BRIDGE_WAIT_MS;
+}
 
 const HELP_TEXT = `dom2mcp v${DOM2MCP_VERSION} — Local Stdio MCP Bridge & Inspector for Web Apps
 
@@ -35,8 +64,19 @@ Commands:
   call <url> <toolName> [json]    Invoke a live page tool and print JSON result
 
 Options:
+  --wait <ms>                     Max time to wait for window.__DOM2MCP__ after page
+                                  load (default 5000; env DOM2MCP_BRIDGE_TIMEOUT_MS)
   -v, --version                   Show version number
   -h, --help                      Show this help message
+
+Environment:
+  DOM2MCP_BROWSER_PATH / CHROME_PATH   Browser executable for the CDP fallback
+  DOM2MCP_CDP_TIMEOUT_MS               Per-command CDP timeout (default 120000)
+  DOM2MCP_BRIDGE_TIMEOUT_MS            Default for --wait
+
+Requirements:
+  Node >= 18 with project-installed \`playwright\` / \`playwright-core\`, or
+  Node >= 22 (built-in WebSocket) for the zero-dependency Chrome/Edge CDP fallback.
 
 Claude Code MCP Setup:
   claude mcp add dom2mcp -- npx -y dom2mcp mcp http://localhost:3000
@@ -45,14 +85,15 @@ Claude Code MCP Setup:
 export type ParsedCliArgs =
   | { ok: true; command: "version" }
   | { ok: true; command: "help" }
-  | { ok: true; command: "mcp"; url: string }
-  | { ok: true; command: "list"; url: string; json: boolean }
+  | { ok: true; command: "mcp"; url: string; waitMs?: number }
+  | { ok: true; command: "list"; url: string; json: boolean; waitMs?: number }
   | {
       ok: true;
       command: "call";
       url: string;
       toolName: string;
       args: Record<string, unknown>;
+      waitMs?: number;
     }
   | { ok: false; error: string };
 
@@ -66,9 +107,14 @@ export interface Dom2McpPageSession {
   close: () => Promise<void>;
 }
 
+export interface ConnectPageOptions {
+  /** Max time to wait for `window.__DOM2MCP__` after load (ms). */
+  bridgeWaitMs?: number;
+}
+
 export interface CliRuntimeDeps {
   page?: PlaywrightPageLike;
-  connectPage?: (url: string) => Promise<Dom2McpPageSession>;
+  connectPage?: (url: string, options?: ConnectPageOptions) => Promise<Dom2McpPageSession>;
 }
 
 export interface JsonRpcRequest {
@@ -92,7 +138,9 @@ export interface JsonRpcResponse {
 export interface Dom2McpServerOptions {
   url?: string;
   page?: PlaywrightPageLike;
-  connectPage?: (url: string) => Promise<Dom2McpPageSession>;
+  connectPage?: (url: string, options?: ConnectPageOptions) => Promise<Dom2McpPageSession>;
+  /** Max time to wait for `window.__DOM2MCP__` after load (ms). */
+  bridgeWaitMs?: number;
 }
 
 export interface Dom2McpServer {
@@ -161,7 +209,32 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
     return { ok: true, command: "version" };
   }
 
-  const [cmd, ...rest] = argv;
+  const [cmd, ...rawRest] = argv;
+  const rest: string[] = [];
+  let waitMs: number | undefined;
+  for (let i = 0; i < rawRest.length; i += 1) {
+    const arg = rawRest[i]!;
+    let rawWait: string | undefined;
+    if (arg === "--wait") {
+      rawWait = rawRest[i + 1];
+      i += 1;
+      if (rawWait === undefined) {
+        return { ok: false, error: "--wait requires a value in milliseconds" };
+      }
+    } else if (arg.startsWith("--wait=")) {
+      rawWait = arg.slice("--wait=".length);
+    } else {
+      rest.push(arg);
+      continue;
+    }
+    const parsedWait = Number(rawWait);
+    if (!/^\d+$/.test(rawWait) || !Number.isFinite(parsedWait)) {
+      return { ok: false, error: `Invalid --wait value: ${rawWait} (expected milliseconds)` };
+    }
+    waitMs = parsedWait;
+  }
+  const waitOpt = waitMs !== undefined ? { waitMs } : {};
+
   if (cmd === "mcp") {
     let url: string | undefined;
     for (const arg of rest) {
@@ -178,7 +251,7 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
       return { ok: false, error: "Missing target URL. Usage: dom2mcp mcp <url>" };
     }
     try {
-      return { ok: true, command: "mcp", url: normalizeTargetUrl(url) };
+      return { ok: true, command: "mcp", url: normalizeTargetUrl(url), ...waitOpt };
     } catch (error) {
       return {
         ok: false,
@@ -208,7 +281,7 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
       };
     }
     try {
-      return { ok: true, command: "list", url: normalizeTargetUrl(url), json };
+      return { ok: true, command: "list", url: normalizeTargetUrl(url), json, ...waitOpt };
     } catch (error) {
       return {
         ok: false,
@@ -264,7 +337,7 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
       args = parsed as Record<string, unknown>;
     }
 
-    return { ok: true, command: "call", url: parsedUrl, toolName, args };
+    return { ok: true, command: "call", url: parsedUrl, toolName, args, ...waitOpt };
   }
 
   return { ok: false, error: `Unknown command or option: ${cmd}` };
@@ -478,11 +551,12 @@ class SimpleCdpClient {
     params: Record<string, unknown> = {},
   ): Promise<T> {
     const id = this.nextId++;
+    const timeoutMs = resolveCdpTimeoutMs();
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new Error(`CDP call timed out: ${method}`));
-      }, 30_000);
+        reject(new Error(`CDP call timed out after ${timeoutMs}ms: ${method}`));
+      }, timeoutMs);
 
       this.pending.set(id, {
         resolve: (val) => {
@@ -534,10 +608,11 @@ class SimpleCdpClient {
 
 async function waitForDom2McpBridge(
   page: PlaywrightPageLike,
-  timeoutMs = 1500,
-): Promise<void> {
+  url: string,
+  timeoutMs = DEFAULT_BRIDGE_WAIT_MS,
+): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
+  do {
     try {
       const ready = await page.evaluate(() => {
         const w = window as unknown as { __DOM2MCP__?: { listTools?: unknown } };
@@ -545,25 +620,89 @@ async function waitForDom2McpBridge(
           w.__DOM2MCP__ && typeof w.__DOM2MCP__.listTools === "function",
         );
       });
-      if (ready) return;
+      if (ready) return true;
     } catch {
       // Page may still be initializing
     }
     await new Promise((r) => setTimeout(r, 50));
+  } while (Date.now() < deadline);
+
+  // stderr is safe even in stdio MCP mode (stdout carries JSON-RPC only)
+  process.stderr.write(
+    `[dom2mcp] Warning: window.__DOM2MCP__ was not found on ${url} within ${timeoutMs}ms. ` +
+      "No page tools will be listed. Make sure the app mounts an AgentBridge with exposeGlobal enabled, " +
+      "or increase the wait with --wait <ms> / DOM2MCP_BRIDGE_TIMEOUT_MS.\n",
+  );
+  return false;
+}
+
+/** Cleanup callbacks for browsers/profiles opened by this process (used on SIGINT/SIGTERM). */
+const activeSessionCleanups = new Set<() => Promise<void>>();
+/**
+ * Synchronous last-resort cleanups (kill spawned browser, remove temp profile) for
+ * browsers that are still starting up when the process exits.
+ */
+const syncExitCleanups = new Set<() => void>();
+let exitHookInstalled = false;
+
+function registerSyncExitCleanup(fn: () => void): () => void {
+  if (!exitHookInstalled && typeof process !== "undefined" && typeof process.on === "function") {
+    exitHookInstalled = true;
+    process.on("exit", runSyncExitCleanups);
+  }
+  syncExitCleanups.add(fn);
+  return () => {
+    syncExitCleanups.delete(fn);
+  };
+}
+
+function runSyncExitCleanups(): void {
+  for (const fn of Array.from(syncExitCleanups)) {
+    syncExitCleanups.delete(fn);
+    try {
+      fn();
+    } catch {
+      // ignore
+    }
   }
 }
 
-async function connectViaNodeCdp(url: string): Promise<Dom2McpPageSession> {
+function trackSession(session: Dom2McpPageSession): Dom2McpPageSession {
+  let closed = false;
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    activeSessionCleanups.delete(close);
+    await session.close();
+  };
+  activeSessionCleanups.add(close);
+  return { page: session.page, close };
+}
+
+/**
+ * Closes every browser session opened by this process (headless browser + temp profile).
+ */
+export async function closeAllSessions(): Promise<void> {
+  await Promise.all(
+    Array.from(activeSessionCleanups, (close) => close().catch(() => undefined)),
+  );
+}
+
+async function connectViaNodeCdp(
+  url: string,
+  options: ConnectPageOptions = {},
+): Promise<Dom2McpPageSession> {
+  if (typeof (globalThis as { WebSocket?: unknown }).WebSocket !== "function") {
+    throw new Error(
+      `The zero-dependency CDP fallback needs Node >= 22 (built-in WebSocket); this is Node ${process.versions.node}. ` +
+        "Upgrade Node, or install `playwright` / `playwright-core` (with `npx playwright install chromium`) in the project.",
+    );
+  }
+
   const browserBin = findBrowserExecutable();
   if (!browserBin) {
     throw new Error(
       "No headless browser found. Install Playwright (`npm i -D playwright && npx playwright install chromium`) or Chrome/Chromium/Edge, or set `CHROME_PATH`.",
-    );
-  }
-
-  if (typeof (globalThis as { WebSocket?: unknown }).WebSocket !== "function") {
-    throw new Error(
-      "Node >= 22 (built-in WebSocket) or `playwright` / `playwright-core` is required to connect to a live URL.",
     );
   }
 
@@ -587,17 +726,42 @@ async function connectViaNodeCdp(url: string): Promise<Dom2McpPageSession> {
     stdio: ["ignore", "ignore", "pipe"],
   });
 
-  const cleanupProcess = () => {
-    try {
-      child.kill("SIGTERM");
-    } catch {
-      // ignore
-    }
+  const removeProfile = () => {
     try {
       fs.rmSync(userDataDir, { recursive: true, force: true });
     } catch {
       // ignore
     }
+  };
+
+  const unregisterExitCleanup = registerSyncExitCleanup(() => {
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // ignore
+    }
+    removeProfile();
+  });
+
+  const cleanupProcess = async (): Promise<void> => {
+    if (child.exitCode === null && child.signalCode === null) {
+      // Wait (bounded) for the browser to exit so it is no longer writing into the profile
+      const exited = new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 3_000);
+        child.once("exit", () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // ignore
+      }
+      await exited;
+    }
+    removeProfile();
+    unregisterExitCleanup();
   };
 
   try {
@@ -679,7 +843,7 @@ async function connectViaNodeCdp(url: string): Promise<Dom2McpPageSession> {
       },
     };
 
-    await waitForDom2McpBridge(page);
+    await waitForDom2McpBridge(page, url, resolveBridgeWaitMs(options.bridgeWaitMs));
 
     return {
       page,
@@ -688,11 +852,11 @@ async function connectViaNodeCdp(url: string): Promise<Dom2McpPageSession> {
         await fetch(`http://127.0.0.1:${cdpPort}/json/close/${target.id}`).catch(
           () => undefined,
         );
-        cleanupProcess();
+        await cleanupProcess();
       },
     };
   } catch (error) {
-    cleanupProcess();
+    await cleanupProcess();
     throw error;
   }
 }
@@ -701,7 +865,17 @@ async function connectViaNodeCdp(url: string): Promise<Dom2McpPageSession> {
  * Connects to a live URL using project-installed `playwright` / `playwright-core`,
  * falling back cleanly to zero-dependency local Chrome/Chromium/Edge headless via Node CDP.
  */
-export async function connectToPage(url: string): Promise<Dom2McpPageSession> {
+export async function connectToPage(
+  url: string,
+  options: ConnectPageOptions = {},
+): Promise<Dom2McpPageSession> {
+  return trackSession(await connectToPageUntracked(url, options));
+}
+
+async function connectToPageUntracked(
+  url: string,
+  options: ConnectPageOptions,
+): Promise<Dom2McpPageSession> {
   const pw = await tryLoadPlaywright();
   if (pw?.chromium?.launch) {
     type LaunchFn = NonNullable<
@@ -714,7 +888,7 @@ export async function connectToPage(url: string): Promise<Dom2McpPageSession> {
         viewport: { width: 1280, height: 800 },
       });
       await page.goto(url, { waitUntil: "load", timeout: 30_000 });
-      await waitForDom2McpBridge(page);
+      await waitForDom2McpBridge(page, url, resolveBridgeWaitMs(options.bridgeWaitMs));
       return {
         page,
         close: async () => {
@@ -728,7 +902,7 @@ export async function connectToPage(url: string): Promise<Dom2McpPageSession> {
     }
   }
 
-  return connectViaNodeCdp(url);
+  return connectViaNodeCdp(url, options);
 }
 
 function toMcpToolDescriptor(tool: RegisteredToolInfo) {
@@ -763,9 +937,11 @@ async function processMcpRequestWithPage(
   if (method === "initialize") {
     const requestedVersion =
       typeof params.protocolVersion === "string" ? params.protocolVersion : "";
+    // Per MCP version negotiation: echo the client's version when supported,
+    // otherwise answer with the latest version this server supports.
     const protocolVersion = SUPPORTED_MCP_VERSIONS.includes(requestedVersion)
       ? requestedVersion
-      : "2024-11-05";
+      : LATEST_MCP_VERSION;
 
     return {
       jsonrpc: "2.0",
@@ -918,7 +1094,7 @@ export async function handleMcpMessage(
         throw new Error("No target URL or page instance provided.");
       }
       const connector = deps.connectPage ?? connectToPage;
-      tempSession = await connector(deps.url);
+      tempSession = await connector(deps.url, { bridgeWaitMs: deps.bridgeWaitMs });
       return tempSession.page;
     };
 
@@ -948,7 +1124,7 @@ export function createDom2McpServer(
     }
     if (!sessionPromise) {
       const connector = options.connectPage ?? connectToPage;
-      sessionPromise = connector(options.url).then(
+      sessionPromise = connector(options.url, { bridgeWaitMs: options.bridgeWaitMs }).then(
         (opened) => {
           session = opened;
           return opened;
@@ -1033,12 +1209,13 @@ export function createDom2McpServer(
 async function openSession(
   url: string,
   deps: CliRuntimeDeps,
+  waitMs?: number,
 ): Promise<Dom2McpPageSession> {
   if (deps.page) {
     return { page: deps.page, close: async () => undefined };
   }
   const connector = deps.connectPage ?? connectToPage;
-  return connector(url);
+  return connector(url, { bridgeWaitMs: waitMs });
 }
 
 function formatListHuman(
@@ -1107,7 +1284,7 @@ export async function runCli(
   if (parsed.command === "list") {
     let session: Dom2McpPageSession | null = null;
     try {
-      session = await openSession(parsed.url, deps);
+      session = await openSession(parsed.url, deps, parsed.waitMs);
       const [tools, context] = await Promise.all([
         getPageTools(session.page),
         getPageContext(session.page),
@@ -1129,7 +1306,7 @@ export async function runCli(
   // parsed.command === "call"
   let session: Dom2McpPageSession | null = null;
   try {
-    session = await openSession(parsed.url, deps);
+    session = await openSession(parsed.url, deps, parsed.waitMs);
     const result = await callPageTool(
       session.page,
       parsed.toolName,
@@ -1178,13 +1355,45 @@ export function isDirectExecution(
   }
 }
 
+/**
+ * Closes any open headless browser + temp profile on SIGINT/SIGTERM/SIGHUP, then
+ * exits with the conventional `128 + signal` code.
+ */
+function installSignalHandlers(onShutdown: () => Promise<void>): void {
+  let shuttingDown = false;
+  const signals: Array<[NodeJS.Signals, number]> = [
+    ["SIGINT", 130],
+    ["SIGTERM", 143],
+    ["SIGHUP", 129],
+  ];
+  for (const [signal, exitCode] of signals) {
+    process.once(signal, () => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      const forceExit = setTimeout(() => process.exit(exitCode), 5_000);
+      forceExit.unref?.();
+      void onShutdown()
+        .catch(() => undefined)
+        .finally(() => {
+          runSyncExitCleanups();
+          process.exit(exitCode);
+        });
+    });
+  }
+}
+
 if (isDirectExecution()) {
   const argv = process.argv.slice(2);
   const parsed = parseCliArgs(argv);
   if (parsed.ok && parsed.command === "mcp") {
-    const server = createDom2McpServer({ url: parsed.url });
+    const server = createDom2McpServer({ url: parsed.url, bridgeWaitMs: parsed.waitMs });
+    installSignalHandlers(async () => {
+      await server.close();
+      await closeAllSessions();
+    });
     server.startStdio();
   } else {
+    installSignalHandlers(closeAllSessions);
     void runCli(argv).then((result) => {
       if (result.exitCode === 0) {
         process.stdout.write(result.output);

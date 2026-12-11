@@ -51,6 +51,11 @@ export interface JsonSchemaObject {
   maximum?: number;
   exclusiveMinimum?: number;
   exclusiveMaximum?: number;
+  multipleOf?: number;
+  minItems?: number;
+  maxItems?: number;
+  uniqueItems?: boolean;
+  format?: string;
   pattern?: string;
   default?: unknown;
   additionalProperties?: boolean | JsonSchemaObject;

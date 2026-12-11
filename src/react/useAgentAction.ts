@@ -49,12 +49,29 @@ export interface UseAgentActionOptions<
    * (including WebMCP declarative `agentInvoked` / `respondWith`). Defaults to `true`.
    */
   autoHandleSubmit?: boolean;
+  /**
+   * Include the declarative Chrome WebMCP form attributes (`toolname`,
+   * `tooldescription`, `toolautosubmit`) in `formProps`. Defaults to `true`.
+   * Set to `false` when the tool should only be exposed through imperative
+   * `registerTool()` (avoids the browser also registering the `<form>` as a
+   * declarative tool with the same name).
+   */
+  declarative?: boolean;
+  /**
+   * When `false`, the tool is not registered and `formProps` omits all
+   * agent-facing attributes (`toolname`, `tooldescription`, `toolautosubmit`,
+   * `data-agent-action`). Defaults to `true`.
+   */
   enabled?: boolean;
 }
 
 export type AgentCallContext = AgentToolHandlerContext;
 
-export interface UseAgentActionFormProps extends FormToolAttributes {
+/**
+ * Props to spread onto a `<form>`. Declarative attributes are omitted when the
+ * action is disabled (`enabled: false`) or `declarative: false`.
+ */
+export interface UseAgentActionFormProps extends Partial<FormToolAttributes> {
   onSubmit?: FormEventHandler<HTMLFormElement>;
 }
 
@@ -206,6 +223,7 @@ export function useAgentAction<
     sanitizeOutput,
     toolautosubmit,
     autoHandleSubmit = true,
+    declarative = true,
     enabled = true
   } = options;
 
@@ -357,6 +375,34 @@ export function useAgentAction<
         setLastError(null);
       }
       try {
+        // When the action is disabled the tool is not registered with the
+        // bridge, but a human submitting the form (or calling `invoke`) should
+        // still run the handler directly instead of getting TOOL_NOT_FOUND.
+        if (!enabled && source === "react") {
+          const startedAt = Date.now();
+          const auditId = `local-${startedAt.toString(36)}`;
+          let result: AgentCallResult<TResult>;
+          try {
+            const data = await handlerRef.current(
+              (args ?? {}) as TArgs,
+              { toolName: name, auditId }
+            );
+            result = { ok: true, data, auditId, durationMs: Date.now() - startedAt };
+          } catch (err) {
+            result = {
+              ok: false,
+              error: err instanceof Error ? err.message : String(err),
+              code: "EXECUTION_ERROR",
+              auditId,
+              durationMs: Date.now() - startedAt
+            };
+          }
+          if (mountedRef.current) {
+            setLastResult(result);
+            setLastError(result.ok ? null : (result.error ?? "Tool call failed"));
+          }
+          return result;
+        }
         const result = await bridge.callTool<TResult>(name, args ?? {}, {
           source
         });
@@ -371,7 +417,7 @@ export function useAgentAction<
         }
       }
     },
-    [bridge, name]
+    [bridge, name, enabled]
   );
 
   const invoke = useCallback(
@@ -416,9 +462,22 @@ export function useAgentAction<
   );
 
   const formProps = useMemo<UseAgentActionFormProps>(() => {
-    const attrs = bridge.getFormAttributes(name, description, { toolautosubmit });
+    let attrs: UseAgentActionFormProps = {};
+    if (enabled) {
+      const all = bridge.getFormAttributes(name, description, { toolautosubmit });
+      attrs = declarative ? all : { "data-agent-action": all["data-agent-action"] };
+    }
     return autoHandleSubmit ? { ...attrs, onSubmit: handleSubmit } : attrs;
-  }, [bridge, name, description, toolautosubmit, autoHandleSubmit, handleSubmit]);
+  }, [
+    bridge,
+    name,
+    description,
+    toolautosubmit,
+    autoHandleSubmit,
+    declarative,
+    enabled,
+    handleSubmit
+  ]);
 
   return {
     formProps,

@@ -1,4 +1,4 @@
-# dom2mcp v1.1.0 — Complete Reference
+# dom2mcp v1.2.0 — Complete Reference
 
 Zero-dependency TypeScript bridge connecting any React 18/19 or web application to Chrome WebMCP (`document.modelContext` / `navigator.modelContext` + declarative `<form toolname="..." tooldescription="...">`), a zero-dependency local stdio MCP CLI (`npx dom2mcp mcp <url>`), and non-Chrome browser AI agents (`window.__DOM2MCP__` + `dom2mcp/playwright`).
 
@@ -167,7 +167,7 @@ Importing `dom2mcp/react` augments `react` types so strict TypeScript accepts:
 `sanitizeAgentOutput(value, options?)` enforces:
 - Tokenized key matching (`password`, `token`, `secret`, `authorization`, `cookie`, `apiKey`, `creditCard`, `ssn`, plus `redactKeys`) without mangling `"secretary"`, `"tokenizer"`, or `"maxTokens"`.
 - Value-level secret redaction (`redactSecrets: true`): JWT (`eyJ...`), `Bearer ...`, `sk-...`, `ghp_...`, `github_pat_...`, `AKIA...`, `-----BEGIN ... PRIVATE KEY-----`.
-- Prompt-injection stripping: HTML comments (`<!--...-->`), `<script>`, `<style>`, `<noscript>`, `<template>`, and invisible Unicode (`\u200B-\u200F`, `\u202A-\u202E`, `\u2060-\u206F`, `\uFEFF`, Unicode Tag blocks).
+- Best-effort prompt-injection / active-HTML stripping (not a full HTML sanitizer): HTML comments (`<!--...-->`), `<script>`, `<style>`, `<noscript>`, `<template>`, `<iframe>`, `<frame>`, `<object>`, `<embed>`, `<applet>`, `<link>`, `<meta>`, `<base>`, inline `on*=` handlers, `javascript:`/`vbscript:`/`data:text/html` URLs, and invisible Unicode (`\u200B-\u200F`, `\u202A-\u202E`, `\u2060-\u206F`, `\uFEFF`, Unicode Tag blocks).
 - Structural budgets: `maxOutputChars` (`8000`), `maxDepth` (`12`), `maxArrayLength` (`100`), `maxTotalChars` (`32000`), and circular reference breaking (`"[Circular]"`).
 - Thrown `Error.message` strings are sanitized before returning `AgentCallResult.error` or storing `AgentAuditEntry.error`.
 
@@ -181,6 +181,7 @@ Importing `dom2mcp/react` augments `react` types so strict TypeScript accepts:
 - `EXECUTION_TIMEOUT`
 - `EXECUTION_ERROR`
 - `ABORTED`
+- `BRIDGE_UNMOUNTED` (pending approval cancelled by `unmount()` / `destroy()`)
 - `BRIDGE_NOT_FOUND` (from `dom2mcp/playwright`)
 
 ---

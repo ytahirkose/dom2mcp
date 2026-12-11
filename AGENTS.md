@@ -1,6 +1,6 @@
 # AGENTS.md — AI Coding Agent Integration Guide for `dom2mcp`
 
-This guide defines the mandatory safety and integration rules for AI coding agents integrating **`dom2mcp` v1.1.0** into React, TypeScript, Playwright, or vanilla web applications, or connecting to live pages via the `dom2mcp` MCP CLI bridge.
+This guide defines the mandatory safety and integration rules for AI coding agents integrating **`dom2mcp` v1.2.0** into React, TypeScript, Playwright, or vanilla web applications, or connecting to live pages via the `dom2mcp` MCP CLI bridge.
 
 ---
 
@@ -13,6 +13,7 @@ This guide defines the mandatory safety and integration rules for AI coding agen
 3. **ALWAYS require human confirmation for destructive, financial, or security-sensitive actions.**
    - Set `destructive: true` (with default `confirm: "destructive"`) or `confirm: "always"` on any delete, payment, role-change, or external-send tool.
    - Always mount `<AgentGuard />` inside `<AgentProvider>` whenever `confirm: "destructive"` or `confirm: "always"` tools exist.
+   - `<AgentGuard />` is a UX confirmation step, not a security boundary against agents that can drive the DOM; keep real authorization on the server.
 4. **ALWAYS provide explicit `inputSchema` and valid tool names (`/^[a-zA-Z0-9._-]{1,128}$/`).**
    - Supply a JSON Schema object (prefer `additionalProperties: false`), Zod v3/v4 schema, Standard Schema v1 (`~standard.validate`), or Standard JSON Schema v1 (`~standard.jsonSchema`).
 5. **NEVER disable `sanitizeAgentOutput` for untrusted or API-backed content.**

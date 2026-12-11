@@ -31,8 +31,9 @@ jobs:
       - name: Lint
         run: npm run lint
 
-      - name: Test
-        run: npm test
-
+      # Build before testing so tests that exercise the built CLI (dist/cli.cjs) run in CI.
       - name: Build
         run: npm run build
+
+      - name: Test
+        run: npm test

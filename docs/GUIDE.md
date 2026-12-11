@@ -1,6 +1,6 @@
 # dom2mcp Guide & Reference
 
-Complete guide for **`dom2mcp` v1.1.0** — Chrome WebMCP (`document.modelContext` / `navigator.modelContext`), local stdio MCP CLI bridge (`npx dom2mcp mcp`), and universal browser AI agent bridge with schema validation, human-in-the-loop approval guards, output sanitization, and Playwright helpers.
+Complete guide for **`dom2mcp` v1.2.0** — Chrome WebMCP (`document.modelContext` / `navigator.modelContext`), local stdio MCP CLI bridge (`npx dom2mcp mcp`), and universal browser AI agent bridge with schema validation, human-in-the-loop approval guards, output sanitization, and Playwright helpers.
 
 - **[Live Interactive Playground →](https://ytahirkose.github.io/dom2mcp/)**
 - **[Changelog →](https://github.com/ytahirkose/dom2mcp/blob/main/CHANGELOG.md)**
@@ -121,7 +121,9 @@ export function ShadcnAgentGuard() {
 }
 ```
 
-`<AgentGuard />` portals to `document.body` (SSR-safe), uses React `useId()`, traps `Tab`/`Shift+Tab` focus, restores focus on close, and rejects on `Escape`.
+`<AgentGuard />` portals to `document.body` (SSR-safe), uses React `useId()`, traps `Tab`/`Shift+Tab` focus, restores focus on close, and rejects on `Escape` while focus is inside the built-in dialog. With `renderPrompt`, keyboard handling (including `Escape`) is left to your custom prompt.
+
+> **Not a security boundary:** `<AgentGuard />` is a UX confirmation step. An agent able to drive the DOM (click, dispatch events, run page scripts) can click "Approve" itself. Enforce authorization for sensitive operations server-side.
 
 ---
 
@@ -170,6 +172,10 @@ How `dom2mcp mcp <url>` works:
 - Connects lazily on the first `tools/list` or `tools/call` using project-installed `playwright` / `playwright-core`, or launches local Chrome / Chromium / Edge headless via zero-dependency Node CDP (`fetch` + native `WebSocket`).
 - Discovers all `window.__DOM2MCP__` tools via `getPageTools(page)` and exposes each as a top-level MCP tool alongside the built-in `dom2mcp_get_context` tool (`getPageContext(page)`).
 - Forwards `tools/call` directly into `callPageTool(page, name, args, { source: "mcp-cli" })` and returns sanitized MCP text content (`isError: true/false`).
+- Waits up to 5s (`--wait <ms>` or `DOM2MCP_BRIDGE_TIMEOUT_MS`) for `window.__DOM2MCP__` after load and prints a warning on stderr if it never appears.
+- Each CDP command times out after 120s by default (`DOM2MCP_CDP_TIMEOUT_MS`), longer than the bridge's default 60s approval timeout, so `<AgentGuard />` approvals are not cut off.
+- Closes the headless browser and removes its temporary profile on `SIGINT` / `SIGTERM` / `SIGHUP`.
+- Runtime: Node >= 18 with `playwright` / `playwright-core` installed in the project, or Node >= 22 (built-in `WebSocket`) for the zero-dependency Chrome/Edge CDP fallback.
 
 ---
 
@@ -178,10 +184,10 @@ How `dom2mcp mcp <url>` works:
 - **Tool Name Validation**: Enforces `/^[a-zA-Z0-9._-]{1,128}$/` eagerly at registration time.
 - **ReDoS-Safe Schema Validation**: Caps regex `pattern` length (`<= 256`), enforces `additionalProperties: false` even when `properties` is omitted, and validates `exclusiveMinimum`, `exclusiveMaximum`, and tuple `prefixItems`.
 - **Tokenized Key + Value-Level Secret Redaction**:
-  - Redacts sensitive keys on tokenized words (`password`, `token`, `secret`, `authorization`, `cookie`, `apiKey`, `creditCard`, `ssn`) without mangling benign words like `"secretary"`, `"tokenizer"`, or `"maxTokens"`.
+  - Redacts sensitive keys on tokenized words (`password`, `token`, `secret`, `authorization`, `auth`, `cookie`, `apiKey`, `privateKey`, `accessKey`, `jwt`, `sessionId`, `csrf`, `creditCard`, `cvv`, `ssn`, …) without mangling benign words like `"secretary"`, `"tokenizer"`, `"author"`, or `"maxTokens"`.
   - Redacts leaked string secrets in payloads and thrown `Error` messages: JWTs (`eyJ...`), `Bearer ...`, `sk-...`, `ghp_...`, `github_pat_...`, `AKIA...`, and `-----BEGIN ... PRIVATE KEY-----` blocks.
 - **Prompt-Injection Stripping & Tree Budgets**:
-  - Strips HTML comments (`<!--...-->`), `<script>`, `<style>`, `<noscript>`, `<template>`, and invisible Unicode characters (`\u200B-\u200F`, `\u202A-\u202E`, `\u2060-\u206F`, `\uFEFF`, Unicode Tag blocks).
+  - Best-effort (not a full HTML sanitizer — use DOMPurify before rendering output as HTML): strips HTML comments (`<!--...-->`), `<script>`, `<style>`, `<noscript>`, `<template>`, `<iframe>`, `<object>`, `<embed>`, `<link>`, `<meta>`, `<base>`, inline `on*=` handlers, `javascript:` / `vbscript:` / `data:text/html` URLs, and invisible Unicode characters (`\u200B-\u200F`, `\u202A-\u202E`, `\u2060-\u206F`, `\uFEFF`, Unicode Tag blocks).
   - Enforces `maxOutputChars` (`8000`), `maxDepth` (`12`), `maxArrayLength` (`100`), `maxTotalChars` (`32000`), and circular reference breaking (`"[Circular]"`).
 
 ---
@@ -193,6 +199,7 @@ How `dom2mcp mcp <url>` works:
 - `detectWebMcpSupport()` — Inspects `document.modelContext` and `navigator.modelContext`.
 - `toJsonSchema(schema?)` / `validateArgs(schema, input)` — Universal schema conversion & validation.
 - `sanitizeAgentOutput(value, options?)` — Recursive sanitizer & secret redactor.
+- `exportToolsForProvider(tools, format)` / `bridge.exportTools(format)` — MCP / OpenAI / Anthropic tool schemas. OpenAI & Anthropic names are rewritten to `^[a-zA-Z0-9_-]{1,64}$`; `createProviderToolNameMap(names)` returns the original → provider name map.
 
 ### React 18/19 (`dom2mcp/react`)
 - `<AgentProvider bridge? options?>` / `useAgentBridge()` — `<StrictMode>`-safe bridge provider.
@@ -204,8 +211,9 @@ How `dom2mcp mcp <url>` works:
 ### CLI Binary (`dom2mcp`)
 - `dom2mcp mcp <url>` — Starts stdio JSON-RPC 2.0 MCP server (`initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`).
 - `dom2mcp list <url> [--json]` — Prints registered tools & `get_page_context` entries.
+- `--wait <ms>` (all commands) — Max wait for `window.__DOM2MCP__` after page load (default 5000).
 - `dom2mcp call <url> <toolName> [argsJson]` — Invokes a live tool (`source: "mcp-cli"`) and prints JSON result.
 - `dom2mcp --version` / `--help` — Prints version or usage help.
 
 ### Error Codes
-`TOOL_NOT_FOUND`, `RATE_LIMIT_EXCEEDED`, `VALIDATION_ERROR`, `APPROVAL_REJECTED`, `APPROVAL_TIMEOUT`, `EXECUTION_TIMEOUT`, `EXECUTION_ERROR`, `ABORTED`, `BRIDGE_NOT_FOUND`.
+`TOOL_NOT_FOUND`, `RATE_LIMIT_EXCEEDED`, `VALIDATION_ERROR`, `APPROVAL_REJECTED`, `APPROVAL_TIMEOUT`, `EXECUTION_TIMEOUT`, `EXECUTION_ERROR`, `ABORTED`, `BRIDGE_UNMOUNTED` (pending approval cancelled because the bridge was unmounted/destroyed), `BRIDGE_NOT_FOUND`.

@@ -226,7 +226,7 @@ export class AgentBridge {
   private auditLog: AgentAuditEntry[] = [];
   private snapshot: AgentBridgeSnapshot;
   private globalBinding: Dom2McpWindowGlobal | null = null;
-  private contextToolRegistered = false;
+  private contextToolToken: symbol | null = null;
   private mounted = false;
 
   constructor(options: AgentBridgeOptions = {}) {
@@ -794,6 +794,16 @@ export class AgentBridge {
       return fail("aborted", "ABORTED", `Tool "${name}" call was aborted before start`);
     }
 
+    const validation = await validateArgs(entry.definition.inputSchema, rawArgs);
+    if (!validation.success) {
+      return fail("validation_error", "VALIDATION_ERROR", validation.error);
+    }
+
+    const validatedArgs = validation.data;
+
+    // Rate limiting counts only calls whose arguments passed validation. Calls that
+    // then wait for (and possibly fail) human approval still consume quota, so an
+    // agent cannot flood the user with approval prompts.
     const rateLimit = entry.info.maxCallsPerMinute;
     if (typeof rateLimit === "number" && rateLimit > 0) {
       const now = Date.now();
@@ -805,19 +815,13 @@ export class AgentBridge {
         return fail(
           "rate_limited",
           "RATE_LIMIT_EXCEEDED",
-          `Rate limit exceeded for "${name}" (${rateLimit} calls/min)`
+          `Rate limit exceeded for "${name}" (${rateLimit} calls/min)`,
+          validatedArgs
         );
       }
       recent.push(now);
       this.callTimestamps.set(name, recent);
     }
-
-    const validation = await validateArgs(entry.definition.inputSchema, rawArgs);
-    if (!validation.success) {
-      return fail("validation_error", "VALIDATION_ERROR", validation.error);
-    }
-
-    const validatedArgs = validation.data;
     const needsConfirm =
       entry.info.confirm === "always" ||
       (entry.info.confirm === "destructive" && entry.info.destructive);
@@ -851,11 +855,11 @@ export class AgentBridge {
     const timeoutMs = callOpts.timeoutMs ?? entry.info.timeoutMs;
     try {
       const rawResult = await this.executeWithControls(
-        () =>
+        (handlerSignal) =>
           entry.definition.handler(validatedArgs, {
             toolName: name,
             auditId,
-            signal: callOpts.signal
+            signal: handlerSignal
           }),
         timeoutMs,
         callOpts.signal
@@ -991,8 +995,14 @@ export class AgentBridge {
     });
   }
 
+  /**
+   * Runs a tool handler with timeout / abort handling. The handler receives a
+   * combined `AbortSignal` that fires when the caller's signal aborts OR the
+   * timeout elapses, so cooperative handlers can stop in-flight work
+   * (e.g. pass it to `fetch`).
+   */
   private async executeWithControls<T>(
-    run: () => Promise<T> | T,
+    run: (signal: AbortSignal | undefined) => Promise<T> | T,
     timeoutMs?: number,
     signal?: AbortSignal
   ): Promise<T> {
@@ -1000,7 +1010,10 @@ export class AgentBridge {
       throw new BridgeControlError("ABORTED", "aborted", "Tool execution aborted");
     }
 
-    const execution = Promise.resolve().then(run);
+    const controller =
+      typeof AbortController !== "undefined" ? new AbortController() : undefined;
+    const handlerSignal = controller?.signal ?? signal;
+    const execution = Promise.resolve().then(() => run(handlerSignal));
 
     if ((!timeoutMs || timeoutMs <= 0) && !signal) {
       return execution;
@@ -1024,7 +1037,9 @@ export class AgentBridge {
         if (settled) return;
         settled = true;
         cleanup();
-        reject(new BridgeControlError("ABORTED", "aborted", "Tool execution aborted"));
+        const error = new BridgeControlError("ABORTED", "aborted", "Tool execution aborted");
+        controller?.abort(signal?.reason ?? error);
+        reject(error);
       };
 
       if (signal) {
@@ -1036,13 +1051,13 @@ export class AgentBridge {
           if (settled) return;
           settled = true;
           cleanup();
-          reject(
-            new BridgeControlError(
-              "EXECUTION_TIMEOUT",
-              "timeout",
-              `Tool execution timed out after ${timeoutMs}ms`
-            )
+          const error = new BridgeControlError(
+            "EXECUTION_TIMEOUT",
+            "timeout",
+            `Tool execution timed out after ${timeoutMs}ms`
           );
+          controller?.abort(error);
+          reject(error);
         }, timeoutMs);
       }
 
@@ -1189,10 +1204,21 @@ export class AgentBridge {
     return this.snapshot.context;
   }
 
+  private isContextToolRegistered(): boolean {
+    const current = this.tools.get(this.options.contextToolName);
+    return (
+      this.contextToolToken !== null &&
+      current !== undefined &&
+      current.token === this.contextToolToken
+    );
+  }
+
   private syncContextTool(): void {
     const toolName = this.options.contextToolName;
-    if (this.contexts.size > 0 && !this.contextToolRegistered) {
-      this.contextToolRegistered = true;
+    // Derive registration state from the live registry rather than a sticky flag so
+    // the context tool is restored after a manual `unregisterTool()` or an override.
+    const registered = this.isContextToolRegistered();
+    if (this.contexts.size > 0 && !registered) {
       this.registerTool({
         name: toolName,
         description:
@@ -1221,9 +1247,12 @@ export class AgentBridge {
           return result;
         }
       });
-    } else if (this.contexts.size === 0 && this.contextToolRegistered) {
-      this.contextToolRegistered = false;
-      this.unregisterTool(toolName);
+      this.contextToolToken = this.tools.get(toolName)?.token ?? null;
+    } else if (this.contexts.size === 0) {
+      if (registered) {
+        this.unregisterTool(toolName);
+      }
+      this.contextToolToken = null;
     }
   }
 
@@ -1255,7 +1284,7 @@ export class AgentBridge {
     this.callTimestamps.clear();
     this.toolResultListeners.clear();
     this.toolStartListeners.clear();
-    this.contextToolRegistered = false;
+    this.contextToolToken = null;
     this.notify();
   }
 }

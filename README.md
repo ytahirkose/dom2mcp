@@ -46,7 +46,7 @@ export function App() {
 - **Chrome WebMCP 2026 + Universal Fallback**: Registers on `document.modelContext` / `navigator.modelContext` (`AbortController`, `provideContext`, `client.requestUserInteraction`) and `window.__DOM2MCP__`.
 - **Privilege-Isolated Facade**: `window.__DOM2MCP__` exposes only `{ version, listTools, callTool, getContext, detectWebMcpSupport }` — `approve`/`reject`/audit logs stay private.
 - **Universal Schema & Forms**: Validates Standard JSON Schema v1, Zod v3/v4, and JSON Schema; `<form {...formProps}>` handles `preventDefault()`, `FormData`, and WebMCP `event.agentInvoked`.
-- **HITL Guard & Sanitizer**: Portaled `<AgentGuard />` focus-trapped confirmation modal, `<AgentXRay />` inspector, and `sanitizeAgentOutput` stripping JWT/`Bearer`/`sk-`/Stripe/Slack/Google API keys, URL basic-auth credentials, and HTML injections.
+- **HITL Guard & Sanitizer**: Portaled `<AgentGuard />` focus-trapped confirmation modal, `<AgentXRay />` inspector, and `sanitizeAgentOutput` redacting JWT/`Bearer`/`sk-`/Stripe/Slack/Google API keys and URL basic-auth credentials, plus best-effort removal of active HTML (`<script>`, `<iframe>`, `<object>`, `<embed>`, `<link>`, `<meta>`, `on*=` handlers, `javascript:` URLs).
 - **Multi-Provider Exports, Batch Execution & Filtered Audit Logs**: Export registered tools via `bridge.exportTools('mcp' | 'openai' | 'anthropic')` or `exportToolsForProvider()`, run sequential/parallel batches with `bridge.callToolsBatch()`, and query logs with `bridge.getAuditLog(filter)`.
 
 ---
@@ -57,9 +57,19 @@ export function App() {
 | --- | --- | --- |
 | `<AgentProvider>`, `useAgentAction`, `useAgentContext` | `dom2mcp/react` | Register tools, forms (`toolname`/`tooldescription`), and live page context |
 | `<AgentGuard />`, `<AgentXRay />` | `dom2mcp/react` | Accessible HITL approval dialog and live audit log / target-pulse HUD |
-| `createAgentBridge`, `detectWebMcpSupport`, `sanitizeAgentOutput`, `exportToolsForProvider` | `dom2mcp` | Framework-agnostic WebMCP + fallback bridge, multi-provider schema export, and secret/XSS redactor |
+| `createAgentBridge`, `detectWebMcpSupport`, `sanitizeAgentOutput`, `exportToolsForProvider` | `dom2mcp` | Framework-agnostic WebMCP + fallback bridge, multi-provider schema export, and secret redactor / best-effort HTML scrubber |
 | `getPageTools`, `callPageTool`, `getPageContext` | `dom2mcp/playwright` | Zero-selector Playwright test & browser automation helpers |
 | `dom2mcp mcp <url>` / `list` / `call` | CLI binary | Zero-dep stdio JSON-RPC 2.0 MCP bridge over Playwright or Chrome CDP |
+
+---
+
+## Security Notes
+
+- **`<AgentGuard />` is a UX confirmation step, not a security boundary.** An agent that can drive the DOM (click buttons, dispatch events, run page scripts) can also click "Approve". Enforce authorization for sensitive actions on your server.
+- **`sanitizeAgentOutput` is not a full HTML sanitizer.** It strips common active-content tags, inline event handlers, and script URLs for LLM-bound text, but does not decode entities or parse HTML. Use a dedicated sanitizer (e.g. DOMPurify) before rendering tool output as HTML.
+- **OpenAI / Anthropic exports** require tool names matching `^[a-zA-Z0-9_-]{1,64}$`; names such as `cart.add` are rewritten (`cart_add`, with a hash suffix on collisions or truncation). Use `createProviderToolNameMap(names)` to map provider tool calls back to the original names.
+- **Rate limits** (`maxCallsPerMinute`) count only calls whose arguments pass validation; calls that then await (or fail) human approval still count, so an agent cannot flood the user with prompts.
+- **CLI runtime:** the CDP fallback of `npx dom2mcp` needs Node >= 22 (built-in `WebSocket`); on Node 18/20 install `playwright` or `playwright-core` in the project. Use `--wait <ms>` (or `DOM2MCP_BRIDGE_TIMEOUT_MS`) if your app mounts `window.__DOM2MCP__` late, and `DOM2MCP_CDP_TIMEOUT_MS` (default 120000) for long approvals.
 
 ---
 

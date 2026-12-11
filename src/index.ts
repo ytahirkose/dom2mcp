@@ -6,6 +6,7 @@ export {
   type Dom2McpWindowGlobal
 } from "./core/bridge";
 export {
+  createProviderToolNameMap,
   exportToolsForProvider,
   type AnthropicExportedTool,
   type McpExportedTool,

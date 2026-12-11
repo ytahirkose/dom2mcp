@@ -18,6 +18,7 @@ import {
   AgentBridge,
   createAgentBridge,
   detectWebMcpSupport,
+  createProviderToolNameMap,
   exportToolsForProvider,
   sanitizeAgentOutput,
   toJsonSchema,
@@ -40,6 +41,7 @@ import {
   getPageTools,
   type PlaywrightPageLike
 } from "../playwright";
+import { z } from "zod";
 import {
   AgentGuard,
   AgentProvider,
@@ -74,7 +76,7 @@ function clearMockModelContext(): void {
   }
 }
 
-describe("dom2mcp v1.1.0 core, security, WebMCP, Playwright, CLI & React bindings", () => {
+describe("dom2mcp core, security, WebMCP, Playwright, CLI & React bindings", () => {
   beforeEach(() => {
     clearMockModelContext();
     delete window.__DOM2MCP__;
@@ -1030,6 +1032,37 @@ describe("dom2mcp v1.1.0 core, security, WebMCP, Playwright, CLI & React binding
     expect(bridge.listTools()[0]?.name).toBe("conditional_tool");
   });
 
+  it("23b. disabled useAgentAction form still runs the handler on human submit", async () => {
+    const bridge = createAgentBridge({ exposeGlobal: false });
+    const handler = vi.fn((args: { q?: string }) => `got:${args.q}`);
+    let latest: string | undefined;
+
+    function DisabledForm() {
+      const { formProps, lastResult } = useAgentAction<{ q?: string }, string>({
+        name: "disabled_form_tool",
+        description: "Disabled for agents",
+        enabled: false,
+        handler
+      });
+      latest = lastResult?.ok ? lastResult.data : lastResult?.error;
+      return (
+        <form {...formProps} data-testid="disabled-form">
+          <input name="q" defaultValue="hello" />
+        </form>
+      );
+    }
+
+    render(
+      <AgentProvider bridge={bridge}>
+        <DisabledForm />
+      </AgentProvider>
+    );
+    expect(bridge.listTools()).toHaveLength(0);
+    fireEvent.submit(screen.getByTestId("disabled-form"));
+    await waitFor(() => expect(latest).toBe("got:hello"));
+    expect(handler).toHaveBeenCalledTimes(1);
+  });
+
   it("24. supports explicit unsafeExposeDevtools opt-in and prevents multiple providers from clobbering active window.__DOM2MCP__ owner", () => {
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
 
@@ -1589,8 +1622,8 @@ describe("dom2mcp v1.1.0 core, security, WebMCP, Playwright, CLI & React binding
 
   it("33. redacts value-level secrets (JWT, Bearer, sk-, ghp_, github_pat_, AKIA, PEM private keys)", () => {
     const payload = {
-      jwt: "Token is eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123sig",
-      bearer: "Header: Bearer super_secret_token_999",
+      signedPayload: "Token is eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123sig",
+      headerLine: "Header: Bearer super_secret_token_999",
       openai: "Key: sk-proj-abcdef1234567890",
       githubClassic: "ghp_1234567890abcdefghij",
       githubPat: "github_pat_11ABCDEFG_0123456789abcdef",
@@ -1599,8 +1632,8 @@ describe("dom2mcp v1.1.0 core, security, WebMCP, Playwright, CLI & React binding
     };
 
     const clean = sanitizeAgentOutput(payload) as Record<string, string>;
-    expect(clean.jwt).toBe("Token is [REDACTED]");
-    expect(clean.bearer).toBe("Header: [REDACTED]");
+    expect(clean.signedPayload).toBe("Token is [REDACTED]");
+    expect(clean.headerLine).toBe("Header: [REDACTED]");
     expect(clean.openai).toBe("Key: [REDACTED]");
     expect(clean.githubClassic).toBe("[REDACTED]");
     expect(clean.githubPat).toBe("[REDACTED]");
@@ -1955,7 +1988,7 @@ describe("dom2mcp v1.1.0 core, security, WebMCP, Playwright, CLI & React binding
     bridge.destroy();
   });
 
-  it("40. detects symlink execution via fs.realpathSync and executes built dist/cli.cjs --version and stdio MCP", () => {
+  it("40. detects symlink execution via fs.realpathSync", () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dom2mcp-symlink-"));
     try {
       const cliTarget = path.resolve(__dirname, "../cli.ts");
@@ -1964,9 +1997,24 @@ describe("dom2mcp v1.1.0 core, security, WebMCP, Playwright, CLI & React binding
 
       expect(isDirectExecution(symlinkPath, false)).toBe(true);
       expect(isDirectExecution("/nonexistent/vitest.mjs", false)).toBe(false);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 
-      const distCli = path.resolve(__dirname, "../../dist/cli.cjs");
-      if (fs.existsSync(distCli)) {
+  // Requires `npm run build` first (CI builds before testing). Reported as skipped
+  // instead of silently passing when dist/ is missing.
+  it.skipIf(!fs.existsSync(path.resolve(__dirname, "../../dist/cli.cjs")))(
+    "40b. executes built dist/cli.cjs via symlink for --version and stdio MCP",
+    () => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dom2mcp-bin-"));
+      try {
+        const distCli = path.resolve(__dirname, "../../dist/cli.cjs");
+        const pkgVersion = (
+          JSON.parse(
+            fs.readFileSync(path.resolve(__dirname, "../../package.json"), "utf8")
+          ) as { version: string }
+        ).version;
         const firstLine = fs.readFileSync(distCli, "utf8").split("\n")[0];
         expect(firstLine).toBe("#!/usr/bin/env node");
 
@@ -1976,7 +2024,7 @@ describe("dom2mcp v1.1.0 core, security, WebMCP, Playwright, CLI & React binding
         const versionOut = execFileSync(process.execPath, [binLink, "--version"], {
           encoding: "utf8",
         });
-        expect(versionOut.trim()).toBe("dom2mcp v1.2.0");
+        expect(versionOut.trim()).toBe(`dom2mcp v${pkgVersion}`);
 
         const stdioOut = execFileSync(
           process.execPath,
@@ -1992,13 +2040,13 @@ describe("dom2mcp v1.1.0 core, security, WebMCP, Playwright, CLI & React binding
           .split("\n")
           .map((line) => JSON.parse(line) as { id: number; result?: { serverInfo?: { version: string } } });
         expect(responses).toHaveLength(2);
-        expect(responses[0]?.result?.serverInfo?.version).toBe("1.2.0");
+        expect(responses[0]?.result?.serverInfo?.version).toBe(pkgVersion);
         expect(responses[1]?.id).toBe(2);
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
       }
-    } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
-  });
+  );
 
   it("41. handleMcpMessage handles JSON-RPC 2.0 ping, notifications/initialized, unknown method (-32601), missing tool name (-32602), and unknown tool isError: true", async () => {
     const bridge = createAgentBridge();
@@ -2420,5 +2468,298 @@ describe("dom2mcp v1.1.0 core, security, WebMCP, Playwright, CLI & React binding
     expect(order).toEqual(["two:fast", "one:slow"]);
 
     bridge.destroy();
+  });
+
+  describe("audit regression fixes", () => {
+    it("R1. converts duck-typed Zod v4 arrays using def.element (def.type is the string 'array')", () => {
+      const v4String = { _zod: { def: { type: "string" } } };
+      const v4Array = {
+        _zod: {
+          def: {
+            type: "array",
+            element: v4String,
+            checks: [{ _zod: { def: { check: "min_length", minimum: 1 } } }]
+          }
+        }
+      };
+      expect(toJsonSchema(v4Array as never)).toEqual({
+        type: "array",
+        items: { type: "string" },
+        minItems: 1
+      });
+
+      // Zod v3 keeps the element schema in def.type
+      const v3Array = { _def: { typeName: "ZodArray", type: { _def: { typeName: "ZodNumber", checks: [] } } } };
+      expect(toJsonSchema(v3Array as never)).toEqual({ type: "array", items: { type: "number" } });
+
+      // Zod v4 record must not treat def.type ("record") as the value schema
+      const v4Record = { _zod: { def: { type: "record", keyType: v4String } } };
+      expect(toJsonSchema(v4Record as never)).toEqual({ type: "object", additionalProperties: true });
+    });
+
+    it("R2. real Zod v4 schemas convert and validate (arrays, nested objects, optional)", async () => {
+      const schema = z.object({
+        tags: z.array(z.string()).min(1),
+        qty: z.number().int().optional()
+      });
+      const json = toJsonSchema(schema);
+      expect(json.type).toBe("object");
+      expect((json.properties?.tags as { items?: { type?: string } }).items?.type).toBe("string");
+      expect(json.required).toEqual(["tags"]);
+
+      expect((await validateArgs(schema, { tags: ["a"] })).success).toBe(true);
+      const bad = await validateArgs(schema, { tags: [1] });
+      expect(bad.success).toBe(false);
+    });
+
+    it("R3. tools without inputSchema advertise a permissive object schema consistent with validation", async () => {
+      const bridge = createAgentBridge({ exposeGlobal: false });
+      bridge.registerTool({ name: "free_form", description: "No schema", handler: (args) => args });
+      const info = bridge.listTools()[0]!;
+      expect(info.inputSchema).toEqual({ type: "object", properties: {}, additionalProperties: true });
+      const res = await bridge.callTool("free_form", { anything: 1 });
+      expect(res).toMatchObject({ ok: true, data: { anything: 1 } });
+      bridge.destroy();
+    });
+
+    it("R4. timeout aborts the signal passed to the handler", async () => {
+      const bridge = createAgentBridge({ exposeGlobal: false });
+      let handlerSignal: AbortSignal | undefined;
+      let abortedInHandler = false;
+      bridge.registerTool({
+        name: "slow_fetch",
+        description: "Slow",
+        timeoutMs: 20,
+        handler: (_args, ctx) =>
+          new Promise((resolve) => {
+            handlerSignal = ctx.signal;
+            ctx.signal?.addEventListener("abort", () => {
+              abortedInHandler = true;
+              resolve("stopped");
+            });
+          })
+      });
+      const res = await bridge.callTool("slow_fetch", {});
+      expect(res).toMatchObject({ ok: false, code: "EXECUTION_TIMEOUT" });
+      expect(handlerSignal).toBeDefined();
+      expect(handlerSignal?.aborted).toBe(true);
+      expect(abortedInHandler).toBe(true);
+
+      // Caller aborts propagate too
+      const controller = new AbortController();
+      const pendingCall = bridge.callTool("slow_fetch", {}, { signal: controller.signal, timeoutMs: 0 });
+      await new Promise((r) => setTimeout(r, 5));
+      controller.abort();
+      expect(await pendingCall).toMatchObject({ ok: false, code: "ABORTED" });
+      expect(handlerSignal?.aborted).toBe(true);
+      bridge.destroy();
+    });
+
+    it("R5. rate limit quota is not consumed by calls that fail validation", async () => {
+      const bridge = createAgentBridge({ exposeGlobal: false });
+      bridge.registerTool({
+        name: "limited",
+        description: "Limited",
+        maxCallsPerMinute: 1,
+        inputSchema: { type: "object", required: ["n"], properties: { n: { type: "number" } } },
+        handler: ({ n }: { n: number }) => n
+      });
+      expect(await bridge.callTool("limited", { n: "bad" })).toMatchObject({ code: "VALIDATION_ERROR" });
+      expect(await bridge.callTool("limited", {})).toMatchObject({ code: "VALIDATION_ERROR" });
+      expect(await bridge.callTool("limited", { n: 1 })).toMatchObject({ ok: true, data: 1 });
+      expect(await bridge.callTool("limited", { n: 2 })).toMatchObject({ code: "RATE_LIMIT_EXCEEDED" });
+      bridge.destroy();
+    });
+
+    it("R6. OpenAI/Anthropic exports rewrite names to ^[a-zA-Z0-9_-]{1,64}$ deterministically without collisions", () => {
+      const longName = `ns.${"x".repeat(80)}`;
+      const bridge = createAgentBridge({ exposeGlobal: false });
+      for (const name of ["cart.add", "cart_add", "plain-name", longName]) {
+        bridge.registerTool({ name, description: name, handler: () => null });
+      }
+      const openai = bridge.exportTools("openai").map((t) => t.function.name);
+      const anthropic = bridge.exportTools("anthropic").map((t) => t.name);
+      expect(openai).toEqual(anthropic);
+      for (const n of openai) {
+        expect(n).toMatch(/^[a-zA-Z0-9_-]{1,64}$/);
+      }
+      expect(new Set(openai).size).toBe(4);
+      expect(openai).toContain("cart_add");
+      expect(openai).toContain("plain-name");
+      // Re-export is stable
+      expect(bridge.exportTools("openai").map((t) => t.function.name)).toEqual(openai);
+      // MCP keeps original names
+      expect(bridge.exportTools("mcp").map((t) => t.name)).toContain("cart.add");
+
+      const map = createProviderToolNameMap(["cart.add", "cart_add", longName]);
+      expect(map.get("cart_add")).toBe("cart_add");
+      expect(map.get("cart.add")).toMatch(/^cart_add_[0-9a-f]{8}$/);
+      expect(map.get(longName)!.length).toBe(64);
+      bridge.destroy();
+    });
+
+    it("R7. sanitizer strips iframe/object/embed/link/meta, on* handlers, javascript: URLs, and redacts extended secret keys", () => {
+      const html =
+        '<img src=x onerror="alert(1)" alt="a">hi<iframe src="https://e.com">x</iframe>' +
+        '<a href=" javascript:alert(1)" onclick=\'x\'>l</a><meta http-equiv="refresh" content="0">' +
+        '<link rel=stylesheet href=x><embed src=x><object data="x">o</object> [c](javascript:void)';
+      const out = sanitizeAgentOutput(html) as string;
+      expect(out).not.toMatch(/iframe|<object|<embed|<link|<meta|onerror|onclick|javascript:/i);
+      expect(out).toContain('<img src=x alt="a">');
+      expect(out).toContain("hi");
+
+      const prose = "Plain javascript: tutorial, a < b > c, <b class=\"x\">bold</b>";
+      expect(sanitizeAgentOutput(prose)).toBe(prose);
+
+      const keys = sanitizeAgentOutput({
+        author: "Ada",
+        authority: "x",
+        authorId: 1,
+        auth: "a",
+        authHeader: "b",
+        privateKey: "c",
+        accessKeyId: "d",
+        sessionId: "e",
+        jwt: "f",
+        refreshToken: "g",
+        clientSecret: "h",
+        side: "left"
+      }) as Record<string, unknown>;
+      expect(keys).toMatchObject({ author: "Ada", authority: "x", authorId: 1, side: "left" });
+      for (const k of ["auth", "authHeader", "privateKey", "accessKeyId", "sessionId", "jwt", "refreshToken", "clientSecret"]) {
+        expect(keys[k]).toBe("[REDACTED]");
+      }
+    });
+
+    it("R8. <AgentGuard /> Escape only rejects when focus is inside the built-in dialog, never in renderPrompt mode", async () => {
+      const bridge = createAgentBridge({ exposeGlobal: false });
+      bridge.registerTool({
+        name: "danger",
+        description: "Danger",
+        destructive: true,
+        handler: () => "done"
+      });
+
+      const { rerender } = render(
+        <AgentProvider bridge={bridge}>
+          <input data-testid="outside" />
+          <AgentGuard renderPrompt={({ approve }) => (
+            <button type="button" onClick={approve}>Custom approve</button>
+          )} />
+        </AgentProvider>
+      );
+
+      const call = bridge.callTool("danger", {});
+      await screen.findByText("Custom approve");
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(bridge.getPendingApprovals()).toHaveLength(1);
+      fireEvent.click(screen.getByText("Custom approve"));
+      expect(await call).toMatchObject({ ok: true });
+
+      rerender(
+        <AgentProvider bridge={bridge}>
+          <input data-testid="outside" />
+          <AgentGuard />
+        </AgentProvider>
+      );
+      const call2 = bridge.callTool("danger", {});
+      await screen.findByRole("alertdialog");
+      const outside = screen.getByTestId("outside");
+      fireEvent.keyDown(outside, { key: "Escape" });
+      expect(bridge.getPendingApprovals()).toHaveLength(1);
+
+      fireEvent.keyDown(screen.getByRole("button", { name: "Reject" }), { key: "Escape" });
+      expect(await call2).toMatchObject({ ok: false, code: "APPROVAL_REJECTED" });
+      bridge.destroy();
+    });
+
+    it("R9. useAgentAction omits declarative form attributes when disabled or declarative: false", () => {
+      const bridge = createAgentBridge({ exposeGlobal: false });
+      const seen: Record<string, unknown>[] = [];
+
+      function FormTool({ enabled, declarative }: { enabled: boolean; declarative?: boolean }) {
+        const { formProps } = useAgentAction({
+          name: "form_tool",
+          description: "Form tool",
+          enabled,
+          declarative,
+          toolautosubmit: true,
+          handler: () => true
+        });
+        seen.push({ ...formProps });
+        return null;
+      }
+
+      const { rerender } = render(
+        <AgentProvider bridge={bridge}>
+          <FormTool enabled={false} />
+        </AgentProvider>
+      );
+      let last = seen[seen.length - 1]!;
+      expect(last).not.toHaveProperty("toolname");
+      expect(last).not.toHaveProperty("tooldescription");
+      expect(last).not.toHaveProperty("toolautosubmit");
+      expect(last).not.toHaveProperty("data-agent-action");
+
+      rerender(
+        <AgentProvider bridge={bridge}>
+          <FormTool enabled={true} declarative={false} />
+        </AgentProvider>
+      );
+      last = seen[seen.length - 1]!;
+      expect(last).not.toHaveProperty("toolname");
+      expect(last["data-agent-action"]).toBe("form_tool");
+
+      rerender(
+        <AgentProvider bridge={bridge}>
+          <FormTool enabled={true} />
+        </AgentProvider>
+      );
+      last = seen[seen.length - 1]!;
+      expect(last).toMatchObject({ toolname: "form_tool", tooldescription: "Form tool", toolautosubmit: "" });
+      bridge.destroy();
+    });
+
+    it("R10. get_page_context is re-registered after a manual unregisterTool()", async () => {
+      const bridge = createAgentBridge({ exposeGlobal: false });
+      bridge.setContext("cart", { n: 1 });
+      expect(bridge.listTools().map((t) => t.name)).toContain("get_page_context");
+
+      bridge.unregisterTool("get_page_context");
+      expect(bridge.listTools().map((t) => t.name)).not.toContain("get_page_context");
+
+      bridge.setContext("cart", { n: 2 });
+      expect(bridge.listTools().map((t) => t.name)).toContain("get_page_context");
+      expect(await bridge.callTool("get_page_context", {})).toMatchObject({ ok: true, data: { cart: { n: 2 } } });
+
+      bridge.removeContext("cart");
+      expect(bridge.listTools().map((t) => t.name)).not.toContain("get_page_context");
+      bridge.destroy();
+    });
+
+    it("R11. MCP initialize echoes supported versions and answers unknown ones with the latest supported", async () => {
+      const known = await handleMcpMessage({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05" } });
+      expect((known?.result as { protocolVersion: string }).protocolVersion).toBe("2024-11-05");
+      const unknown = await handleMcpMessage({ jsonrpc: "2.0", id: 2, method: "initialize", params: { protocolVersion: "2099-01-01" } });
+      expect((unknown?.result as { protocolVersion: string }).protocolVersion).toBe("2025-06-18");
+    });
+
+    it("R12. CLI parses --wait and forwards it to the page connector", async () => {
+      expect(parseCliArgs(["list", "http://localhost:3000", "--wait", "2500"])).toMatchObject({
+        ok: true,
+        command: "list",
+        waitMs: 2500
+      });
+      expect(parseCliArgs(["mcp", "--wait=100", "localhost:3000"])).toMatchObject({ ok: true, command: "mcp", waitMs: 100 });
+      expect(parseCliArgs(["list", "http://localhost:3000", "--wait", "abc"])).toMatchObject({ ok: false });
+
+      const connectPage = vi.fn(async () => ({
+        page: { evaluate: async () => [] } as unknown as PlaywrightPageLike,
+        close: async () => undefined
+      }));
+      const res = await runCli(["list", "http://localhost:3000", "--wait", "42", "--json"], { connectPage });
+      expect(res.exitCode).toBe(0);
+      expect(connectPage).toHaveBeenCalledWith("http://localhost:3000/", { bridgeWaitMs: 42 });
+    });
   });
 });

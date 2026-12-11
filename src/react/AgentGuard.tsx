@@ -78,7 +78,15 @@ function getFocusableElements(container: HTMLElement): HTMLElement[] {
  * Accessible human-in-the-loop approval modal for pending `AgentBridge` actions.
  * Portals into `document.body` on the client (SSR-safe), uses React `useId()`
  * for ARIA attributes, captures and traps Tab focus, restores focus on close,
- * and supports `Escape` to reject.
+ * and supports `Escape` to reject while focus is inside the built-in dialog.
+ *
+ * With `renderPrompt`, keyboard handling (including `Escape`) is left entirely to
+ * the custom prompt so that unrelated key presses elsewhere on the page never
+ * reject an approval.
+ *
+ * Note: `<AgentGuard />` is a UX confirmation step, not a security boundary. An
+ * agent that can drive the DOM (click buttons, dispatch events, run scripts in the
+ * page) can also click "Approve". Enforce real authorization on the server.
  */
 export function AgentGuard({
   renderPrompt,
@@ -142,18 +150,29 @@ export function AgentGuard({
     };
   }, []);
 
-  // Keyboard handling: Escape to reject + Tab focus trap
+  // Keyboard handling for the built-in dialog: Escape to reject (only when focus
+  // is inside the dialog) + Tab focus trap. Custom `renderPrompt` UIs own their
+  // keyboard handling.
   useEffect(() => {
-    if (!pending || typeof window === "undefined") return;
+    if (!pending || renderPrompt || typeof window === "undefined") return;
 
     const handleKeyDown = (event: KeyboardEvent): void => {
+      const dialog = dialogRef.current;
+      if (!dialog) return;
+
       if (event.key === "Escape") {
+        // Keyboard events target the focused element; fall back to activeElement
+        // for events dispatched on window/document.
+        const origin =
+          event.target instanceof Element ? event.target : document.activeElement;
+        const focusInside = origin !== null && dialog.contains(origin);
+        if (!focusInside) return;
         event.preventDefault();
         bridge.reject(pending.id, "Rejected via Escape key");
         return;
       }
 
-      if (event.key === "Tab" && !renderPrompt && dialogRef.current) {
+      if (event.key === "Tab" && dialogRef.current) {
         const focusables = getFocusableElements(dialogRef.current);
         if (focusables.length === 0) {
           event.preventDefault();

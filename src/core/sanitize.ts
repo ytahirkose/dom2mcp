@@ -14,7 +14,25 @@ const DEFAULT_SENSITIVE_PATTERNS = [
   "ssn",
   "credential",
   "credentials",
-  "passphrase"
+  "passphrase",
+  "passwd",
+  // Matched as whole words / word combinations (see isSensitiveKey), so e.g.
+  // "auth" matches `auth`, `authHeader`, `x-auth` but not `author` / `authority`.
+  "auth",
+  "jwt",
+  "bearer",
+  "privatekey",
+  "accesskey",
+  "signingkey",
+  "encryptionkey",
+  "sessionid",
+  "sessiontoken",
+  "sessionkey",
+  "sid",
+  "csrf",
+  "xsrf",
+  "cvv",
+  "cvc"
 ];
 
 const DEFAULT_MAX_OUTPUT_CHARS = 8000;
@@ -27,9 +45,23 @@ const TRUNCATION_SUFFIX = "... [TRUNCATED]";
 // Matches HTML comments <!--...-->
 const HTML_COMMENT_RE = /<!--[\s\S]*?-->/g;
 
-// Matches <script>, <style>, <noscript>, <template> blocks, plus unclosed tags.
+// Matches active-content blocks (<script>, <style>, <noscript>, <template>, <iframe>,
+// <frame>, <frameset>, <object>, <embed>, <applet>) plus stray opening/closing tags and
+// void tags that can load resources or alter navigation (<link>, <meta>, <base>).
 const DANGEROUS_TAG_BLOCK_RE =
-  /<(script|style|noscript|template)\b[^>]*>[\s\S]*?<\/\1\s*>|<\/?(script|style|noscript|template)\b[^>]*>/gi;
+  /<(script|style|noscript|template|iframe|frame|frameset|object|embed|applet)\b[^>]*>[\s\S]*?<\/\1\s*>|<\/?(script|style|noscript|template|iframe|frame|frameset|object|embed|applet|link|meta|base)\b[^>]*>/gi;
+
+// Matches any remaining start tag so its attributes can be scrubbed.
+const START_TAG_RE = /<([a-zA-Z][a-zA-Z0-9:-]*)(\s[^<>]*?)?(\/?)>/g;
+// Inline event handler attributes (onclick, onerror, onload, ...).
+const EVENT_HANDLER_ATTR_RE = /\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi;
+// URL-bearing attributes, used to neutralize javascript:/vbscript:/data:text/html URLs.
+const URL_ATTR_RE =
+  /(\s(?:href|src|action|formaction|xlink:href|data|poster|background|srcdoc)\s*=\s*)("[^"]*"|'[^']*'|[^\s>]+)/gi;
+// Markdown links/images whose target uses a script-capable scheme.
+const MARKDOWN_SCRIPT_LINK_RE = /(\]\(\s*)(?:javascript\s*:|vbscript\s*:|data\s*:\s*text\/html)[^)\s]*/gi;
+const SCRIPT_URL_SCHEME_RE = /^(?:javascript:|vbscript:|data:text\/html)/i;
+const UNSAFE_URL_PLACEHOLDER = "#blocked";
 
 // Matches zero-width characters, bidirectional overrides, formatting chars, BOM, and Unicode tag smuggling blocks.
 const INVISIBLE_UNICODE_RE =
@@ -117,10 +149,46 @@ function redactStringSecrets(text: string, placeholder: string): string {
     .replace(AWS_ACCESS_KEY_RE, placeholder);
 }
 
+function isScriptUrl(rawValue: string): boolean {
+  const unquoted = rawValue.replace(/^["']|["']$/g, "");
+  // Browsers ignore ASCII whitespace / control chars inside the scheme.
+  // eslint-disable-next-line no-control-regex
+  const compact = unquoted.replace(/[\u0000-\u0020]+/g, "");
+  return SCRIPT_URL_SCHEME_RE.test(compact);
+}
+
+function scrubTagAttributes(text: string): string {
+  return text.replace(START_TAG_RE, (match, tagName: string, attrs: string | undefined, selfClose: string) => {
+    if (!attrs) return match;
+    let cleaned = attrs;
+    let previous: string;
+    do {
+      previous = cleaned;
+      cleaned = cleaned.replace(EVENT_HANDLER_ATTR_RE, "");
+    } while (cleaned !== previous);
+    cleaned = cleaned.replace(URL_ATTR_RE, (attrMatch, prefix: string, value: string) =>
+      isScriptUrl(value) ? `${prefix}"${UNSAFE_URL_PLACEHOLDER}"` : attrMatch
+    );
+    return `<${tagName}${cleaned}${selfClose}>`;
+  });
+}
+
+function stripHtml(raw: string): string {
+  let text = raw.replace(HTML_COMMENT_RE, "");
+  let previous: string;
+  // Repeat until stable so nested/obfuscated constructs (e.g. "<scr<script>ipt>") cannot reassemble.
+  do {
+    previous = text;
+    text = text.replace(DANGEROUS_TAG_BLOCK_RE, "");
+  } while (text !== previous);
+  text = scrubTagAttributes(text);
+  return text.replace(MARKDOWN_SCRIPT_LINK_RE, `$1${UNSAFE_URL_PLACEHOLDER}`);
+}
+
 function sanitizeString(raw: string, opts: SanitizeStringOptions): string {
   let text = raw;
   if (opts.stripHtmlTags) {
-    text = text.replace(HTML_COMMENT_RE, "").replace(DANGEROUS_TAG_BLOCK_RE, "");
+    text = stripHtml(text);
   }
   if (opts.stripInvisibleUnicode) {
     text = text.replace(INVISIBLE_UNICODE_RE, "");
@@ -296,7 +364,8 @@ function sanitizeValue(
  * Sanitizes tool outputs, error messages, and audit entries:
  * - Tokenized sensitive key redaction (`password`, `token`, `secret`, `authorization`, `cookie`, `apiKey`, `creditCard`, `ssn`, plus `redactKeys`) without false positives on words like `secretary` or `tokenizer`
  * - Value-level secret redaction (JWT `eyJ...`, `Bearer ...`, `sk-...`, Stripe `sk_live_...`/`rk_test_...`, Slack `xoxb-...`, Google `AIza...`, `ghp_...`, `github_pat_...`, `AKIA...`, URL basic-auth credentials, PEM private keys)
- * - Strips HTML comments (`<!--...-->`), `<script>`, `<style>`, `<noscript>`, `<template>`, and invisible Unicode prompt-injection chars
+ * - Best-effort HTML scrubbing (`stripHtmlTags`): removes HTML comments, `<script>`, `<style>`, `<noscript>`, `<template>`, `<iframe>`, `<frame(set)>`, `<object>`, `<embed>`, `<applet>`, `<link>`, `<meta>`, `<base>`, inline `on*=` event-handler attributes, and `javascript:` / `vbscript:` / `data:text/html` URLs in attributes and Markdown links. This is NOT a full HTML sanitizer — use a dedicated sanitizer (e.g. DOMPurify) before rendering tool output as HTML.
+ * - Strips invisible Unicode prompt-injection chars
  * - Enforces `maxOutputChars`, `maxDepth`, `maxArrayLength`, and total serialized character budget (`maxTotalChars`)
  * - Safely breaks circular object references
  */
