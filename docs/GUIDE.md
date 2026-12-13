@@ -1,6 +1,6 @@
 # dom2mcp Guide & Reference
 
-Complete guide for **`dom2mcp` v1.2.0** — Chrome WebMCP (`document.modelContext` / `navigator.modelContext`), local stdio MCP CLI bridge (`npx dom2mcp mcp`), and universal browser AI agent bridge with schema validation, human-in-the-loop approval guards, output sanitization, and Playwright helpers.
+Complete guide for **`dom2mcp` v1.3.0** — Chrome WebMCP (`document.modelContext` / `navigator.modelContext`), local stdio MCP CLI bridge (`npx dom2mcp mcp`), and universal browser AI agent bridge with schema validation, human-in-the-loop approval guards, output sanitization, and Playwright helpers.
 
 - **[Live Interactive Playground →](https://ytahirkose.github.io/dom2mcp/)**
 - **[Changelog →](https://github.com/ytahirkose/dom2mcp/blob/main/CHANGELOG.md)**

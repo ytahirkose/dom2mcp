@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-13
+
 ### Fixed
 - **Disabled actions still work for humans**: with `useAgentAction({ enabled: false })`, submitting the form (or calling `invoke`) now runs the handler directly instead of failing with `TOOL_NOT_FOUND`. Agents still cannot see or call the tool.
 - **Zod v4 duck-typed arrays** (`toJsonSchema`): array item schemas are now read from `def.element` (v4) or `def.type` only when it is a schema object (v3). Previously v4 arrays produced a wrong `items` schema because `def.type` is the string `"array"`. The same guard now applies to `ZodRecord`, wrappers, and defaults. Added structural support for `int`, `bigint`, `date`, `set`, `catch`, `readonly`, `nonoptional`, `prefault`, `lazy`, `intersection`, v3 `ZodBranded`, string `length`, `multipleOf`, and array `min`/`max`/`length` checks.
