@@ -177,7 +177,7 @@ describe("dom2mcp core, security, WebMCP, Playwright, CLI & React bindings", () 
 
     const bridge = createAgentBridge();
     expect(window.__DOM2MCP__).toBeDefined();
-    expect(window.__DOM2MCP__?.version).toBe("1.2.0");
+    expect(window.__DOM2MCP__?.version).toBe("1.3.0");
 
     // Privilege isolation: approve, reject, pending approvals, audit log, raw bridge must NOT exist
     expect(Object.keys(window.__DOM2MCP__!).sort()).toEqual([
@@ -1817,7 +1817,7 @@ describe("dom2mcp core, security, WebMCP, Playwright, CLI & React bindings", () 
     });
     expect(init?.result).toMatchObject({
       protocolVersion: "2025-03-26",
-      serverInfo: { name: "dom2mcp", version: "1.2.0" },
+      serverInfo: { name: "dom2mcp", version: "1.3.0" },
     });
 
     expect(
@@ -1909,7 +1909,7 @@ describe("dom2mcp core, security, WebMCP, Playwright, CLI & React bindings", () 
   it("39. runCli and parseCliArgs handle --version, --help, list, call, and validation errors offline", async () => {
     const version = await runCli(["--version"]);
     expect(version.exitCode).toBe(0);
-    expect(version.output.trim()).toBe("dom2mcp v1.2.0");
+    expect(version.output.trim()).toBe("dom2mcp v1.3.0");
 
     const help = await runCli(["--help"]);
     expect(help.exitCode).toBe(0);
