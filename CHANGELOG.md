@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.1] - 2026-12-21
+
+### Fixes
+- **Packaging:** Included `SECURITY.md` in published npm tarball `files`.
+- **Demo:** Synced demo version references to `v1.4.1`.
+
 ## [1.4.0] - 2026-12-21
 
 ### Added
