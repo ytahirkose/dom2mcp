@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.2] - 2026-12-21
+
+### Security & Fixes
+- **Named HTML5 entity bypass (`src/core/sanitize.ts`):** Decoded `&colon;`, `&Tab;`, and `&NewLine;` (with optional trailing semicolon) in `decodeNumericEntitiesForCheck()` so obfuscated script URLs like `javascript&colon;alert(1)` and `java&Tab;script&colon;alert(1)` are rewritten to `#blocked`.
+- **Demo:** Synced demo version references to `v1.4.2`.
+
 ## [1.4.1] - 2026-12-21
 
 ### Fixes

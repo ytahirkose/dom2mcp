@@ -2829,10 +2829,12 @@ describe("dom2mcp core, security, WebMCP, Playwright, CLI & React bindings", () 
         '<svg/onload=alert(1)><img/onerror="alert(2)" src=x>' +
         '<a href="https://example.com/onclick=1">keep</a>' +
         '<a href="&#106;avascript:alert(1)">enc</a>' +
+        '<a href="javascript&colon;alert(1)">colon</a>' +
+        '<a href="java&Tab;script&colon;alert(1)">tab</a>' +
         '<a href="data:image/svg+xml,<svg/>">svg</a>' +
         ' [bad](<javascript:alert(1)>)';
       const cleaned = sanitizeAgentOutput(htmlPayload) as string;
-      expect(cleaned).not.toMatch(/onload|onerror|&#106;avascript:|data:image\/svg\+xml|javascript:/i);
+      expect(cleaned).not.toMatch(/onload|onerror|&#106;avascript:|&colon;|&Tab;|data:image\/svg\+xml|javascript:/i);
       expect(cleaned).toContain('<a href="https://example.com/onclick=1">keep</a>');
       expect(cleaned).toContain('href="#blocked"');
       expect(cleaned).toContain('](#blocked)');

@@ -165,6 +165,12 @@ function redactStringSecrets(text: string, placeholder: string): string {
 
 function decodeNumericEntitiesForCheck(text: string): string {
   return text
+    .replace(/&(colon|tab|newline);?/gi, (_m, name: string) => {
+      const lower = name.toLowerCase();
+      if (lower === "colon") return ":";
+      if (lower === "tab") return "\t";
+      return "\n";
+    })
     .replace(/&#x([0-9a-f]+);?/gi, (_m, hex: string) => {
       const code = Number.parseInt(hex, 16);
       return Number.isFinite(code) && code >= 0 && code <= 0x10ffff
