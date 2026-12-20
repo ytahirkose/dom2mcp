@@ -1,9 +1,9 @@
-import type { JsonSchemaObject, RegisteredToolInfo } from "../types";
+import type { AgentCallSource, JsonSchemaObject, RegisteredToolInfo } from "../types";
 
 /**
  * Target AI provider / protocol format for `exportToolsForProvider`.
  */
-export type ToolExportFormat = "mcp" | "openai" | "anthropic";
+export type ToolExportFormat = "mcp" | "openai" | "anthropic" | "vercel-ai";
 
 /**
  * Model Context Protocol (MCP) tool descriptor.
@@ -40,6 +40,55 @@ export interface AnthropicExportedTool {
   name: string;
   description: string;
   input_schema: JsonSchemaObject;
+}
+
+/**
+ * Vercel AI SDK (`generateText` / `streamText`) tool schema descriptor.
+ */
+export interface VercelAiExportedTool {
+  name: string;
+  description: string;
+  inputSchema: JsonSchemaObject;
+}
+
+/**
+ * Executable tool entry compatible with Vercel AI SDK `generateText` / `streamText`.
+ */
+export interface VercelAiExecutableTool {
+  description: string;
+  inputSchema: JsonSchemaObject;
+  execute: (
+    args: unknown,
+    execOptions?: { abortSignal?: AbortSignal }
+  ) => Promise<unknown>;
+}
+
+/**
+ * Options accepted by `createVercelAITools(bridge?, options?)`.
+ */
+export interface CreateVercelAIToolsOptions {
+  /** Audit source tag forwarded to `bridge.callTool` (default: `"bridge"`). */
+  source?: AgentCallSource;
+  /** Optional caller `AbortSignal` applied to tool executions. */
+  signal?: AbortSignal;
+  /** Optional per-call timeout override in milliseconds. */
+  timeoutMs?: number;
+  /** Optional allowlist of original tool names to include. */
+  include?: readonly string[];
+  /** Optional denylist of original tool names to exclude. */
+  exclude?: readonly string[];
+  /**
+   * Throw an Error when `bridge.callTool` returns `{ ok: false }` so Vercel AI SDK
+   * marks the tool result as an error (default: `true`). Set `false` to return the
+   * raw `AgentCallResult` object.
+   */
+  throwOnError?: boolean;
+  /**
+   * Rewrite tool names outside `^[a-zA-Z0-9_-]{1,64}$` using
+   * `createProviderToolNameMap` while routing `execute` back to the original name
+   * (default: `true`).
+   */
+  rewriteNames?: boolean;
 }
 
 const PROVIDER_TOOL_NAME_RE = /^[a-zA-Z0-9_-]{1,64}$/;
@@ -158,14 +207,26 @@ function toAnthropicExportedTool(
   };
 }
 
+function toVercelAiExportedTool(
+  tool: RegisteredToolInfo,
+  providerName: string
+): VercelAiExportedTool {
+  return {
+    name: providerName,
+    description: tool.description,
+    inputSchema: normalizeParametersSchema(tool.inputSchema)
+  };
+}
+
 /**
  * Exports registered `dom2mcp` tools into provider-specific JSON tool schemas
- * for MCP (`'mcp'`), OpenAI (`'openai'`), or Anthropic (`'anthropic'`).
+ * for MCP (`'mcp'`), OpenAI (`'openai'`), Anthropic (`'anthropic'`), or
+ * Vercel AI SDK (`'vercel-ai'`).
  *
- * OpenAI and Anthropic only accept tool names matching `^[a-zA-Z0-9_-]{1,64}$`,
- * so names containing `.` or longer than 64 characters are rewritten via
- * `createProviderToolNameMap()`; use that map to translate provider tool calls
- * back to the original dom2mcp tool names. MCP exports keep names unchanged.
+ * OpenAI, Anthropic, and Vercel AI SDK exports rewrite tool names outside
+ * `^[a-zA-Z0-9_-]{1,64}$` via `createProviderToolNameMap()`; use that map to
+ * translate provider tool calls back to the original dom2mcp tool names.
+ * MCP exports keep names unchanged.
  */
 export function exportToolsForProvider(
   tools: readonly RegisteredToolInfo[],
@@ -181,12 +242,24 @@ export function exportToolsForProvider(
 ): AnthropicExportedTool[];
 export function exportToolsForProvider(
   tools: readonly RegisteredToolInfo[],
-  format: ToolExportFormat
-): McpExportedTool[] | OpenAiExportedTool[] | AnthropicExportedTool[];
+  format: "vercel-ai"
+): VercelAiExportedTool[];
 export function exportToolsForProvider(
   tools: readonly RegisteredToolInfo[],
   format: ToolExportFormat
-): McpExportedTool[] | OpenAiExportedTool[] | AnthropicExportedTool[] {
+):
+  | McpExportedTool[]
+  | OpenAiExportedTool[]
+  | AnthropicExportedTool[]
+  | VercelAiExportedTool[];
+export function exportToolsForProvider(
+  tools: readonly RegisteredToolInfo[],
+  format: ToolExportFormat
+):
+  | McpExportedTool[]
+  | OpenAiExportedTool[]
+  | AnthropicExportedTool[]
+  | VercelAiExportedTool[] {
   switch (format) {
     case "mcp":
       return tools.map(toMcpExportedTool);
@@ -200,9 +273,15 @@ export function exportToolsForProvider(
         toAnthropicExportedTool(tool, names.get(tool.name) ?? tool.name)
       );
     }
+    case "vercel-ai": {
+      const names = createProviderToolNameMap(tools.map((tool) => tool.name));
+      return tools.map((tool) =>
+        toVercelAiExportedTool(tool, names.get(tool.name) ?? tool.name)
+      );
+    }
     default:
       throw new Error(
-        `dom2mcp: unsupported tool export format "${String(format)}" (expected "mcp", "openai", or "anthropic")`
+        `dom2mcp: unsupported tool export format "${String(format)}" (expected "mcp", "openai", "anthropic", or "vercel-ai")`
       );
   }
 }

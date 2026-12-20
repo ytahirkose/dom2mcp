@@ -188,12 +188,100 @@ function resolveLazySchema(def: Record<string, unknown>): AgentToolSchema | unde
   return undefined;
 }
 
-function isOptionalZodField(fieldSchema: unknown): boolean {
+function setOwnProperty(target: Record<string, unknown>, key: string, value: unknown): void {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true
+  });
+}
+
+function isPlainRecordObject(value: unknown): value is Record<string, unknown> {
+  if (!isPlainObject(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function isUnboundedQuantifierAt(pattern: string, idx: number): boolean {
+  const ch = pattern[idx];
+  if (ch === "+" || ch === "*") return true;
+  if (ch === "{") {
+    const rest = pattern.slice(idx);
+    const match = /^\{(\d+),(\d*)\}/.exec(rest);
+    if (match) {
+      return match[2] === "";
+    }
+  }
+  return false;
+}
+
+function hasUnsafeNestedQuantifier(pattern: string): boolean {
+  const stack: Array<{ hasUnboundedQuantifier: boolean }> = [];
+  let inCharClass = false;
+  let lastPopped: { hasUnboundedQuantifier: boolean } | null = null;
+
+  for (let i = 0; i < pattern.length; i += 1) {
+    const ch = pattern[i]!;
+    if (ch === "\\") {
+      i += 1;
+      lastPopped = null;
+      continue;
+    }
+    if (inCharClass) {
+      if (ch === "]") inCharClass = false;
+      continue;
+    }
+    if (ch === "[") {
+      inCharClass = true;
+      lastPopped = null;
+      continue;
+    }
+    if (ch === "(") {
+      stack.push({ hasUnboundedQuantifier: false });
+      lastPopped = null;
+      continue;
+    }
+    if (ch === ")") {
+      lastPopped = stack.pop() ?? null;
+      if (lastPopped && lastPopped.hasUnboundedQuantifier && stack.length > 0) {
+        stack[stack.length - 1]!.hasUnboundedQuantifier = true;
+      }
+      continue;
+    }
+    if (isUnboundedQuantifierAt(pattern, i)) {
+      if (lastPopped?.hasUnboundedQuantifier) {
+        return true;
+      }
+      if (stack.length > 0) {
+        stack[stack.length - 1]!.hasUnboundedQuantifier = true;
+      }
+      lastPopped = null;
+      continue;
+    }
+    lastPopped = null;
+  }
+
+  return false;
+}
+
+function isOptionalZodField(
+  fieldSchema: unknown,
+  seen: WeakSet<object> = new WeakSet()
+): boolean {
+  if (isPlainObject(fieldSchema)) {
+    if (seen.has(fieldSchema)) return false;
+    seen.add(fieldSchema);
+  }
   const def = getZodDef(fieldSchema);
   if (!def) return false;
   const kind = getZodKind(def);
   if (kind === "ZodOptional" || kind === "ZodDefault" || kind === "ZodCatch") {
     return true;
+  }
+  if (kind === "ZodLazy") {
+    const inner = resolveLazySchema(def);
+    return inner !== undefined ? isOptionalZodField(inner, seen) : false;
   }
   if (
     kind === "ZodNullable" ||
@@ -206,7 +294,7 @@ function isOptionalZodField(fieldSchema: unknown): boolean {
     const inner = unwrapZodInner(def);
     const target = inner ?? asSchemaObject(def.type);
     if (target !== undefined) {
-      return isOptionalZodField(target);
+      return isOptionalZodField(target, seen);
     }
   }
   return false;
@@ -302,7 +390,10 @@ function applyZodChecks(
   }
 }
 
-function zodToJsonSchema(schema: ZodLikeSchema): JsonSchemaObject {
+function zodToJsonSchema(
+  schema: ZodLikeSchema,
+  seen: WeakSet<object>
+): JsonSchemaObject {
   const def = getZodDef(schema);
   if (!def) {
     return { ...EMPTY_OBJECT_SCHEMA };
@@ -392,7 +483,7 @@ function zodToJsonSchema(schema: ZodLikeSchema): JsonSchemaObject {
       const itemSchema = asSchemaObject(def.element) ?? asSchemaObject(def.type);
       const out: JsonSchemaObject = {
         type: "array",
-        items: itemSchema ? toJsonSchema(itemSchema) : {}
+        items: itemSchema ? toJsonSchemaInternal(itemSchema, seen) : {}
       };
       // Zod v3 array length constraints
       for (const [defKey, jsonKey] of [
@@ -432,7 +523,7 @@ function zodToJsonSchema(schema: ZodLikeSchema): JsonSchemaObject {
       return withDescription({
         type: "array",
         uniqueItems: true,
-        items: valueSchema ? toJsonSchema(valueSchema) : {}
+        items: valueSchema ? toJsonSchemaInternal(valueSchema, seen) : {}
       });
     }
 
@@ -440,11 +531,11 @@ function zodToJsonSchema(schema: ZodLikeSchema): JsonSchemaObject {
       const rawItems = Array.isArray(def.items) ? def.items : [];
       const out: JsonSchemaObject = {
         type: "array",
-        prefixItems: rawItems.map((item) => toJsonSchema(item as AgentToolSchema))
+        prefixItems: rawItems.map((item) => toJsonSchemaInternal(item as AgentToolSchema, seen))
       };
       const restSchema = asSchemaObject(def.rest);
       if (restSchema) {
-        out.items = toJsonSchema(restSchema);
+        out.items = toJsonSchemaInternal(restSchema, seen);
       }
       return withDescription(out);
     }
@@ -453,7 +544,7 @@ function zodToJsonSchema(schema: ZodLikeSchema): JsonSchemaObject {
       const valueSchema = asSchemaObject(def.valueType) ?? asSchemaObject(def.type);
       return withDescription({
         type: "object",
-        additionalProperties: valueSchema ? toJsonSchema(valueSchema) : true
+        additionalProperties: valueSchema ? toJsonSchemaInternal(valueSchema, seen) : true
       });
     }
 
@@ -467,7 +558,7 @@ function zodToJsonSchema(schema: ZodLikeSchema): JsonSchemaObject {
             ? Array.from(def.optionsMap.values())
             : [];
       return withDescription({
-        anyOf: rawOptions.map((opt) => toJsonSchema(opt as AgentToolSchema))
+        anyOf: rawOptions.map((opt) => toJsonSchemaInternal(opt as AgentToolSchema, seen))
       });
     }
 
@@ -485,7 +576,11 @@ function zodToJsonSchema(schema: ZodLikeSchema): JsonSchemaObject {
       const required: string[] = [];
 
       for (const [key, fieldSchema] of Object.entries(rawShape)) {
-        properties[key] = toJsonSchema(fieldSchema as AgentToolSchema);
+        setOwnProperty(
+          properties as Record<string, unknown>,
+          key,
+          toJsonSchemaInternal(fieldSchema as AgentToolSchema, seen)
+        );
         if (!isOptionalZodField(fieldSchema)) {
           required.push(key);
         }
@@ -510,7 +605,7 @@ function zodToJsonSchema(schema: ZodLikeSchema): JsonSchemaObject {
           catchallKind !== "ZodUnknown" &&
           catchallKind !== "ZodAny"
         ) {
-          out.additionalProperties = toJsonSchema(def.catchall as AgentToolSchema);
+          out.additionalProperties = toJsonSchemaInternal(def.catchall as AgentToolSchema, seen);
         }
       }
       return withDescription(out);
@@ -521,19 +616,19 @@ function zodToJsonSchema(schema: ZodLikeSchema): JsonSchemaObject {
     case "ZodReadonly":
     case "ZodNonOptional": {
       const innerSchema = asSchemaObject(def.innerType);
-      const inner = innerSchema ? toJsonSchema(innerSchema) : {};
+      const inner = innerSchema ? toJsonSchemaInternal(innerSchema, seen) : {};
       return withDescription(inner);
     }
 
     case "ZodBranded": {
       // Zod v3 `.brand()` stores the wrapped schema in `def.type`
       const innerSchema = asSchemaObject(def.type);
-      return withDescription(innerSchema ? toJsonSchema(innerSchema) : {});
+      return withDescription(innerSchema ? toJsonSchemaInternal(innerSchema, seen) : {});
     }
 
     case "ZodLazy": {
       const innerSchema = resolveLazySchema(def);
-      return withDescription(innerSchema ? toJsonSchema(innerSchema) : {});
+      return withDescription(innerSchema ? toJsonSchemaInternal(innerSchema, seen) : {});
     }
 
     case "ZodIntersection": {
@@ -541,7 +636,7 @@ function zodToJsonSchema(schema: ZodLikeSchema): JsonSchemaObject {
       const right = asSchemaObject(def.right);
       const parts = [left, right]
         .filter((part): part is AgentToolSchema => part !== undefined)
-        .map((part) => toJsonSchema(part));
+        .map((part) => toJsonSchemaInternal(part, seen));
       return withDescription(parts.length > 0 ? { allOf: parts } : {});
     }
 
@@ -549,13 +644,13 @@ function zodToJsonSchema(schema: ZodLikeSchema): JsonSchemaObject {
     case "ZodPipe":
     case "ZodTransform": {
       const innerSchema = asSchemaObject(unwrapZodInner(def));
-      const inner = innerSchema ? toJsonSchema(innerSchema) : {};
+      const inner = innerSchema ? toJsonSchemaInternal(innerSchema, seen) : {};
       return withDescription(inner);
     }
 
     case "ZodDefault": {
       const innerSchema = asSchemaObject(def.innerType);
-      const inner = innerSchema ? toJsonSchema(innerSchema) : {};
+      const inner = innerSchema ? toJsonSchemaInternal(innerSchema, seen) : {};
       let defaultVal: unknown;
       try {
         defaultVal =
@@ -573,7 +668,7 @@ function zodToJsonSchema(schema: ZodLikeSchema): JsonSchemaObject {
 
     case "ZodNullable": {
       const innerSchema = asSchemaObject(def.innerType);
-      const inner = innerSchema ? toJsonSchema(innerSchema) : {};
+      const inner = innerSchema ? toJsonSchemaInternal(innerSchema, seen) : {};
       if (typeof inner.type === "string" && !inner.anyOf) {
         return withDescription({
           ...inner,
@@ -590,42 +685,62 @@ function zodToJsonSchema(schema: ZodLikeSchema): JsonSchemaObject {
   }
 }
 
+function toJsonSchemaInternal(
+  schema: AgentToolSchema | undefined,
+  seen: WeakSet<object>
+): JsonSchemaObject {
+  if (!schema) {
+    return { ...PERMISSIVE_OBJECT_SCHEMA, properties: {} };
+  }
+
+  if (isPlainObject(schema)) {
+    if (seen.has(schema)) {
+      return {};
+    }
+    seen.add(schema);
+  }
+
+  try {
+    const standardJsonSchema = tryStandardJsonSchema(schema);
+    if (standardJsonSchema) {
+      return standardJsonSchema;
+    }
+
+    const nativeJsonSchema = tryNativeToJsonSchema(schema);
+    if (nativeJsonSchema) {
+      return nativeJsonSchema;
+    }
+
+    if (isZodLikeSchema(schema)) {
+      return zodToJsonSchema(schema, seen);
+    }
+
+    if (isStandardSchema(schema)) {
+      return {
+        type: "object",
+        additionalProperties: true
+      };
+    }
+
+    if (isPlainObject(schema)) {
+      return { ...schema } as JsonSchemaObject;
+    }
+
+    return { ...EMPTY_OBJECT_SCHEMA };
+  } finally {
+    if (isPlainObject(schema)) {
+      seen.delete(schema);
+    }
+  }
+}
+
 /**
  * Converts Standard JSON Schema v1 (`~standard.jsonSchema.input`), native
  * `.toJSONSchema()`, duck-typed Zod v3/v4 schemas, Standard Schema v1, or plain
  * JSON Schema objects into a WebMCP-compatible JSON Schema object.
  */
 export function toJsonSchema(schema?: AgentToolSchema): JsonSchemaObject {
-  if (!schema) {
-    return { ...PERMISSIVE_OBJECT_SCHEMA, properties: {} };
-  }
-
-  const standardJsonSchema = tryStandardJsonSchema(schema);
-  if (standardJsonSchema) {
-    return standardJsonSchema;
-  }
-
-  const nativeJsonSchema = tryNativeToJsonSchema(schema);
-  if (nativeJsonSchema) {
-    return nativeJsonSchema;
-  }
-
-  if (isZodLikeSchema(schema)) {
-    return zodToJsonSchema(schema);
-  }
-
-  if (isStandardSchema(schema)) {
-    return {
-      type: "object",
-      additionalProperties: true
-    };
-  }
-
-  if (isPlainObject(schema)) {
-    return { ...schema } as JsonSchemaObject;
-  }
-
-  return { ...EMPTY_OBJECT_SCHEMA };
+  return toJsonSchemaInternal(schema, new WeakSet<object>());
 }
 
 function formatStandardPath(
@@ -676,10 +791,13 @@ function describeRuntimeType(value: unknown): string {
 function deepEqual(a: unknown, b: unknown): boolean {
   if (Object.is(a, b)) return true;
   if (typeof a !== typeof b || a === null || b === null) return false;
+  if (a instanceof Date && b instanceof Date) {
+    return Object.is(a.getTime(), b.getTime());
+  }
   if (Array.isArray(a) && Array.isArray(b)) {
     return a.length === b.length && a.every((item, idx) => deepEqual(item, b[idx]));
   }
-  if (isPlainObject(a) && isPlainObject(b)) {
+  if (isPlainRecordObject(a) && isPlainRecordObject(b)) {
     const keysA = Object.keys(a);
     const keysB = Object.keys(b);
     return (
@@ -725,6 +843,9 @@ function validateAgainstJsonSchema(
       if (schema.pattern.length > MAX_SCHEMA_PATTERN_LENGTH) {
         return `${path}: schema pattern exceeds maximum length (${MAX_SCHEMA_PATTERN_LENGTH})`;
       }
+      if (hasUnsafeNestedQuantifier(schema.pattern)) {
+        return `${path}: schema pattern rejected (unsafe nested quantifier)`;
+      }
       try {
         const regex = new RegExp(schema.pattern);
         if (!regex.test(value)) {
@@ -737,6 +858,15 @@ function validateAgainstJsonSchema(
   }
 
   if (typeof value === "number") {
+    const hasNumericConstraint =
+      typeof schema.minimum === "number" ||
+      typeof schema.exclusiveMinimum === "number" ||
+      typeof schema.maximum === "number" ||
+      typeof schema.exclusiveMaximum === "number" ||
+      typeof schema.multipleOf === "number";
+    if (hasNumericConstraint && !Number.isFinite(value)) {
+      return `${path}: expected finite number, got ${String(value)}`;
+    }
     if (typeof schema.minimum === "number" && value < schema.minimum) {
       return `${path}: value ${value} is less than minimum ${schema.minimum}`;
     }
@@ -749,9 +879,13 @@ function validateAgainstJsonSchema(
     if (typeof schema.exclusiveMaximum === "number" && value >= schema.exclusiveMaximum) {
       return `${path}: value ${value} must be less than ${schema.exclusiveMaximum}`;
     }
-    if (typeof schema.multipleOf === "number" && schema.multipleOf > 0) {
+    if (
+      typeof schema.multipleOf === "number" &&
+      Number.isFinite(schema.multipleOf) &&
+      schema.multipleOf > 0
+    ) {
       const quotient = value / schema.multipleOf;
-      if (Math.abs(quotient - Math.round(quotient)) > 1e-9) {
+      if (!Number.isFinite(quotient) || Math.abs(quotient - Math.round(quotient)) > 1e-9) {
         return `${path}: value ${value} is not a multiple of ${schema.multipleOf}`;
       }
     }
@@ -882,7 +1016,15 @@ export async function validateArgs(
   }
 
   if (isZodLikeSchema(schema) && typeof schema.safeParse === "function") {
-    const parsed = schema.safeParse(input);
+    let parsed: ReturnType<NonNullable<ZodLikeSchema["safeParse"]>>;
+    try {
+      parsed = schema.safeParse(input);
+    } catch (err) {
+      return {
+        success: false,
+        error: err instanceof Error ? err.message : "Validation failed"
+      };
+    }
     if (parsed.success) {
       return { success: true, data: parsed.data };
     }
@@ -906,7 +1048,15 @@ export async function validateArgs(
   }
 
   if (isStandardSchema(schema)) {
-    const result = await schema["~standard"].validate(input);
+    let result: Awaited<ReturnType<StandardSchemaLike["~standard"]["validate"]>>;
+    try {
+      result = await schema["~standard"].validate(input);
+    } catch (err) {
+      return {
+        success: false,
+        error: err instanceof Error ? err.message : "Validation failed"
+      };
+    }
     if (result.issues && result.issues.length > 0) {
       return {
         success: false,

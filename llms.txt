@@ -1,4 +1,4 @@
-# dom2mcp (v1.3.0)
+# dom2mcp (v1.4.0)
 
 > Zero-dependency TypeScript bridge making any React or web app controllable by Chrome WebMCP (`document.modelContext` / `navigator.modelContext` + declarative `<form toolname="..." tooldescription="...">`), a local stdio JSON-RPC 2.0 MCP CLI (`npx dom2mcp mcp <url>`), and non-Chrome browser AI agents (`window.__DOM2MCP__`), with schema validation, human-in-the-loop approval guards, Playwright helpers, output sanitization, and audit logging.
 
@@ -16,10 +16,10 @@
 
 ## Package Entrypoints
 
-- `dom2mcp`: Core engine (`AgentBridge`, `createAgentBridge`, `getDefaultBridge`, `detectWebMcpSupport`, `toJsonSchema`, `validateArgs`, `sanitizeAgentOutput`, types)
+- `dom2mcp`: Core engine (`AgentBridge`, `createAgentBridge`, `getDefaultBridge`, `detectWebMcpSupport`, `scanDeclarativeTools`, `createVercelAITools`, `exportToolsForProvider`, `createProviderToolNameMap`, `toJsonSchema`, `validateArgs`, `sanitizeAgentOutput`, types)
 - `dom2mcp/react`: React 18/19 Client bindings (`"use client"`, `AgentProvider`, `useAgentBridge`, `useAgentAction`, `useAgentContext`, `AgentGuard`, `AgentXRay`, JSX attributes)
-- `dom2mcp/playwright`: Zero-dependency Playwright helpers (`getPageTools`, `callPageTool`, `getPageContext`, `detectPageWebMcpSupport`)
-- `dom2mcp` CLI (`dist/cli.cjs`): `dom2mcp mcp <url>` (zero-dep stdio JSON-RPC 2.0 MCP server exposing DOM tools + `dom2mcp_get_context`), `dom2mcp list <url> [--json]`, `dom2mcp call <url> <toolName> [argsJson]`, `--version`, `--help`
+- `dom2mcp/playwright`: Zero-dependency Playwright helpers (`getPageTools`, `callPageTool`, `getPageContext`, `listPageResources`, `readPageResource`, `waitForPageReady`, `detectPageWebMcpSupport`)
+- `dom2mcp` CLI (`dist/cli.cjs`): `dom2mcp mcp <url>` (zero-dep stdio JSON-RPC 2.0 MCP server exposing DOM tools + `dom2mcp_get_context` + MCP Resources `resources/list` & `resources/read` over `dom2mcp://context/<encoded-key>`), `dom2mcp list <url> [--json]`, `dom2mcp call <url> <toolName> [argsJson]`, `--version`, `--help`
 
 ## Core Quick Pattern (React 18/19)
 
@@ -39,6 +39,9 @@ function OrderForm() {
 
 ## Chrome WebMCP 2026 Spec Alignment
 
+- Readiness lifecycle (Chrome 150+): `bridge.waitUntilReady(promise)` forwards to `modelContext.waitForToolsUntil?.(promise)` and tracks concurrent promises; `bridge.whenReady()` resolves once all settle (never rejects or hangs) and is exposed on `window.__DOM2MCP__.whenReady()`.
+- Declarative form auto-discovery: `scanDeclarativeTools({ root?, bridge?, skipExisting?, confirm?, submitWithoutAutoSubmit? })` scans `<form toolname="..." tooldescription="...">`, derives strict JSON Schema from controls, updates React controlled inputs via native setters, honors `toolautosubmit` (`SubmitEvent` + `agentInvoked`/`respondWith`), and returns an idempotent cleanup function.
+- Vercel AI SDK & MCP Resources: `exportToolsForProvider(tools, "vercel-ai")` / `createVercelAITools(bridge, options)` expose `{ description, inputSchema, execute }` routed through `bridge.callTool()`; `bridge.listResources()` / `bridge.readResource(uri)` expose sanitized `dom2mcp://context/<encoded-key>` JSON resources served by MCP `resources/list` and `resources/read` (`-32002` for unknown URIs).
 - Namespace order: checks `document.modelContext` first, then `navigator.modelContext`; `detectWebMcpSupport()` reports `namespace: "document" | "navigator" | null`.
 - Native registration: calls `registerTool(tool, { signal })` with `AbortController` cleanup, guards sync/async rejections (`Promise.resolve(...).catch(() => {})`), calls `unregisterTool(name)`, and falls back to `provideContext({ tools })` / `clearContext()` when `registerTool` is absent.
 - Tab-focus confirmation: passes WebMCP's 2nd `execute(args, client)` parameter (`client?.requestUserInteraction?.(...)`) around `requestHumanApproval`.
@@ -46,7 +49,7 @@ function OrderForm() {
 
 ## Privilege Isolation & React 18/19 Safety
 
-- `window.__DOM2MCP__` exposes ONLY `{ version, listTools, callTool, getContext, detectWebMcpSupport }` by default (`unsafeExposeDevtools: false`). Privileged methods (`approve`, `reject`, `getPendingApprovals`, `getAuditLog`, `bridge`) are strictly omitted unless explicitly opted in.
+- `window.__DOM2MCP__` exposes ONLY `{ version, listTools, callTool, getContext, listResources, readResource, whenReady, detectWebMcpSupport }` by default (`unsafeExposeDevtools: false`). Privileged methods (`approve`, `reject`, `getPendingApprovals`, `getAuditLog`, `bridge`) are strictly omitted unless explicitly opted in. `getContext()` and resource reads are sanitized when sanitization is enabled.
 - Multi-provider ownership guard prevents secondary `<AgentProvider>` mounts from clobbering an active `window.__DOM2MCP__` owner and hands off ownership cleanly on unmount.
 - `AgentBridge.mount()` / `unmount()` makes `<AgentProvider>` 100% React 18/19 `<StrictMode>` safe across double-invocations.
 - `useAgentAction` moves ref mutations out of render (`useLayoutEffect`), tracks `isRunning` / `lastResult` / `lastError` reactively even when invoked by Chrome WebMCP or `window.__DOM2MCP__.callTool()`, uses a granular `useSyncExternalStore` selector for `webMcpSupported`, re-registers when dynamic schemas change, and attaches `formProps.onSubmit` (`preventDefault()`, `FormData` coercion, `toolautosubmit`, and WebMCP `event.agentInvoked` / `event.respondWith()`).

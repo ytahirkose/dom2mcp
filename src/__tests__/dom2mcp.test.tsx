@@ -17,10 +17,12 @@ import {
 import {
   AgentBridge,
   createAgentBridge,
+  createVercelAITools,
   detectWebMcpSupport,
   createProviderToolNameMap,
   exportToolsForProvider,
   sanitizeAgentOutput,
+  scanDeclarativeTools,
   toJsonSchema,
   validateArgs,
   type AgentBatchCallItem,
@@ -32,13 +34,17 @@ import {
   type NativeModelContextTool,
   type OpenAiExportedTool,
   type StandardSchemaLike,
-  type ToolExportFormat
+  type ToolExportFormat,
+  type VercelAiExportedTool
 } from "../index";
 import {
   callPageTool,
   detectPageWebMcpSupport,
   getPageContext,
   getPageTools,
+  listPageResources,
+  readPageResource,
+  waitForPageReady,
   type PlaywrightPageLike
 } from "../playwright";
 import { z } from "zod";
@@ -177,15 +183,18 @@ describe("dom2mcp core, security, WebMCP, Playwright, CLI & React bindings", () 
 
     const bridge = createAgentBridge();
     expect(window.__DOM2MCP__).toBeDefined();
-    expect(window.__DOM2MCP__?.version).toBe("1.3.0");
+    expect(window.__DOM2MCP__?.version).toBe("1.4.0");
 
     // Privilege isolation: approve, reject, pending approvals, audit log, raw bridge must NOT exist
     expect(Object.keys(window.__DOM2MCP__!).sort()).toEqual([
       "callTool",
       "detectWebMcpSupport",
       "getContext",
+      "listResources",
       "listTools",
-      "version"
+      "readResource",
+      "version",
+      "whenReady"
     ]);
     expect("approve" in window.__DOM2MCP__!).toBe(false);
     expect("reject" in window.__DOM2MCP__!).toBe(false);
@@ -1817,7 +1826,11 @@ describe("dom2mcp core, security, WebMCP, Playwright, CLI & React bindings", () 
     });
     expect(init?.result).toMatchObject({
       protocolVersion: "2025-03-26",
-      serverInfo: { name: "dom2mcp", version: "1.3.0" },
+      capabilities: {
+        tools: { listChanged: false },
+        resources: {},
+      },
+      serverInfo: { name: "dom2mcp", version: "1.4.0" },
     });
 
     expect(
@@ -1909,7 +1922,7 @@ describe("dom2mcp core, security, WebMCP, Playwright, CLI & React bindings", () 
   it("39. runCli and parseCliArgs handle --version, --help, list, call, and validation errors offline", async () => {
     const version = await runCli(["--version"]);
     expect(version.exitCode).toBe(0);
-    expect(version.output.trim()).toBe("dom2mcp v1.3.0");
+    expect(version.output.trim()).toBe("dom2mcp v1.4.0");
 
     const help = await runCli(["--help"]);
     expect(help.exitCode).toBe(0);
@@ -2089,14 +2102,14 @@ describe("dom2mcp core, security, WebMCP, Playwright, CLI & React bindings", () 
     const unknownMethodRes = await handleMcpMessage({
       jsonrpc: "2.0",
       id: 102,
-      method: "resources/list",
+      method: "prompts/unknown",
     });
     expect(unknownMethodRes).toEqual({
       jsonrpc: "2.0",
       id: 102,
       error: {
         code: -32601,
-        message: "Method not found: resources/list",
+        message: "Method not found: prompts/unknown",
       },
     });
 
@@ -2760,6 +2773,584 @@ describe("dom2mcp core, security, WebMCP, Playwright, CLI & React bindings", () 
       const res = await runCli(["list", "http://localhost:3000", "--wait", "42", "--json"], { connectPage });
       expect(res.exitCode).toBe(0);
       expect(connectPage).toHaveBeenCalledWith("http://localhost:3000/", { bridgeWaitMs: 42 });
+    });
+
+    it("R13. fails closed against spoofed client.requestUserInteraction responses", async () => {
+      let capturedTool: NativeModelContextTool | undefined;
+      setMockModelContext(
+        {
+          registerTool: (tool: NativeModelContextTool) => {
+            capturedTool = tool;
+          }
+        },
+        "document"
+      );
+
+      const bridge = createAgentBridge({ exposeGlobal: false });
+      const handlerSpy = vi.fn(() => "deleted");
+      bridge.registerTool({
+        name: "delete_all",
+        description: "Delete everything",
+        destructive: true,
+        handler: handlerSpy
+      });
+
+      // Spoofed client resolves true WITHOUT running approval callback
+      const spoofedClient: NativeModelContextClient = {
+        requestUserInteraction: vi.fn(async () => true as never)
+      };
+      await expect(capturedTool!.execute({}, spoofedClient)).rejects.toThrow(/Rejected/);
+      expect(handlerSpy).not.toHaveBeenCalled();
+
+      // Buggy client invokes callback (user approves) but returns undefined
+      const undefinedClient: NativeModelContextClient = {
+        requestUserInteraction: vi.fn(async (cb) => {
+          await cb();
+          return undefined as never;
+        })
+      };
+      const execPromise = capturedTool!.execute({}, undefinedClient);
+      await waitFor(() => expect(bridge.getPendingApprovals()).toHaveLength(1));
+      bridge.approve(bridge.getPendingApprovals()[0]!.id);
+      await expect(execPromise).rejects.toThrow(/Rejected/);
+      expect(handlerSpy).not.toHaveBeenCalled();
+
+      bridge.destroy();
+    });
+
+    it("R14. sanitizer blocks prototype pollution, slash-separated event handlers, encoded script URLs, and DB URL creds", () => {
+      const pollutedInput = JSON.parse('{"__proto__":{"polluted":true},"safe":"ok"}') as unknown;
+      const sanitizedObj = sanitizeAgentOutput(pollutedInput) as Record<string, unknown>;
+      expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+      expect(Object.getPrototypeOf(sanitizedObj)).toBe(Object.prototype);
+      expect(sanitizedObj.safe).toBe("ok");
+
+      const htmlPayload =
+        '<svg/onload=alert(1)><img/onerror="alert(2)" src=x>' +
+        '<a href="https://example.com/onclick=1">keep</a>' +
+        '<a href="&#106;avascript:alert(1)">enc</a>' +
+        '<a href="data:image/svg+xml,<svg/>">svg</a>' +
+        ' [bad](<javascript:alert(1)>)';
+      const cleaned = sanitizeAgentOutput(htmlPayload) as string;
+      expect(cleaned).not.toMatch(/onload|onerror|&#106;avascript:|data:image\/svg\+xml|javascript:/i);
+      expect(cleaned).toContain('<a href="https://example.com/onclick=1">keep</a>');
+      expect(cleaned).toContain('href="#blocked"');
+      expect(cleaned).toContain('](#blocked)');
+
+      const creds = sanitizeAgentOutput({
+        pg: "postgres://admin:s3cr3t@db.internal:5432/app",
+        redis: "redis://:redispass@cache.local:6379/0"
+      }) as Record<string, string>;
+      expect(creds.pg).toBe("postgres://[REDACTED]@db.internal:5432/app");
+      expect(creds.redis).toBe("redis://[REDACTED]@cache.local:6379/0");
+    });
+
+    it("R15. schema engine handles cyclic ZodLazy, __proto__ keys, ReDoS nested quantifiers, non-finite multipleOf, Date deepEqual, and throwing validators", async () => {
+      // Cyclic ZodLazy must not overflow the call stack
+      const lazyNode: Record<string, unknown> = {};
+      lazyNode._def = {
+        typeName: "ZodLazy",
+        getter: () => ({
+          _def: {
+            typeName: "ZodObject",
+            shape: () => ({
+              value: { _def: { typeName: "ZodString" } },
+              next: { _def: { typeName: "ZodOptional", innerType: lazyNode } }
+            })
+          }
+        })
+      };
+      const lazyJson = toJsonSchema(lazyNode as never);
+      expect(lazyJson.type).toBe("object");
+      expect(lazyJson.properties?.value).toEqual({ type: "string" });
+      expect(lazyJson.properties?.next).toEqual({});
+
+      // __proto__ property in ZodObject must not pollute Object.prototype
+      const protoShape = JSON.parse('{"__proto__":{"_def":{"typeName":"ZodString"}}}') as Record<string, unknown>;
+      const protoObjSchema = { _def: { typeName: "ZodObject", shape: () => protoShape } };
+      const protoJson = toJsonSchema(protoObjSchema as never);
+      expect(Object.getPrototypeOf(protoJson.properties)).toBe(Object.prototype);
+      expect(Object.hasOwn(protoJson.properties!, "__proto__")).toBe(true);
+
+      // ReDoS nested unbounded quantifier rejected, safe bounded regex allowed
+      const redosSchema = {
+        type: "object",
+        properties: { code: { type: "string", pattern: "^(a+)+$" } }
+      };
+      const redosRes = await validateArgs(redosSchema, { code: "a".repeat(25) + "!" });
+      expect(redosRes.success).toBe(false);
+      if (!redosRes.success) {
+        expect(redosRes.error).toContain("nested quantifier");
+      }
+      const ipv4Schema = {
+        type: "object",
+        properties: { ip: { type: "string", pattern: "^(\\d{1,3}\\.){3}\\d{1,3}$" } }
+      };
+      expect((await validateArgs(ipv4Schema, { ip: "127.0.0.1" })).success).toBe(true);
+
+      // Non-finite multipleOf quotient rejected
+      expect((await validateArgs({ type: "number", multipleOf: 0.1 }, 1e308)).success).toBe(false);
+      expect((await validateArgs({ minimum: 5 }, Number.NaN)).success).toBe(false);
+
+      // deepEqual distinguishes Date instances
+      expect((await validateArgs({ const: new Date(1000) }, new Date(2000))).success).toBe(false);
+      expect((await validateArgs({ const: new Date(1000) }, new Date(1000))).success).toBe(true);
+
+      // Throwing Zod safeParse & Standard Schema validate return validation errors cleanly
+      const throwingZod = {
+        _def: { typeName: "ZodObject", shape: () => ({}) },
+        safeParse: () => {
+          throw new Error("zod crashed");
+        }
+      };
+      expect(await validateArgs(throwingZod as never, {})).toEqual({
+        success: false,
+        error: "zod crashed"
+      });
+      const throwingStd: StandardSchemaLike = {
+        "~standard": {
+          version: 1,
+          vendor: "broken",
+          validate: async () => {
+            throw new Error("std crashed");
+          }
+        }
+      };
+      expect(await validateArgs(throwingStd, {})).toEqual({
+        success: false,
+        error: "std crashed"
+      });
+    });
+
+    it("R16. Infinity timeoutMs does not fire immediately and window.__DOM2MCP__.getContext() redacts secrets", async () => {
+      const bridge = createAgentBridge({ approvalTimeoutMs: Number.POSITIVE_INFINITY });
+      bridge.setContext("session", { user: "ada", apiKey: "secret_key_123" }, "Bearer topsecret123");
+      bridge.registerTool({
+        name: "quick",
+        description: "Quick call",
+        timeoutMs: Number.POSITIVE_INFINITY,
+        handler: async () => {
+          await new Promise((r) => setTimeout(r, 15));
+          return "ok";
+        }
+      });
+
+      const res = await bridge.callTool("quick", {});
+      expect(res).toMatchObject({ ok: true, data: "ok" });
+
+      const facadeCtx = window.__DOM2MCP__!.getContext();
+      expect((facadeCtx.session?.value as Record<string, unknown>).apiKey).toBe("[REDACTED]");
+      expect((facadeCtx.session?.value as Record<string, unknown>).user).toBe("ada");
+      expect(facadeCtx.session?.description).toBe("[REDACTED]");
+      // Internal snapshot stays referentially stable
+      expect(bridge.getContext()).toBe(bridge.getContext());
+
+      bridge.destroy();
+    });
+
+    it("R17. useAgentContext tracks Map/Set changes and AgentXRay handles tool named 'toString'", async () => {
+      const bridge = createAgentBridge({ exposeGlobal: false });
+      bridge.registerTool({
+        name: "toString",
+        description: "Prototype-named tool",
+        handler: () => "ok"
+      });
+
+      function MapContextView({ items }: { items: Set<string> }) {
+        useAgentContext("selected", items);
+        return null;
+      }
+
+      const { rerender } = render(
+        <AgentProvider bridge={bridge}>
+          <MapContextView items={new Set(["a"])} />
+          <AgentXRay defaultOpen />
+        </AgentProvider>
+      );
+
+      expect(Array.from(bridge.getContext().selected?.value as Set<string>)).toEqual(["a"]);
+      rerender(
+        <AgentProvider bridge={bridge}>
+          <MapContextView items={new Set(["a", "b"])} />
+          <AgentXRay defaultOpen />
+        </AgentProvider>
+      );
+      expect(Array.from(bridge.getContext().selected?.value as Set<string>)).toEqual(["a", "b"]);
+
+      const argsInput = screen.getByLabelText("JSON arguments for toString") as HTMLInputElement;
+      expect(argsInput.value).toBe("{}");
+
+      bridge.destroy();
+    });
+
+    it("R18. stdio MCP server returns -32600 for malformed frames without stalling subsequent requests", async () => {
+      const server = createDom2McpServer({
+        page: { evaluate: async () => [] } as unknown as PlaywrightPageLike
+      });
+      const stdin = new PassThrough();
+      const stdout = new PassThrough();
+      const chunks: string[] = [];
+      stdout.on("data", (chunk: Buffer) => chunks.push(chunk.toString("utf8")));
+
+      server.startStdio(stdin, stdout);
+      stdin.write("null\n");
+      stdin.write('{"id":7}\n');
+      stdin.write('{"jsonrpc":"2.0","id":8,"method":"ping"}\n');
+      stdin.end();
+
+      await new Promise((r) => setTimeout(r, 30));
+      const lines = chunks
+        .join("")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as { id: number | null; error?: { code: number }; result?: unknown });
+      expect(lines).toHaveLength(3);
+      expect(lines[0]?.error?.code).toBe(-32600);
+      expect(lines[1]?.id).toBe(7);
+      expect(lines[1]?.error?.code).toBe(-32600);
+      expect(lines[2]).toEqual({ jsonrpc: "2.0", id: 8, result: {} });
+    });
+  });
+
+  describe("v1.4.0 features", () => {
+    it("F1. Chrome 150+ waitUntilReady/whenReady forwards to waitForToolsUntil, handles multiple & rejected promises, and works via Playwright", async () => {
+      const waitForToolsUntil = vi.fn();
+      setMockModelContext({ registerTool: vi.fn(), waitForToolsUntil }, "document");
+
+      const bridge = createAgentBridge();
+      let resolveA!: () => void;
+      let rejectB!: (err: Error) => void;
+      let resolveC!: () => void;
+
+      const pA = new Promise<void>((resolve) => {
+        resolveA = resolve;
+      });
+      const pB = new Promise<void>((_resolve, reject) => {
+        rejectB = reject;
+      });
+      const pC = new Promise<void>((resolve) => {
+        resolveC = resolve;
+      });
+
+      bridge.waitUntilReady(pA);
+      bridge.waitUntilReady(pB);
+      expect(waitForToolsUntil).toHaveBeenCalledTimes(2);
+      expect(waitForToolsUntil).toHaveBeenNthCalledWith(1, pA);
+      expect(waitForToolsUntil).toHaveBeenNthCalledWith(2, pB);
+
+      let settled = false;
+      const readyPromise = window.__DOM2MCP__!.whenReady().then(() => {
+        settled = true;
+      });
+
+      // Chain another readiness promise while awaiting pA & pB
+      bridge.waitUntilReady(pC);
+      await Promise.resolve();
+      expect(settled).toBe(false);
+
+      resolveA();
+      rejectB(new Error("lazy route failed"));
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(settled).toBe(false);
+
+      resolveC();
+      await readyPromise;
+      expect(settled).toBe(true);
+
+      const mockPage: PlaywrightPageLike = {
+        evaluate: async <R, Arg = unknown>(
+          fn: ((arg: Arg) => R | Promise<R>) | (() => R | Promise<R>),
+          arg?: Arg
+        ): Promise<R> => (fn as (a?: Arg) => R | Promise<R>)(arg)
+      };
+
+      expect(await waitForPageReady(mockPage, 100)).toBe(true);
+
+      const neverSettles = new Promise<void>(() => undefined);
+      bridge.waitUntilReady(neverSettles);
+      expect(await waitForPageReady(mockPage, 20)).toBe(false);
+
+      bridge.destroy();
+    });
+
+    it("F2. scanDeclarativeTools discovers forms, derives JSON Schema, updates React controlled inputs, honors toolautosubmit & approvals, and cleans up", async () => {
+      const bridge = createAgentBridge({ exposeGlobal: false });
+      const submittedValues: Array<Record<string, unknown>> = [];
+
+      function ReactSearchForm() {
+        const [query, setQuery] = useState("");
+        return (
+          <form
+            toolname="catalog_search"
+            tooldescription="Search storefront catalog"
+            toolautosubmit=""
+            onSubmit={(e) => {
+              e.preventDefault();
+              submittedValues.push({ query });
+            }}
+          >
+            <input
+              name="query"
+              type="text"
+              required
+              minLength={2}
+              pattern="^[a-zA-Z0-9 ]+$"
+              toolparamdescription="Search keywords"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+            />
+            <input name="maxPrice" type="number" min={1} max={500} />
+            <input name="inStock" type="checkbox" />
+            <input name="tags" type="checkbox" value="wireless" />
+            <input name="tags" type="checkbox" value="rgb" />
+            <input name="sort" type="radio" value="price" />
+            <input name="sort" type="radio" value="rating" />
+            <select name="category">
+              <option value="keyboards">Keyboards</option>
+              <option value="mice">Mice</option>
+            </select>
+            <textarea name="notes" maxLength={100} />
+            <input name="csrf" type="hidden" defaultValue="ignored" />
+            <button type="submit">Go</button>
+          </form>
+        );
+      }
+
+      const container = document.createElement("div");
+      container.innerHTML = `
+        <form toolname="draft_note" tooldescription="Fill note without auto-submit">
+          <label for="note-body">Note Body</label>
+          <input id="note-body" name="body" required />
+          <button type="submit">Save</button>
+        </form>
+      `;
+      document.body.appendChild(container);
+      const draftSubmitSpy = vi.fn((e: Event) => e.preventDefault());
+      container.querySelector("form")!.addEventListener("submit", draftSubmitSpy);
+
+      render(<ReactSearchForm />);
+
+      const cleanupScan = scanDeclarativeTools({ bridge });
+      const searchTool = bridge.listTools().find((t) => t.name === "catalog_search");
+      expect(searchTool).toBeDefined();
+      expect(searchTool?.inputSchema.additionalProperties).toBe(false);
+      expect(searchTool?.inputSchema.required).toEqual(["query"]);
+      expect(searchTool?.inputSchema.properties?.query).toMatchObject({
+        type: "string",
+        description: "Search keywords",
+        minLength: 2,
+        pattern: "^[a-zA-Z0-9 ]+$"
+      });
+      expect(searchTool?.inputSchema.properties?.maxPrice).toMatchObject({
+        type: "number",
+        minimum: 1,
+        maximum: 500
+      });
+      expect(searchTool?.inputSchema.properties?.inStock).toEqual({ type: "boolean" });
+      expect(searchTool?.inputSchema.properties?.tags).toEqual({
+        type: "array",
+        items: { type: "string", enum: ["wireless", "rgb"] }
+      });
+      expect(searchTool?.inputSchema.properties?.sort).toEqual({
+        type: "string",
+        enum: ["price", "rating"]
+      });
+      expect(searchTool?.inputSchema.properties?.category).toEqual({
+        type: "string",
+        enum: ["keyboards", "mice"]
+      });
+      expect(searchTool?.inputSchema.properties?.csrf).toBeUndefined();
+
+      // Rejects invalid bounds before touching DOM
+      expect(
+        await bridge.callTool("catalog_search", { query: "kb", maxPrice: 999 })
+      ).toMatchObject({ ok: false, code: "VALIDATION_ERROR" });
+
+      // Updates React controlled input via native setter & submits with toolautosubmit
+      const okRes = await act(async () =>
+        bridge.callTool("catalog_search", {
+          query: "mechanical",
+          maxPrice: 200,
+          inStock: true,
+          tags: ["wireless"],
+          sort: "rating",
+          category: "keyboards",
+          notes: "quiet switches"
+        })
+      );
+      expect(okRes.ok).toBe(true);
+      expect(okRes.data).toMatchObject({ toolName: "catalog_search", submitted: true });
+      expect(submittedValues).toEqual([{ query: "mechanical" }]);
+
+      // Form without toolautosubmit populates fields without silently submitting
+      const draftRes = await bridge.callTool("draft_note", { body: "hello" });
+      expect(draftRes.ok).toBe(true);
+      expect(draftRes.data).toMatchObject({
+        toolName: "draft_note",
+        submitted: false,
+        reason: "toolautosubmit_not_set"
+      });
+      expect(draftSubmitSpy).not.toHaveBeenCalled();
+      expect((container.querySelector("#note-body") as HTMLInputElement).value).toBe("hello");
+
+      // Idempotent cleanup unregisters discovered forms
+      cleanupScan();
+      cleanupScan();
+      expect(bridge.listTools()).toHaveLength(0);
+
+      // Honors confirm: "always" approval guard
+      const guardedCleanup = scanDeclarativeTools({
+        root: container,
+        bridge,
+        confirm: "always"
+      });
+      const guardedCall = bridge.callTool("draft_note", { body: "guarded" });
+      await waitFor(() => expect(bridge.getPendingApprovals()).toHaveLength(1));
+      bridge.reject(bridge.getPendingApprovals()[0]!.id, "blocked");
+      expect(await guardedCall).toMatchObject({ ok: false, code: "APPROVAL_REJECTED" });
+      guardedCleanup();
+      container.remove();
+      bridge.destroy();
+    });
+
+    it("F3. exports vercel-ai schemas and createVercelAITools routes execution through validation, approval, sanitization, and audit log", async () => {
+      const bridge = createAgentBridge({ exposeGlobal: false });
+      bridge.registerTool({
+        name: "cart.add",
+        description: "Add SKU to cart",
+        inputSchema: {
+          type: "object",
+          required: ["sku"],
+          properties: { sku: { type: "string" } }
+        },
+        handler: ({ sku }: { sku: string }) => ({ sku, token: "secret_tok_999" })
+      });
+      bridge.registerTool({
+        name: "delete_order",
+        description: "Delete order",
+        destructive: true,
+        handler: () => "deleted"
+      });
+
+      const exported = bridge.exportTools("vercel-ai") satisfies VercelAiExportedTool[];
+      expect(exported.map((t) => t.name)).toEqual(["cart_add", "delete_order"]);
+      expect(exported[0]?.inputSchema).toMatchObject({ type: "object", required: ["sku"] });
+
+      const aiTools = createVercelAITools(bridge, { source: "bridge" });
+      expect(Object.keys(aiTools)).toEqual(["cart_add", "delete_order"]);
+
+      // Valid execution rewrites cart_add -> cart.add and sanitizes output
+      const result = await aiTools.cart_add!.execute({ sku: "kb_75" });
+      expect(result).toEqual({ sku: "kb_75", token: "[REDACTED]" });
+      expect(bridge.getAuditLog().at(-1)?.toolName).toBe("cart.add");
+
+      // Validation error throws when throwOnError is default true
+      await expect(aiTools.cart_add!.execute({})).rejects.toThrow(/VALIDATION_ERROR/);
+
+      // Destructive tool pauses for human approval
+      const delPromise = aiTools.delete_order!.execute({});
+      await waitFor(() => expect(bridge.getPendingApprovals()).toHaveLength(1));
+      bridge.approve(bridge.getPendingApprovals()[0]!.id);
+      expect(await delPromise).toBe("deleted");
+
+      // include + throwOnError: false returns raw AgentCallResult
+      const subset = createVercelAITools(bridge, {
+        include: ["cart.add"],
+        throwOnError: false
+      });
+      expect(Object.keys(subset)).toEqual(["cart_add"]);
+      expect(await subset.cart_add!.execute({})).toMatchObject({
+        ok: false,
+        code: "VALIDATION_ERROR"
+      });
+
+      // AbortSignal forwarding
+      const controller = new AbortController();
+      controller.abort();
+      await expect(
+        aiTools.cart_add!.execute({ sku: "x" }, { abortSignal: controller.signal })
+      ).rejects.toThrow(/ABORTED/);
+
+      bridge.destroy();
+    });
+
+    it("F4. exposes page contexts as sanitized MCP Resources (resources/list, resources/read, -32002)", async () => {
+      const bridge = createAgentBridge();
+      bridge.setContext("user/profile role", { name: "Ada", apiKey: "top_secret" }, "Active user");
+      bridge.setContext("cart", { items: 2, total: 99 }, "Cart summary");
+
+      const mockPage: PlaywrightPageLike = {
+        evaluate: async <R, Arg = unknown>(
+          fn: ((arg: Arg) => R | Promise<R>) | (() => R | Promise<R>),
+          arg?: Arg
+        ): Promise<R> => (fn as (a?: Arg) => R | Promise<R>)(arg)
+      };
+
+      const directList = await listPageResources(mockPage);
+      expect(directList).toEqual([
+        {
+          uri: "dom2mcp://context/user%2Fprofile%20role",
+          name: "user/profile role",
+          description: "Active user",
+          mimeType: "application/json"
+        },
+        {
+          uri: "dom2mcp://context/cart",
+          name: "cart",
+          description: "Cart summary",
+          mimeType: "application/json"
+        }
+      ]);
+
+      const directRead = await readPageResource(mockPage, "dom2mcp://context/user%2Fprofile%20role");
+      expect(directRead?.mimeType).toBe("application/json");
+      expect(JSON.parse(directRead!.text)).toEqual({ name: "Ada", apiKey: "[REDACTED]" });
+
+      const server = createDom2McpServer({ page: mockPage });
+      const listRes = await server.handleMessage({
+        jsonrpc: "2.0",
+        id: 20,
+        method: "resources/list"
+      });
+      expect((listRes?.result as { resources: Array<{ uri: string }> }).resources).toHaveLength(2);
+
+      const readRes = await server.handleMessage({
+        jsonrpc: "2.0",
+        id: 21,
+        method: "resources/read",
+        params: { uri: "dom2mcp://context/cart" }
+      });
+      const contents = (readRes?.result as { contents: Array<{ uri: string; mimeType: string; text: string }> }).contents;
+      expect(contents).toHaveLength(1);
+      expect(contents[0]?.mimeType).toBe("application/json");
+      expect(JSON.parse(contents[0]!.text)).toEqual({ items: 2, total: 99 });
+
+      const missingUri = await server.handleMessage({
+        jsonrpc: "2.0",
+        id: 22,
+        method: "resources/read",
+        params: {}
+      });
+      expect(missingUri?.error?.code).toBe(-32602);
+
+      const notFound = await server.handleMessage({
+        jsonrpc: "2.0",
+        id: 23,
+        method: "resources/read",
+        params: { uri: "dom2mcp://context/does-not-exist" }
+      });
+      expect(notFound?.error?.code).toBe(-32002);
+
+      const malformed = await server.handleMessage({
+        jsonrpc: "2.0",
+        id: 24,
+        method: "resources/read",
+        params: { uri: "dom2mcp://context/%E0%A4%A" }
+      });
+      expect(malformed?.error?.code).toBe(-32002);
+
+      bridge.destroy();
     });
   });
 });

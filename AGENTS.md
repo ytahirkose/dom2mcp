@@ -1,6 +1,6 @@
 # AGENTS.md — AI Coding Agent Integration Guide for `dom2mcp`
 
-This guide defines the mandatory safety and integration rules for AI coding agents integrating **`dom2mcp` v1.3.0** into React, TypeScript, Playwright, or vanilla web applications, or connecting to live pages via the `dom2mcp` MCP CLI bridge.
+This guide defines the mandatory safety and integration rules for AI coding agents integrating **`dom2mcp` v1.4.0** into React, TypeScript, Playwright, or vanilla web applications, or connecting to live pages via the `dom2mcp` MCP CLI bridge.
 
 ---
 
@@ -9,7 +9,7 @@ This guide defines the mandatory safety and integration rules for AI coding agen
 1. **NEVER expose raw DOM mutation or arbitrary `eval`-style tools.**
    - Expose narrow, intent-based business actions (`add_to_cart`, `filter_invoices`, `delete_project`) instead of generic `click_selector` or `run_js` tools.
 2. **NEVER enable `unsafeExposeDevtools: true` in production.**
-   - By default, `window.__DOM2MCP__` exposes ONLY the unprivileged agent facade (`version`, `listTools`, `callTool`, `getContext`, `detectWebMcpSupport`). Approval controls (`approve`, `reject`, `getPendingApprovals`, `getAuditLog`, `bridge`) remain strictly private to your React/app code unless `unsafeExposeDevtools: true` is explicitly set for local debugging.
+   - By default, `window.__DOM2MCP__` exposes ONLY the unprivileged agent facade (`version`, `listTools`, `callTool`, `getContext`, `listResources`, `readResource`, `whenReady`, `detectWebMcpSupport`). Approval controls (`approve`, `reject`, `getPendingApprovals`, `getAuditLog`, `bridge`) remain strictly private to your React/app code unless `unsafeExposeDevtools: true` is explicitly set for local debugging.
 3. **ALWAYS require human confirmation for destructive, financial, or security-sensitive actions.**
    - Set `destructive: true` (with default `confirm: "destructive"`) or `confirm: "always"` on any delete, payment, role-change, or external-send tool.
    - Always mount `<AgentGuard />` inside `<AgentProvider>` whenever `confirm: "destructive"` or `confirm: "always"` tools exist.
@@ -86,8 +86,17 @@ npx dom2mcp call http://localhost:3000 search_catalog '{"query":"keyboard"}'
 ```
 
 ```ts
-import { getPageTools, callPageTool } from "dom2mcp/playwright";
+import { getPageTools, callPageTool, listPageResources, readPageResource, waitForPageReady } from "dom2mcp/playwright";
 
+await waitForPageReady(page);
 const tools = await getPageTools(page);
 const result = await callPageTool(page, "search_catalog", { query: "keyboard" });
+const resources = await listPageResources(page);
+const cart = await readPageResource(page, "dom2mcp://context/cart");
 ```
+
+## Vercel AI SDK, Declarative Forms & Readiness Lifecycle
+
+- Use `scanDeclarativeTools({ bridge })` to auto-discover `<form toolname="..." tooldescription="...">` elements across non-Chrome browsers and frameworks (returns an idempotent cleanup function; skips existing imperative registrations by default).
+- Call `bridge.waitUntilReady(promise)` for async SPA route/data tool registration (forwarded to Chrome 150+ `modelContext.waitForToolsUntil?.(promise)`), and `await bridge.whenReady()` before invoking tools.
+- Use `createVercelAITools(bridge)` to pass registered tools straight to Vercel AI SDK `generateText` / `streamText` while keeping validation, `<AgentGuard />`, sanitization, and audit logging intact.

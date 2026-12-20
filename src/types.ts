@@ -393,6 +393,25 @@ export interface NativeModelContextTool {
 }
 
 /**
+ * Descriptor returned by `AgentBridge.listResources()` and MCP `resources/list`.
+ */
+export interface McpResourceDescriptor {
+  uri: string;
+  name: string;
+  description?: string;
+  mimeType: "application/json";
+}
+
+/**
+ * Resource payload returned by `AgentBridge.readResource(uri)` and MCP `resources/read`.
+ */
+export interface McpResourceContent {
+  uri: string;
+  mimeType: "application/json";
+  text: string;
+}
+
+/**
  * Browser `document.modelContext` / `navigator.modelContext` shape in Chrome WebMCP environments.
  */
 export interface NativeModelContext {
@@ -403,4 +422,9 @@ export interface NativeModelContext {
   unregisterTool?: (name: string) => void | Promise<void>;
   provideContext?: (context: { tools: NativeModelContextTool[] }) => void | Promise<void>;
   clearContext?: () => void | Promise<void>;
+  /**
+   * Chrome 150+ WebMCP readiness lifecycle hook notifying the browser when
+   * dynamically loaded tools (e.g. SPA routes or lazy data fetches) are ready.
+   */
+  waitForToolsUntil?: (promise: Promise<unknown>) => void | Promise<void>;
 }

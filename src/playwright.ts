@@ -2,6 +2,8 @@ import type {
   AgentCallOptions,
   AgentCallResult,
   AgentContextEntry,
+  McpResourceContent,
+  McpResourceDescriptor,
   RegisteredToolInfo,
   WebMcpSupportInfo
 } from "./types";
@@ -118,4 +120,125 @@ export async function detectPageWebMcpSupport(
     }
     return w.__DOM2MCP__.detectWebMcpSupport();
   });
+}
+
+/**
+ * Waits until `window.__DOM2MCP__.whenReady()` settles (bounded by optional `timeoutMs`).
+ * Returns `true` when readiness settled within the timeout (or if `whenReady` is absent
+ * on an older bridge), and `false` if the timeout elapsed first.
+ */
+export async function waitForPageReady(
+  page: PlaywrightPageLike,
+  timeoutMs = 5_000
+): Promise<boolean> {
+  return page.evaluate(async (limitMs) => {
+    const w = window as unknown as {
+      __DOM2MCP__?: {
+        whenReady?: () => Promise<void>;
+      };
+    };
+    if (!w.__DOM2MCP__ || typeof w.__DOM2MCP__.whenReady !== "function") {
+      return true;
+    }
+    if (limitMs <= 0 || !Number.isFinite(limitMs)) {
+      await w.__DOM2MCP__.whenReady();
+      return true;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        w.__DOM2MCP__.whenReady().then(() => true),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(false), limitMs);
+        })
+      ]);
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+    }
+  }, timeoutMs);
+}
+
+/**
+ * Lists active page context entries exposed as MCP Resources via `window.__DOM2MCP__.listResources()`.
+ * Falls back to deriving resource descriptors from `getContext()` on older bridges.
+ */
+export async function listPageResources(
+  page: PlaywrightPageLike
+): Promise<McpResourceDescriptor[]> {
+  return page.evaluate(() => {
+    const w = window as unknown as {
+      __DOM2MCP__?: {
+        listResources?: () => McpResourceDescriptor[];
+        getContext?: () => Record<string, AgentContextEntry>;
+      };
+    };
+    if (!w.__DOM2MCP__) {
+      return [];
+    }
+    if (typeof w.__DOM2MCP__.listResources === "function") {
+      return w.__DOM2MCP__.listResources();
+    }
+    if (typeof w.__DOM2MCP__.getContext === "function") {
+      const ctx = w.__DOM2MCP__.getContext();
+      return Object.keys(ctx).map((key) => {
+        const entry = ctx[key];
+        return {
+          uri: `dom2mcp://context/${encodeURIComponent(key)}`,
+          name: key,
+          ...(entry?.description !== undefined ? { description: entry.description } : {}),
+          mimeType: "application/json" as const
+        };
+      });
+    }
+    return [];
+  });
+}
+
+/**
+ * Reads a single sanitized page context MCP Resource by URI (`dom2mcp://context/<encoded-key>`).
+ * Returns `null` when the bridge is absent or the resource URI is unknown.
+ */
+export async function readPageResource(
+  page: PlaywrightPageLike,
+  uri: string
+): Promise<McpResourceContent | null> {
+  return page.evaluate((resourceUri) => {
+    const w = window as unknown as {
+      __DOM2MCP__?: {
+        readResource?: (u: string) => McpResourceContent | null;
+        getContext?: () => Record<string, AgentContextEntry>;
+      };
+    };
+    if (!w.__DOM2MCP__) {
+      return null;
+    }
+    if (typeof w.__DOM2MCP__.readResource === "function") {
+      return w.__DOM2MCP__.readResource(resourceUri);
+    }
+    if (
+      typeof w.__DOM2MCP__.getContext === "function" &&
+      resourceUri.startsWith("dom2mcp://context/")
+    ) {
+      const encoded = resourceUri.slice("dom2mcp://context/".length);
+      if (!encoded) return null;
+      let key: string;
+      try {
+        key = decodeURIComponent(encoded);
+      } catch {
+        return null;
+      }
+      const ctx = w.__DOM2MCP__.getContext();
+      if (!Object.prototype.hasOwnProperty.call(ctx, key)) return null;
+      const entry = ctx[key];
+      const text = JSON.stringify(entry?.value === undefined ? null : entry.value, null, 2);
+      return {
+        uri: `dom2mcp://context/${encodeURIComponent(key)}`,
+        mimeType: "application/json" as const,
+        text
+      };
+    }
+    return null;
+  }, uri);
 }

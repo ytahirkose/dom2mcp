@@ -1,9 +1,13 @@
 import {
+  createProviderToolNameMap,
   exportToolsForProvider,
   type AnthropicExportedTool,
+  type CreateVercelAIToolsOptions,
   type McpExportedTool,
   type OpenAiExportedTool,
-  type ToolExportFormat
+  type ToolExportFormat,
+  type VercelAiExecutableTool,
+  type VercelAiExportedTool
 } from "./export";
 import { sanitizeAgentOutput } from "./sanitize";
 import { toJsonSchema, validateArgs } from "./schema";
@@ -22,6 +26,8 @@ import type {
   AuditLogFilter,
   ConfirmPolicy,
   FormToolAttributes,
+  McpResourceContent,
+  McpResourceDescriptor,
   NativeModelContext,
   NativeModelContextClient,
   NativeModelContextTool,
@@ -34,9 +40,27 @@ import type {
 declare const __DOM2MCP_VERSION__: string | undefined;
 
 const DOM2MCP_VERSION =
-  typeof __DOM2MCP_VERSION__ !== "undefined" ? __DOM2MCP_VERSION__ : "1.3.0";
+  typeof __DOM2MCP_VERSION__ !== "undefined" ? __DOM2MCP_VERSION__ : "1.4.0";
 
 const TOOL_NAME_RE = /^[a-zA-Z0-9._-]{1,128}$/;
+const CONTEXT_RESOURCE_PREFIX = "dom2mcp://context/";
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
+function setOwnProperty(target: Record<string, unknown>, key: string, value: unknown): void {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true
+  });
+}
+
+function clampTimeoutMs(timeoutMs: number | undefined): number | undefined {
+  if (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    return undefined;
+  }
+  return Math.min(timeoutMs, MAX_TIMEOUT_MS);
+}
 
 interface InternalToolEntry {
   token: symbol;
@@ -72,6 +96,9 @@ export interface Dom2McpWindowGlobal {
     options?: AgentCallOptions
   ) => Promise<AgentCallResult<T>>;
   getContext: () => Record<string, AgentContextEntry>;
+  listResources: () => McpResourceDescriptor[];
+  readResource: (uri: string) => McpResourceContent | null;
+  whenReady: () => Promise<void>;
   detectWebMcpSupport: () => WebMcpSupportInfo;
   getPendingApprovals?: () => PendingApproval[];
   approve?: (id: string) => boolean;
@@ -223,6 +250,7 @@ export class AgentBridge {
   private readonly toolStartListeners = new Set<(toolName: string) => void>();
   private readonly nativeAbortControllers = new Map<string, AbortController>();
   private readonly nativeRegisteredTools = new Set<string>();
+  private readonly pendingReadyPromises = new Set<Promise<unknown>>();
   private auditLog: AgentAuditEntry[] = [];
   private snapshot: AgentBridgeSnapshot;
   private globalBinding: Dom2McpWindowGlobal | null = null;
@@ -327,7 +355,10 @@ export class AgentBridge {
       version: DOM2MCP_VERSION,
       listTools: () => this.listTools(),
       callTool: (name, args, opts) => this.callTool(name, args, opts),
-      getContext: () => this.getContext(),
+      getContext: () => this.getSanitizedContext(),
+      listResources: () => this.listResources(),
+      readResource: (uri) => this.readResource(uri),
+      whenReady: () => this.whenReady(),
       detectWebMcpSupport: () => detectWebMcpSupport()
     };
 
@@ -410,7 +441,7 @@ export class AgentBridge {
   private buildSnapshot(): AgentBridgeSnapshot {
     const contextObj: Record<string, AgentContextEntry> = {};
     for (const [key, entry] of this.contexts.entries()) {
-      contextObj[key] = entry;
+      setOwnProperty(contextObj, key, entry);
     }
 
     return {
@@ -686,17 +717,57 @@ export class AgentBridge {
   }
 
   /**
-   * Exports all currently registered tools in MCP, OpenAI, or Anthropic schema format.
+   * Chrome 150+ WebMCP readiness lifecycle hook. Registers a pending readiness
+   * promise so agents waiting via `whenReady()` pause until all async route/data
+   * tools finish registering. Forwards to `modelContext.waitForToolsUntil?.(promise)`
+   * when supported. Rejected promises are safely absorbed so `whenReady()` never hangs.
+   */
+  waitUntilReady(promise: Promise<unknown>): void {
+    const tracked = Promise.resolve(promise);
+    this.pendingReadyPromises.add(tracked);
+    const settle = (): void => {
+      this.pendingReadyPromises.delete(tracked);
+    };
+    tracked.then(settle, settle);
+
+    const { mc } = getNativeModelContextInfo();
+    if (mc && typeof mc.waitForToolsUntil === "function") {
+      safeCallNative(() => mc.waitForToolsUntil?.(promise));
+    }
+  }
+
+  /**
+   * Resolves once all currently registered `waitUntilReady()` promises settle
+   * (including rejections, and including promises added while awaiting earlier ones).
+   */
+  async whenReady(): Promise<void> {
+    while (this.pendingReadyPromises.size > 0) {
+      const batch = Array.from(this.pendingReadyPromises);
+      await Promise.allSettled(batch);
+    }
+  }
+
+  /**
+   * Exports all currently registered tools in MCP, OpenAI, Anthropic, or Vercel AI SDK format.
    */
   exportTools(format: "mcp"): McpExportedTool[];
   exportTools(format: "openai"): OpenAiExportedTool[];
   exportTools(format: "anthropic"): AnthropicExportedTool[];
+  exportTools(format: "vercel-ai"): VercelAiExportedTool[];
   exportTools(
     format: ToolExportFormat
-  ): McpExportedTool[] | OpenAiExportedTool[] | AnthropicExportedTool[];
+  ):
+    | McpExportedTool[]
+    | OpenAiExportedTool[]
+    | AnthropicExportedTool[]
+    | VercelAiExportedTool[];
   exportTools(
     format: ToolExportFormat
-  ): McpExportedTool[] | OpenAiExportedTool[] | AnthropicExportedTool[] {
+  ):
+    | McpExportedTool[]
+    | OpenAiExportedTool[]
+    | AnthropicExportedTool[]
+    | VercelAiExportedTool[] {
     return exportToolsForProvider(this.listTools(), format);
   }
 
@@ -829,15 +900,19 @@ export class AgentBridge {
     let approvedBy: "auto" | "human" = "auto";
     if (needsConfirm) {
       try {
-        const runApproval = (): Promise<boolean> =>
-          this.requestHumanApproval(entry.info, validatedArgs, callOpts.signal);
+        let approvalCallbackApproved = false;
+        const runApproval = async (): Promise<boolean> => {
+          const res = await this.requestHumanApproval(entry.info, validatedArgs, callOpts.signal);
+          approvalCallbackApproved = res === true;
+          return res;
+        };
 
         const approved =
           callOpts.client && typeof callOpts.client.requestUserInteraction === "function"
             ? await callOpts.client.requestUserInteraction(runApproval)
             : await runApproval();
 
-        if (approved === false) {
+        if (approved !== true || !approvalCallbackApproved) {
           throw new BridgeControlError("APPROVAL_REJECTED", "rejected", "Rejected by user");
         }
         approvedBy = "human";
@@ -926,8 +1001,8 @@ export class AgentBridge {
 
     const id = nextId("apr");
     const createdAt = Date.now();
-    const timeoutMs = this.options.approvalTimeoutMs;
-    const expiresAt = timeoutMs > 0 ? createdAt + timeoutMs : undefined;
+    const timeoutMs = clampTimeoutMs(this.options.approvalTimeoutMs);
+    const expiresAt = timeoutMs !== undefined ? createdAt + timeoutMs : undefined;
 
     const approval: PendingApproval = {
       id,
@@ -966,7 +1041,7 @@ export class AgentBridge {
         }
       };
 
-      if (timeoutMs > 0) {
+      if (timeoutMs !== undefined) {
         timer = setTimeout(() => {
           this.pendingApprovals.delete(id);
           cleanup();
@@ -1015,7 +1090,8 @@ export class AgentBridge {
     const handlerSignal = controller?.signal ?? signal;
     const execution = Promise.resolve().then(() => run(handlerSignal));
 
-    if ((!timeoutMs || timeoutMs <= 0) && !signal) {
+    const effectiveTimeoutMs = clampTimeoutMs(timeoutMs);
+    if (effectiveTimeoutMs === undefined && !signal) {
       return execution;
     }
 
@@ -1046,7 +1122,7 @@ export class AgentBridge {
         signal.addEventListener("abort", onAbort, { once: true });
       }
 
-      if (timeoutMs && timeoutMs > 0) {
+      if (effectiveTimeoutMs !== undefined) {
         timer = setTimeout(() => {
           if (settled) return;
           settled = true;
@@ -1054,11 +1130,11 @@ export class AgentBridge {
           const error = new BridgeControlError(
             "EXECUTION_TIMEOUT",
             "timeout",
-            `Tool execution timed out after ${timeoutMs}ms`
+            `Tool execution timed out after ${effectiveTimeoutMs}ms`
           );
           controller?.abort(error);
           reject(error);
-        }, timeoutMs);
+        }, effectiveTimeoutMs);
       }
 
       execution.then(
@@ -1204,6 +1280,78 @@ export class AgentBridge {
     return this.snapshot.context;
   }
 
+  private getSanitizedContext(): Record<string, AgentContextEntry> {
+    const sanitizeOpts = resolveSanitizeOptions(undefined, this.options.sanitize);
+    if (!sanitizeOpts) {
+      return this.getContext();
+    }
+    const out: Record<string, AgentContextEntry> = {};
+    for (const [key, entry] of this.contexts.entries()) {
+      const sanitizedEntry: AgentContextEntry = {
+        key: entry.key,
+        value: sanitizeAgentOutput(entry.value, sanitizeOpts),
+        ...(entry.description !== undefined
+          ? { description: this.sanitizeErrorMessage(entry.description, sanitizeOpts) }
+          : {}),
+        updatedAt: entry.updatedAt
+      };
+      setOwnProperty(out, key, sanitizedEntry);
+    }
+    return out;
+  }
+
+  /**
+   * Lists active page context entries as standard MCP resource descriptors
+   * using `dom2mcp://context/<encoded-key>` URIs (`application/json`).
+   */
+  listResources(): McpResourceDescriptor[] {
+    const sanitizeOpts = resolveSanitizeOptions(undefined, this.options.sanitize);
+    return Array.from(this.contexts.values(), (entry) => ({
+      uri: `${CONTEXT_RESOURCE_PREFIX}${encodeURIComponent(entry.key)}`,
+      name: entry.key,
+      ...(entry.description !== undefined
+        ? { description: this.sanitizeErrorMessage(entry.description, sanitizeOpts) }
+        : {}),
+      mimeType: "application/json" as const
+    }));
+  }
+
+  /**
+   * Reads a single sanitized page context entry by MCP resource URI
+   * (`dom2mcp://context/<encoded-key>`). Returns `null` for unknown or invalid URIs.
+   */
+  readResource(uri: string): McpResourceContent | null {
+    if (typeof uri !== "string" || !uri.startsWith(CONTEXT_RESOURCE_PREFIX)) {
+      return null;
+    }
+    const encodedKey = uri.slice(CONTEXT_RESOURCE_PREFIX.length);
+    if (!encodedKey) {
+      return null;
+    }
+    let key: string;
+    try {
+      key = decodeURIComponent(encodedKey);
+    } catch {
+      return null;
+    }
+    const entry = this.contexts.get(key);
+    if (!entry) {
+      return null;
+    }
+    const safeValue = this.sanitizeForLog(entry.value);
+    let text: string;
+    try {
+      text = JSON.stringify(safeValue === undefined ? null : safeValue, null, 2);
+    } catch {
+      text = JSON.stringify(String(safeValue));
+    }
+    return {
+      uri: `${CONTEXT_RESOURCE_PREFIX}${encodeURIComponent(entry.key)}`,
+      mimeType: "application/json",
+      text
+    };
+  }
+
   private isContextToolRegistered(): boolean {
     const current = this.tools.get(this.options.contextToolName);
     return (
@@ -1238,11 +1386,14 @@ export class AgentBridge {
         handler: (args: { key?: string }) => {
           if (args && typeof args.key === "string" && args.key.length > 0) {
             const entry = this.contexts.get(args.key);
-            return entry ? { [args.key]: entry.value } : {};
+            if (!entry) return {};
+            const single: Record<string, unknown> = {};
+            setOwnProperty(single, args.key, entry.value);
+            return single;
           }
           const result: Record<string, unknown> = {};
           for (const [k, v] of this.contexts.entries()) {
-            result[k] = v.value;
+            setOwnProperty(result, k, v.value);
           }
           return result;
         }
@@ -1282,11 +1433,96 @@ export class AgentBridge {
     this.tools.clear();
     this.contexts.clear();
     this.callTimestamps.clear();
+    this.pendingReadyPromises.clear();
     this.toolResultListeners.clear();
     this.toolStartListeners.clear();
     this.contextToolToken = null;
     this.notify();
   }
+}
+
+function createCombinedSignal(
+  a: AbortSignal | undefined,
+  b: AbortSignal | undefined
+): { signal: AbortSignal | undefined; cleanup: () => void } {
+  const noop = () => undefined;
+  if (!a) return { signal: b, cleanup: noop };
+  if (!b) return { signal: a, cleanup: noop };
+  if (typeof AbortSignal !== "undefined" && typeof AbortSignal.any === "function") {
+    return { signal: AbortSignal.any([a, b]), cleanup: noop };
+  }
+  if (a.aborted) return { signal: a, cleanup: noop };
+  if (b.aborted) return { signal: b, cleanup: noop };
+  if (typeof AbortController === "undefined") return { signal: b, cleanup: noop };
+  const controller = new AbortController();
+  const onAbortA = (): void => controller.abort(a.reason);
+  const onAbortB = (): void => controller.abort(b.reason);
+  a.addEventListener("abort", onAbortA, { once: true });
+  b.addEventListener("abort", onAbortB, { once: true });
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      a.removeEventListener("abort", onAbortA);
+      b.removeEventListener("abort", onAbortB);
+    }
+  };
+}
+
+/**
+ * Adapts registered `AgentBridge` tools into a `{ [toolName]: { description, inputSchema, execute } }`
+ * record compatible with Vercel AI SDK `generateText` / `streamText`.
+ * Every invocation routes through `bridge.callTool()` for schema validation,
+ * human-in-the-loop approvals, rate limiting, output sanitization, and audit logging.
+ */
+export function createVercelAITools(
+  bridge: AgentBridge = getDefaultBridge(),
+  options: CreateVercelAIToolsOptions = {}
+): Record<string, VercelAiExecutableTool> {
+  const includeSet = options.include ? new Set(options.include) : null;
+  const excludeSet = options.exclude ? new Set(options.exclude) : null;
+  const rewriteNames = options.rewriteNames ?? true;
+  const throwOnError = options.throwOnError ?? true;
+  const source: AgentCallSource = options.source ?? "bridge";
+
+  const selected = bridge.listTools().filter((tool) => {
+    if (includeSet && !includeSet.has(tool.name)) return false;
+    if (excludeSet && excludeSet.has(tool.name)) return false;
+    return true;
+  });
+
+  const nameMap = rewriteNames
+    ? createProviderToolNameMap(selected.map((tool) => tool.name))
+    : null;
+
+  const out: Record<string, VercelAiExecutableTool> = {};
+  for (const tool of selected) {
+    const exportedName = nameMap ? (nameMap.get(tool.name) ?? tool.name) : tool.name;
+    const originalName = tool.name;
+    const entry: VercelAiExecutableTool = {
+      description: tool.description,
+      inputSchema: tool.inputSchema,
+      execute: async (args: unknown, execOptions?: { abortSignal?: AbortSignal }) => {
+        const combined = createCombinedSignal(options.signal, execOptions?.abortSignal);
+        try {
+          const result = await bridge.callTool(originalName, args ?? {}, {
+            source,
+            ...(combined.signal !== undefined ? { signal: combined.signal } : {}),
+            ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {})
+          });
+          if (!result.ok && throwOnError) {
+            const prefix = result.code ? `[${result.code}] ` : "";
+            throw new Error(`${prefix}${result.error ?? "Tool execution failed"}`);
+          }
+          return throwOnError ? result.data : result;
+        } finally {
+          combined.cleanup();
+        }
+      }
+    };
+    setOwnProperty(out as Record<string, unknown>, exportedName, entry);
+  }
+
+  return out;
 }
 
 /**

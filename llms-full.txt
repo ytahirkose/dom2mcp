@@ -1,4 +1,4 @@
-# dom2mcp v1.3.0 — Complete Reference
+# dom2mcp v1.4.0 — Complete Reference
 
 Zero-dependency TypeScript bridge connecting any React 18/19 or web application to Chrome WebMCP (`document.modelContext` / `navigator.modelContext` + declarative `<form toolname="..." tooldescription="...">`), a zero-dependency local stdio MCP CLI (`npx dom2mcp mcp <url>`), and non-Chrome browser AI agents (`window.__DOM2MCP__` + `dom2mcp/playwright`).
 
@@ -12,6 +12,8 @@ Zero-dependency TypeScript bridge connecting any React 18/19 or web application 
 - `dom2mcp`:
   - `AgentBridge`, `createAgentBridge(options?)`, `getDefaultBridge()`
   - `detectWebMcpSupport()`
+  - `scanDeclarativeTools(options?)`
+  - `createVercelAITools(bridge?, options?)`, `exportToolsForProvider(tools, format)`, `createProviderToolNameMap(names)`
   - `toJsonSchema(schema?)`, `validateArgs(schema, input)`
   - `sanitizeAgentOutput(value, options?)`
 - `dom2mcp/react` (`"use client"` + JSX attribute augmentations):
@@ -23,6 +25,8 @@ Zero-dependency TypeScript bridge connecting any React 18/19 or web application 
   - `getPageTools(page)`
   - `callPageTool(page, name, args?, options?)`
   - `getPageContext(page)`
+  - `listPageResources(page)`, `readPageResource(page, uri)`
+  - `waitForPageReady(page, timeoutMs?)`
   - `detectPageWebMcpSupport(page)`
 - CLI binary (`dom2mcp` -> `dist/cli.cjs`):
   - `dom2mcp mcp <url>`
@@ -58,6 +62,9 @@ By default (`unsafeExposeDevtools: false`), `window.__DOM2MCP__` exposes **only*
   listTools: () => RegisteredToolInfo[];
   callTool: <T>(name: string, args?: unknown, options?: AgentCallOptions) => Promise<AgentCallResult<T>>;
   getContext: () => Record<string, AgentContextEntry>;
+  listResources: () => McpResourceDescriptor[];
+  readResource: (uri: string) => McpResourceContent | null;
+  whenReady: () => Promise<void>;
   detectWebMcpSupport: () => WebMcpSupportInfo;
 }
 ```
@@ -93,7 +100,30 @@ If multiple `<AgentProvider>` or `AgentBridge` instances mount with `exposeGloba
 2. **Tool Name Validation**: Every registered tool name must match `/^[a-zA-Z0-9._-]{1,128}$/`.
 3. **Annotations & Metadata**: Supports `title`, `outputSchema`, `readOnlyHint`, `destructiveHint` (`destructive`), and `consequentialHint`.
 4. **Cancellation & Fallback**: Registers with `mc.registerTool(nativeTool, { signal })` using an `AbortController`, unregisters via `controller.abort()` + `mc.unregisterTool?.(name)`, wraps native calls in `Promise.resolve(...).catch(() => {})`, and falls back to `mc.provideContext({ tools })` / `mc.clearContext()` when `registerTool` is absent.
-5. **User Interaction Focus**: Calls `client?.requestUserInteraction?.(() => requestHumanApproval(...))` when native WebMCP executes a tool requiring human confirmation.
+5. **User Interaction Focus**: Calls `client?.requestUserInteraction?.(() => requestHumanApproval(...))` when native WebMCP executes a tool requiring human confirmation. Fails closed unless the callback executes and resolves strictly to `true`.
+6. **Chrome 150+ Readiness Lifecycle**: `bridge.waitUntilReady(promise)` forwards to `mc.waitForToolsUntil?.(promise)` and tracks concurrent readiness promises; `bridge.whenReady()` awaits all registered promises via `Promise.allSettled` (never hangs or rejects).
+
+### Declarative WebMCP HTML Form Auto-Discovery (`scanDeclarativeTools`)
+
+```ts
+const unregister = scanDeclarativeTools({
+  root: document,
+  bridge,
+  skipExisting: true, // default: avoid overwriting React useAgentAction tools
+  confirm: "destructive",
+  submitWithoutAutoSubmit: false, // default: honors toolautosubmit safely
+});
+```
+
+- Derives strict JSON Schemas (`additionalProperties: false`) from `<input>`, `<textarea>`, `<select>`, radio groups, checkbox groups, `required`, `min`/`max`, `minlength`/`maxlength`, `pattern`, `<label>`, `[toolparamtitle]`, and `[toolparamdescription]`.
+- Uses native prototype value/checked setters + `input`/`change` events so React controlled inputs update cleanly.
+- Dispatches `SubmitEvent` (with `agentInvoked`/`respondWith` support) when `toolautosubmit` is present; otherwise populates fields and focuses the submit button without silently submitting.
+
+### Vercel AI SDK Adapter & MCP Resources
+
+- `exportToolsForProvider(tools, "vercel-ai")` / `bridge.exportTools("vercel-ai")` returns `VercelAiExportedTool[]` (`{ name, description, inputSchema }`).
+- `createVercelAITools(bridge?, options?)` returns `{ [toolName]: { description, inputSchema, execute } }` routing every call through `bridge.callTool()` with `abortSignal` forwarding, validation, approval, sanitization, and audit logging.
+- `bridge.listResources()` / `bridge.readResource(uri)` expose sanitized page contexts at `dom2mcp://context/<encoded-key>` (`mimeType: "application/json"`), advertised via MCP `capabilities.resources: {}` and served by `resources/list` and `resources/read` (returning JSON-RPC `-32002` for unknown URIs).
 
 ---
 

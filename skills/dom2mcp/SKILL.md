@@ -3,16 +3,16 @@ name: dom2mcp
 description: Safely expose React and web app actions/forms to Chrome WebMCP (document.modelContext / navigator.modelContext) and non-Chrome browser AI agents with schema validation, Playwright helpers, and human approval guards.
 ---
 
-# `dom2mcp` Integration Skill (v1.3.0)
+# `dom2mcp` Integration Skill (v1.4.0)
 
 Use this skill when making a React, TypeScript, or vanilla web application controllable by browser AI agents or connecting an MCP client directly via `npx dom2mcp mcp <url>`.
 
 ## Step 1: Choose the Entrypoint
 
 - **React 18/19 app**: Import from `dom2mcp/react` (`AgentProvider`, `useAgentAction`, `useAgentContext`, `AgentGuard`, `AgentXRay`).
-- **Vanilla JS/TS or custom framework**: Import from `dom2mcp` (`createAgentBridge`, `getDefaultBridge`, `detectWebMcpSupport`).
-- **Playwright / Browser E2E Runners**: Import from `dom2mcp/playwright` (`getPageTools`, `callPageTool`, `getPageContext`).
-- **Terminal / Claude Code MCP Bridge**: Run `npx dom2mcp mcp <url>`, `npx dom2mcp list <url> [--json]`, or `npx dom2mcp call <url> <toolName> [argsJson]`.
+- **Vanilla JS/TS, declarative HTML forms, or Vercel AI SDK**: Import from `dom2mcp` (`createAgentBridge`, `getDefaultBridge`, `detectWebMcpSupport`, `scanDeclarativeTools`, `createVercelAITools`, `exportToolsForProvider`).
+- **Playwright / Browser E2E Runners**: Import from `dom2mcp/playwright` (`getPageTools`, `callPageTool`, `getPageContext`, `listPageResources`, `readPageResource`, `waitForPageReady`).
+- **Terminal / Claude Code MCP Bridge**: Run `npx dom2mcp mcp <url>` (supports tools + MCP `resources/list` & `resources/read`), `npx dom2mcp list <url> [--json]`, or `npx dom2mcp call <url> <toolName> [argsJson]`.
 
 ## Step 2: Wrap the Root with `<AgentProvider>` and `<AgentGuard />`
 
@@ -64,9 +64,15 @@ const { formProps, invoke, isRunning, lastError } = useAgentAction({
 
 ## Step 4: Expose Live Read-Only State with `useAgentContext`
 
-Use `useAgentContext(key, value, description)` for non-sensitive UI state (active filters, cart summary, current route) so agents can call `get_page_context` instead of scraping the DOM. Never put raw passwords, tokens, or secrets into `useAgentContext`.
+Use `useAgentContext(key, value, description)` for non-sensitive UI state (active filters, cart summary, current route) so agents can call `get_page_context` or read MCP resource `dom2mcp://context/<encoded-key>` instead of scraping the DOM. Never put raw passwords, tokens, or secrets into `useAgentContext`.
 
-## Step 5: Anti-Patterns to Avoid
+## Step 5: Declarative Forms, Readiness & Vercel AI SDK
+
+- Call `const cleanup = scanDeclarativeTools({ bridge })` to polyfill `<form toolname="..." tooldescription="...">` (`[toolparamdescription]`, `toolautosubmit`) across all browsers and frameworks.
+- Call `bridge.waitUntilReady(promise)` during async SPA tool registration (forwards to Chrome 150+ `modelContext.waitForToolsUntil?.(promise)`), and `await bridge.whenReady()` (or `waitForPageReady(page)`) before listing/calling tools.
+- Pass `createVercelAITools(bridge)` directly into Vercel AI SDK `generateText` / `streamText` so every execution stays protected by validation, `<AgentGuard />`, sanitization, and audit logging.
+
+## Step 6: Anti-Patterns to Avoid
 
 - Do NOT expose generic `click_element` or `execute_script` tools.
 - Do NOT enable `unsafeExposeDevtools: true` in production (`window.__DOM2MCP__` must remain an unprivileged facade).

@@ -157,7 +157,7 @@ export function AgentXRay({
   }, [bridge, pulseDurationMs]);
 
   const handleQuickInvoke = async (toolName: string): Promise<void> => {
-    const raw = argsByTool[toolName] ?? "{}";
+    const raw = Object.hasOwn(argsByTool, toolName) ? argsByTool[toolName]! : "{}";
     let parsed: unknown = {};
     try {
       parsed = raw.trim().length > 0 ? JSON.parse(raw) : {};
@@ -311,7 +311,9 @@ export function AgentXRay({
                       <input
                         type="text"
                         aria-label={`JSON arguments for ${tool.name}`}
-                        value={argsByTool[tool.name] ?? "{}"}
+                        value={
+                          Object.hasOwn(argsByTool, tool.name) ? argsByTool[tool.name] : "{}"
+                        }
                         onChange={(e) =>
                           setArgsByTool((prev) => ({
                             ...prev,

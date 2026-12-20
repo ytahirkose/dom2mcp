@@ -14,6 +14,12 @@ function safeSerializeValue(value: unknown): string {
         seen.add(val);
       }
       if (typeof val === "bigint") return val.toString();
+      if (val instanceof Map) {
+        return { __dom2mcp_type: "Map", entries: Array.from(val.entries()) };
+      }
+      if (val instanceof Set) {
+        return { __dom2mcp_type: "Set", values: Array.from(val.values()) };
+      }
       return val;
     });
   } catch {

@@ -8,6 +8,9 @@ import {
   callPageTool,
   getPageContext,
   getPageTools,
+  listPageResources,
+  readPageResource,
+  waitForPageReady,
   type PlaywrightPageLike,
 } from "./playwright";
 import type { RegisteredToolInfo } from "./types";
@@ -15,7 +18,7 @@ import type { RegisteredToolInfo } from "./types";
 declare const __DOM2MCP_VERSION__: string | undefined;
 
 export const DOM2MCP_VERSION: string =
-  typeof __DOM2MCP_VERSION__ !== "undefined" ? __DOM2MCP_VERSION__ : "1.3.0";
+  typeof __DOM2MCP_VERSION__ !== "undefined" ? __DOM2MCP_VERSION__ : "1.4.0";
 
 /** Supported MCP protocol versions, newest first. */
 const SUPPORTED_MCP_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -469,7 +472,26 @@ async function createCdpTarget(port: number): Promise<CdpTargetInfo> {
   if (!json.id || !json.webSocketDebuggerUrl) {
     throw new Error("CDP target response did not include webSocketDebuggerUrl.");
   }
-  return { id: json.id, webSocketDebuggerUrl: json.webSocketDebuggerUrl };
+  let parsedWs: URL;
+  try {
+    parsedWs = new URL(json.webSocketDebuggerUrl);
+  } catch {
+    throw new Error("CDP target returned an invalid webSocketDebuggerUrl.");
+  }
+  const isLoopback =
+    parsedWs.hostname === "127.0.0.1" ||
+    parsedWs.hostname === "localhost" ||
+    parsedWs.hostname === "[::1]";
+  if (
+    parsedWs.protocol !== "ws:" ||
+    !isLoopback ||
+    (parsedWs.port && Number(parsedWs.port) !== port)
+  ) {
+    throw new Error(
+      `CDP target returned unexpected WebSocket URL host: ${parsedWs.host}`,
+    );
+  }
+  return { id: json.id, webSocketDebuggerUrl: parsedWs.href };
 }
 
 class SimpleCdpClient {
@@ -481,8 +503,19 @@ class SimpleCdpClient {
   >();
   private readonly eventListeners = new Map<string, Set<(params: unknown) => void>>();
 
+  private rejectAllPending(message: string): void {
+    const err = new Error(message);
+    for (const [, entry] of this.pending) {
+      entry.reject(err);
+    }
+    this.pending.clear();
+  }
+
   private constructor(ws: WebSocket) {
     this.ws = ws;
+    ws.addEventListener("close", () => {
+      this.rejectAllPending("CDP connection closed");
+    });
     ws.addEventListener("message", (event) => {
       try {
         const msg = JSON.parse(String(event.data)) as {
@@ -541,6 +574,11 @@ class SimpleCdpClient {
       });
       ws.addEventListener("error", () => {
         clearTimeout(timer);
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
         reject(new Error("Failed connecting to Chrome DevTools WebSocket."));
       });
     });
@@ -569,7 +607,13 @@ class SimpleCdpClient {
         },
       });
 
-      this.ws.send(JSON.stringify({ id, method, params }));
+      try {
+        this.ws.send(JSON.stringify({ id, method, params }));
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
     });
   }
 
@@ -594,10 +638,7 @@ class SimpleCdpClient {
   }
 
   close(): void {
-    for (const [, entry] of this.pending) {
-      entry.reject(new Error("CDP connection closed"));
-    }
-    this.pending.clear();
+    this.rejectAllPending("CDP connection closed");
     try {
       this.ws.close();
     } catch {
@@ -614,13 +655,24 @@ async function waitForDom2McpBridge(
   const deadline = Date.now() + timeoutMs;
   do {
     try {
-      const ready = await page.evaluate(() => {
+      const found = await page.evaluate(() => {
         const w = window as unknown as { __DOM2MCP__?: { listTools?: unknown } };
         return Boolean(
           w.__DOM2MCP__ && typeof w.__DOM2MCP__.listTools === "function",
         );
       });
-      if (ready) return true;
+      if (found) {
+        const remainingMs = Math.max(0, deadline - Date.now());
+        if (remainingMs > 0) {
+          const settled = await waitForPageReady(page, remainingMs).catch(() => false);
+          if (!settled) {
+            process.stderr.write(
+              `[dom2mcp] Warning: window.__DOM2MCP__.whenReady() on ${url} did not settle within ${timeoutMs}ms.\n`,
+            );
+          }
+        }
+        return true;
+      }
     } catch {
       // Page may still be initializing
     }
@@ -746,9 +798,20 @@ async function connectViaNodeCdp(
   const cleanupProcess = async (): Promise<void> => {
     if (child.exitCode === null && child.signalCode === null) {
       // Wait (bounded) for the browser to exit so it is no longer writing into the profile
+      let didExit = false;
       const exited = new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, 3_000);
+        const timer = setTimeout(() => {
+          if (!didExit && child.exitCode === null && child.signalCode === null) {
+            try {
+              child.kill("SIGKILL");
+            } catch {
+              // ignore
+            }
+          }
+          resolve();
+        }, 3_000);
         child.once("exit", () => {
+          didExit = true;
           clearTimeout(timer);
           resolve();
         });
@@ -777,6 +840,9 @@ async function connectViaNodeCdp(
 
       child.stderr.on("data", (chunk: Buffer) => {
         stderrBuf += chunk.toString("utf8");
+        if (stderrBuf.length > 65_536) {
+          stderrBuf = stderrBuf.slice(-32_768);
+        }
         const match = stderrBuf.match(
           /DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\//,
         );
@@ -932,7 +998,10 @@ async function processMcpRequestWithPage(
 
   const id = request.id ?? null;
   const method = request.method;
-  const params = request.params ?? {};
+  const params =
+    request.params && typeof request.params === "object" && !Array.isArray(request.params)
+      ? request.params
+      : {};
 
   if (method === "initialize") {
     const requestedVersion =
@@ -950,6 +1019,7 @@ async function processMcpRequestWithPage(
         protocolVersion,
         capabilities: {
           tools: { listChanged: false },
+          resources: {},
         },
         serverInfo: {
           name: "dom2mcp",
@@ -961,6 +1031,74 @@ async function processMcpRequestWithPage(
 
   if (method === "ping") {
     return { jsonrpc: "2.0", id, result: {} };
+  }
+
+  if (method === "resources/list") {
+    try {
+      const page = await resolvePage();
+      const resources = await listPageResources(page);
+      return {
+        jsonrpc: "2.0",
+        id,
+        result: { resources },
+      };
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      return {
+        jsonrpc: "2.0",
+        id,
+        error: {
+          code: -32603,
+          message: `Failed listing page resources: ${msg}`,
+        },
+      };
+    }
+  }
+
+  if (method === "resources/read") {
+    const uri = typeof params.uri === "string" ? params.uri : "";
+    if (!uri) {
+      return {
+        jsonrpc: "2.0",
+        id,
+        error: {
+          code: -32602,
+          message: "Missing required parameter: uri",
+        },
+      };
+    }
+    try {
+      const page = await resolvePage();
+      const content = await readPageResource(page, uri);
+      if (!content) {
+        return {
+          jsonrpc: "2.0",
+          id,
+          error: {
+            code: -32002,
+            message: `Resource not found: ${uri}`,
+            data: { uri },
+          },
+        };
+      }
+      return {
+        jsonrpc: "2.0",
+        id,
+        result: {
+          contents: [content],
+        },
+      };
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      return {
+        jsonrpc: "2.0",
+        id,
+        error: {
+          code: -32603,
+          message: `Failed reading page resource: ${msg}`,
+        },
+      };
+    }
   }
 
   if (method === "tools/list") {
@@ -1004,7 +1142,9 @@ async function processMcpRequestWithPage(
     }
 
     const args =
-      params.arguments && typeof params.arguments === "object"
+      params.arguments &&
+      typeof params.arguments === "object" &&
+      !Array.isArray(params.arguments)
         ? (params.arguments as Record<string, unknown>)
         : {};
 
@@ -1162,9 +1302,9 @@ export function createDom2McpServer(
       const line = rawLine.trim();
       if (!line) return;
 
-      let msg: JsonRpcRequest;
+      let parsed: unknown;
       try {
-        msg = JSON.parse(line) as JsonRpcRequest;
+        parsed = JSON.parse(line);
       } catch {
         const errRes: JsonRpcResponse = {
           jsonrpc: "2.0",
@@ -1175,10 +1315,43 @@ export function createDom2McpServer(
         return;
       }
 
-      const response = await handleMessage(msg);
+      if (
+        !parsed ||
+        typeof parsed !== "object" ||
+        Array.isArray(parsed) ||
+        typeof (parsed as { method?: unknown }).method !== "string"
+      ) {
+        const errId =
+          parsed && typeof parsed === "object" && !Array.isArray(parsed)
+            ? ((parsed as { id?: string | number | null }).id ?? null)
+            : null;
+        const errRes: JsonRpcResponse = {
+          jsonrpc: "2.0",
+          id: typeof errId === "string" || typeof errId === "number" ? errId : null,
+          error: { code: -32600, message: "Invalid Request" },
+        };
+        outputStream.write(`${JSON.stringify(errRes)}\n`);
+        return;
+      }
+
+      const response = await handleMessage(parsed as JsonRpcRequest);
       if (response) {
         outputStream.write(`${JSON.stringify(response)}\n`);
       }
+    };
+
+    const enqueueLine = (line: string) => {
+      chain = chain
+        .then(() => processLine(line))
+        .catch((error) => {
+          const msg = error instanceof Error ? error.message : String(error);
+          const errRes: JsonRpcResponse = {
+            jsonrpc: "2.0",
+            id: null,
+            error: { code: -32603, message: `Internal error: ${msg}` },
+          };
+          outputStream.write(`${JSON.stringify(errRes)}\n`);
+        });
     };
 
     inputStream.setEncoding?.("utf8");
@@ -1188,7 +1361,7 @@ export function createDom2McpServer(
       while (newlineIndex !== -1) {
         const line = buffer.slice(0, newlineIndex);
         buffer = buffer.slice(newlineIndex + 1);
-        chain = chain.then(() => processLine(line));
+        enqueueLine(line);
         newlineIndex = buffer.indexOf("\n");
       }
     });
@@ -1197,9 +1370,9 @@ export function createDom2McpServer(
       if (buffer.trim()) {
         const remaining = buffer;
         buffer = "";
-        chain = chain.then(() => processLine(remaining));
+        enqueueLine(remaining);
       }
-      chain = chain.then(() => close());
+      chain = chain.then(() => close().catch(() => undefined));
     });
   };
 

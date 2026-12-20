@@ -43,11 +43,52 @@ export function App() {
 ## Highlights
 
 - **Local Stdio MCP Bridge CLI (`npx dom2mcp`)**: Connect Claude Code / Cursor / Codex via `dom2mcp mcp <url>` (Playwright or zero-dep Chrome/Edge CDP), inspect tools with `dom2mcp list <url>`, or invoke tools via `dom2mcp call <url> <toolName>`.
-- **Chrome WebMCP 2026 + Universal Fallback**: Registers on `document.modelContext` / `navigator.modelContext` (`AbortController`, `provideContext`, `client.requestUserInteraction`) and `window.__DOM2MCP__`.
-- **Privilege-Isolated Facade**: `window.__DOM2MCP__` exposes only `{ version, listTools, callTool, getContext, detectWebMcpSupport }` — `approve`/`reject`/audit logs stay private.
+- **Chrome WebMCP 2026 + `waitForToolsUntil()` + Universal Fallback**: Registers on `document.modelContext` / `navigator.modelContext` (`AbortController`, `provideContext`, `waitForToolsUntil`, `client.requestUserInteraction`) and `window.__DOM2MCP__` (with `whenReady()`).
+- **Declarative HTML Form Auto-Discovery (`scanDeclarativeTools`)**: Discovers `<form toolname="..." tooldescription="...">` (`[toolparamdescription]`, `toolautosubmit`, `input`/`textarea`/`select`, checkbox/radio groups), derives strict JSON Schemas, populates React controlled inputs via native setters, and honors `toolautosubmit` / approval guards across all browsers.
+- **Privilege-Isolated Facade**: `window.__DOM2MCP__` exposes only `{ version, listTools, callTool, getContext, listResources, readResource, whenReady, detectWebMcpSupport }` — `approve`/`reject`/audit logs stay private, and context/resource outputs are sanitized.
 - **Universal Schema & Forms**: Validates Standard JSON Schema v1, Zod v3/v4, and JSON Schema; `<form {...formProps}>` handles `preventDefault()`, `FormData`, and WebMCP `event.agentInvoked`.
-- **HITL Guard & Sanitizer**: Portaled `<AgentGuard />` focus-trapped confirmation modal, `<AgentXRay />` inspector, and `sanitizeAgentOutput` redacting JWT/`Bearer`/`sk-`/Stripe/Slack/Google API keys and URL basic-auth credentials, plus best-effort removal of active HTML (`<script>`, `<iframe>`, `<object>`, `<embed>`, `<link>`, `<meta>`, `on*=` handlers, `javascript:` URLs).
-- **Multi-Provider Exports, Batch Execution & Filtered Audit Logs**: Export registered tools via `bridge.exportTools('mcp' | 'openai' | 'anthropic')` or `exportToolsForProvider()`, run sequential/parallel batches with `bridge.callToolsBatch()`, and query logs with `bridge.getAuditLog(filter)`.
+- **HITL Guard & Sanitizer**: Portaled `<AgentGuard />` focus-trapped confirmation modal, `<AgentXRay />` inspector, and `sanitizeAgentOutput` redacting JWT/`Bearer`/`sk-`/Stripe/Slack/Google API keys and URL basic-auth credentials (including DB/socket schemes), plus best-effort removal of active HTML (`<script>`, `<iframe>`, `<object>`, `<embed>`, `<link>`, `<meta>`, `on*=` handlers including slash-separated `<svg/onload=...>`, `javascript:`/`&#106;avascript:`/`vbscript:`/`data:text/html` URLs).
+- **Vercel AI SDK, MCP Resources & Multi-Provider Exports**: Export tools via `bridge.exportTools('mcp' | 'openai' | 'anthropic' | 'vercel-ai')`, bind directly to Vercel AI SDK with `createVercelAITools()`, expose page context as MCP Resources (`resources/list`, `resources/read`), run batches with `bridge.callToolsBatch()`, and query logs with `bridge.getAuditLog(filter)`.
+
+---
+
+## Comparison
+
+| Capability | `dom2mcp` v1.4 | Raw `document.modelContext` | `@playwright/mcp` |
+| --- | --- | --- | --- |
+| Works outside Chrome 150+ WebMCP | Yes (`window.__DOM2MCP__` + `scanDeclarativeTools`) | No (Chrome-only) | Yes (Playwright browser) |
+| Semantic app tools & schemas (no DOM scraping) | Yes (Zod v3/v4, Standard Schema, JSON Schema) | Manual JSON Schema only | Accessibility tree / CSS selectors |
+| Chrome 150+ `waitForToolsUntil()` + `whenReady()` | Yes (with safe settlement & fallback) | Native only | Manual waits |
+| Declarative `<form toolname>` polyfill | Yes (`scanDeclarativeTools`, React setter safe) | Native Chrome only | N/A |
+| Human approval UI (`<AgentGuard />`) & sanitizer | Built-in | Not included | Not included |
+| Vercel AI SDK / OpenAI / Anthropic / MCP Resources | Built-in (`createVercelAITools`, `resources/*`) | Manual adapters | MCP server only |
+| Runtime dependencies | `0` | `0` (browser API) | Node + Playwright |
+
+---
+
+## Vercel AI SDK & Declarative Form Recipes
+
+```ts
+import { generateText } from "ai";
+import { createAgentBridge, createVercelAITools, scanDeclarativeTools } from "dom2mcp";
+
+const bridge = createAgentBridge();
+// Auto-discover plain HTML / non-Chrome declarative WebMCP forms:
+const stopScanning = scanDeclarativeTools({ bridge });
+
+// Wait for async SPA route tools before running an agent:
+bridge.waitUntilReady(loadRouteTools());
+await bridge.whenReady();
+
+// Hand registered tools straight to Vercel AI SDK (routed through validation, guard & audit log):
+const { text } = await generateText({
+  model,
+  tools: createVercelAITools(bridge),
+  prompt: "Search for tactile keyboards under $160",
+});
+
+stopScanning();
+```
 
 ---
 
@@ -57,9 +98,9 @@ export function App() {
 | --- | --- | --- |
 | `<AgentProvider>`, `useAgentAction`, `useAgentContext` | `dom2mcp/react` | Register tools, forms (`toolname`/`tooldescription`), and live page context |
 | `<AgentGuard />`, `<AgentXRay />` | `dom2mcp/react` | Accessible HITL approval dialog and live audit log / target-pulse HUD |
-| `createAgentBridge`, `detectWebMcpSupport`, `sanitizeAgentOutput`, `exportToolsForProvider` | `dom2mcp` | Framework-agnostic WebMCP + fallback bridge, multi-provider schema export, and secret redactor / best-effort HTML scrubber |
-| `getPageTools`, `callPageTool`, `getPageContext` | `dom2mcp/playwright` | Zero-selector Playwright test & browser automation helpers |
-| `dom2mcp mcp <url>` / `list` / `call` | CLI binary | Zero-dep stdio JSON-RPC 2.0 MCP bridge over Playwright or Chrome CDP |
+| `createAgentBridge`, `detectWebMcpSupport`, `scanDeclarativeTools`, `createVercelAITools`, `sanitizeAgentOutput`, `exportToolsForProvider` | `dom2mcp` | Framework-agnostic WebMCP + fallback bridge, declarative form scanner, Vercel AI SDK adapter, multi-provider schema export, and secret redactor / best-effort HTML scrubber |
+| `getPageTools`, `callPageTool`, `getPageContext`, `listPageResources`, `readPageResource`, `waitForPageReady` | `dom2mcp/playwright` | Zero-selector Playwright test & browser automation helpers |
+| `dom2mcp mcp <url>` / `list` / `call` | CLI binary | Zero-dep stdio JSON-RPC 2.0 MCP bridge (tools + `resources/list` + `resources/read`) over Playwright or Chrome CDP |
 
 ---
 

@@ -51,16 +51,29 @@ const HTML_COMMENT_RE = /<!--[\s\S]*?-->/g;
 const DANGEROUS_TAG_BLOCK_RE =
   /<(script|style|noscript|template|iframe|frame|frameset|object|embed|applet)\b[^>]*>[\s\S]*?<\/\1\s*>|<\/?(script|style|noscript|template|iframe|frame|frameset|object|embed|applet|link|meta|base)\b[^>]*>/gi;
 
-// Matches any remaining start tag so its attributes can be scrubbed.
-const START_TAG_RE = /<([a-zA-Z][a-zA-Z0-9:-]*)(\s[^<>]*?)?(\/?)>/g;
-// Inline event handler attributes (onclick, onerror, onload, ...).
-const EVENT_HANDLER_ATTR_RE = /\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi;
-// URL-bearing attributes, used to neutralize javascript:/vbscript:/data:text/html URLs.
-const URL_ATTR_RE =
-  /(\s(?:href|src|action|formaction|xlink:href|data|poster|background|srcdoc)\s*=\s*)("[^"]*"|'[^']*'|[^\s>]+)/gi;
-// Markdown links/images whose target uses a script-capable scheme.
-const MARKDOWN_SCRIPT_LINK_RE = /(\]\(\s*)(?:javascript\s*:|vbscript\s*:|data\s*:\s*text\/html)[^)\s]*/gi;
-const SCRIPT_URL_SCHEME_RE = /^(?:javascript:|vbscript:|data:text\/html)/i;
+// Matches any remaining start tag so its attributes can be scrubbed (including slash-separated `<svg/onload=...>` and quoted `<`/`>` inside attribute values).
+const START_TAG_RE = /<([a-zA-Z][a-zA-Z0-9:-]*)((?:[\s/](?:"[^"]*"|'[^']*'|[^<>"'])*)?)(\/?)>/g;
+const EVENT_HANDLER_NAME_RE = /^on[a-z0-9_-]*$/i;
+const URL_ATTR_NAMES = new Set([
+  "href",
+  "src",
+  "action",
+  "formaction",
+  "xlink:href",
+  "data",
+  "poster",
+  "background",
+  "srcdoc"
+]);
+// Markdown links/images whose target uses a script-capable scheme (including angle-bracketed URLs).
+const MARKDOWN_SCRIPT_SCHEME =
+  "(?:javascript\\s*:|vbscript\\s*:|data\\s*:\\s*(?:text\\/html|image\\/svg\\+xml|application\\/xhtml\\+xml))";
+const MARKDOWN_SCRIPT_LINK_RE = new RegExp(
+  `(\\]\\(\\s*)(?:<\\s*${MARKDOWN_SCRIPT_SCHEME}[^>]*>|${MARKDOWN_SCRIPT_SCHEME}[^)\\s]*)`,
+  "gi"
+);
+const SCRIPT_URL_SCHEME_RE =
+  /^(?:javascript:|vbscript:|data:(?:text\/html|image\/svg\+xml|application\/xhtml\+xml))/i;
 const UNSAFE_URL_PLACEHOLDER = "#blocked";
 
 // Matches zero-width characters, bidirectional overrides, formatting chars, BOM, and Unicode tag smuggling blocks.
@@ -79,7 +92,8 @@ const AWS_ACCESS_KEY_RE = /\bAKIA[0-9A-Z]{12,}\b/g;
 const STRIPE_KEY_RE = /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b/g;
 const SLACK_TOKEN_RE = /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g;
 const GOOGLE_API_KEY_RE = /\bAIza[0-9A-Za-z_-]{35}\b/g;
-const URL_BASIC_AUTH_RE = /\b(https?:\/\/)([^:@/\s]+):([^@/\s]+)@/gi;
+const URL_BASIC_AUTH_RE =
+  /\b((?:https?|wss?|ftps?|postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis):\/\/)([^:@/\s]*):([^@/\s]+)@/gi;
 
 interface SanitizeStringOptions {
   maxOutputChars: number;
@@ -149,27 +163,124 @@ function redactStringSecrets(text: string, placeholder: string): string {
     .replace(AWS_ACCESS_KEY_RE, placeholder);
 }
 
+function decodeNumericEntitiesForCheck(text: string): string {
+  return text
+    .replace(/&#x([0-9a-f]+);?/gi, (_m, hex: string) => {
+      const code = Number.parseInt(hex, 16);
+      return Number.isFinite(code) && code >= 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : "";
+    })
+    .replace(/&#(\d+);?/g, (_m, dec: string) => {
+      const code = Number.parseInt(dec, 10);
+      return Number.isFinite(code) && code >= 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : "";
+    });
+}
+
 function isScriptUrl(rawValue: string): boolean {
   const unquoted = rawValue.replace(/^["']|["']$/g, "");
+  const decoded = decodeNumericEntitiesForCheck(unquoted);
   // Browsers ignore ASCII whitespace / control chars inside the scheme.
   // eslint-disable-next-line no-control-regex
-  const compact = unquoted.replace(/[\u0000-\u0020]+/g, "");
+  const compact = decoded.replace(/[\u0000-\u0020]+/g, "");
   return SCRIPT_URL_SCHEME_RE.test(compact);
 }
 
 function scrubTagAttributes(text: string): string {
-  return text.replace(START_TAG_RE, (match, tagName: string, attrs: string | undefined, selfClose: string) => {
-    if (!attrs) return match;
-    let cleaned = attrs;
-    let previous: string;
-    do {
-      previous = cleaned;
-      cleaned = cleaned.replace(EVENT_HANDLER_ATTR_RE, "");
-    } while (cleaned !== previous);
-    cleaned = cleaned.replace(URL_ATTR_RE, (attrMatch, prefix: string, value: string) =>
-      isScriptUrl(value) ? `${prefix}"${UNSAFE_URL_PLACEHOLDER}"` : attrMatch
-    );
-    return `<${tagName}${cleaned}${selfClose}>`;
+  return text.replace(
+    START_TAG_RE,
+    (match, tagName: string, attrs: string | undefined, selfClose: string) => {
+      if (!attrs) return match;
+      let cleaned = "";
+      let i = 0;
+      const len = attrs.length;
+
+      while (i < len) {
+        const sepStart = i;
+        while (i < len && /[\s/]/.test(attrs[i]!)) {
+          i += 1;
+        }
+        const sep = attrs.slice(sepStart, i);
+        if (i >= len) {
+          cleaned += sep;
+          break;
+        }
+
+        const nameStart = i;
+        while (i < len && !/[\s=/>]/.test(attrs[i]!)) {
+          i += 1;
+        }
+        const attrName = attrs.slice(nameStart, i);
+        if (!attrName) {
+          cleaned += sep + attrs[i]!;
+          i += 1;
+          continue;
+        }
+
+        const wsAfterNameStart = i;
+        while (i < len && /\s/.test(attrs[i]!)) {
+          i += 1;
+        }
+        const wsAfterName = attrs.slice(wsAfterNameStart, i);
+
+        let eqAndValue = "";
+        let rawValue: string | undefined;
+        if (i < len && attrs[i] === "=") {
+          const eqStart = i;
+          i += 1;
+          while (i < len && /\s/.test(attrs[i]!)) {
+            i += 1;
+          }
+          const eqPrefix = attrs.slice(eqStart, i);
+          if (i < len && (attrs[i] === '"' || attrs[i] === "'")) {
+            const quote = attrs[i]!;
+            const valStart = i;
+            i += 1;
+            while (i < len && attrs[i] !== quote) {
+              i += 1;
+            }
+            if (i < len) {
+              i += 1;
+            }
+            rawValue = attrs.slice(valStart, i);
+          } else {
+            const valStart = i;
+            while (i < len && !/\s/.test(attrs[i]!)) {
+              i += 1;
+            }
+            rawValue = attrs.slice(valStart, i);
+          }
+          eqAndValue = eqPrefix + rawValue;
+        }
+
+        if (EVENT_HANDLER_NAME_RE.test(attrName)) {
+          continue;
+        }
+
+        if (
+          rawValue !== undefined &&
+          URL_ATTR_NAMES.has(attrName.toLowerCase()) &&
+          isScriptUrl(rawValue)
+        ) {
+          cleaned += `${sep}${attrName}${wsAfterName}="${UNSAFE_URL_PLACEHOLDER}"`;
+        } else {
+          cleaned += `${sep}${attrName}${wsAfterName}${eqAndValue}`;
+        }
+      }
+
+      return `<${tagName}${cleaned}${selfClose}>`;
+    }
+  );
+}
+
+function setOwnProperty(target: Record<string, unknown>, key: string, value: unknown): void {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true
   });
 }
 
@@ -341,15 +452,19 @@ function sanitizeValue(
       consumeScalarBudget(keyCost, budget);
 
       if (isSensitiveKey(key, sensitiveSet)) {
-        out[key] = consumeStringBudget(strOpts.placeholder, budget);
+        setOwnProperty(out, key, consumeStringBudget(strOpts.placeholder, budget));
       } else {
-        out[key] = sanitizeValue(
-          entryVal,
-          ancestors,
-          sensitiveSet,
-          strOpts,
-          budget,
-          depth + 1
+        setOwnProperty(
+          out,
+          key,
+          sanitizeValue(
+            entryVal,
+            ancestors,
+            sensitiveSet,
+            strOpts,
+            budget,
+            depth + 1
+          )
         );
       }
       written += 1;
