@@ -1,4 +1,4 @@
-# dom2mcp (v1.5.0)
+# dom2mcp (v1.6.0)
 
 > Zero-dependency TypeScript bridge making any React or web app controllable by Chrome WebMCP (`document.modelContext`, legacy `navigator.modelContext` fallback, + declarative `<form toolname="..." tooldescription="...">`), a local stdio JSON-RPC 2.0 MCP CLI (`npx dom2mcp mcp <url>`), and non-Chrome browser AI agents (`window.__DOM2MCP__`), with schema validation, human-in-the-loop approval guards, Playwright helpers, output sanitization, and audit logging.
 
@@ -31,6 +31,7 @@ function OrderForm() {
     name: "submit_order",
     description: "Place the current shopping cart order",
     destructive: true,
+    declarative: "auto", // Chrome: avoid a duplicate declarative <form toolname> registration
     handler: async (args) => api.checkout(args)
   });
   return <form {...formProps}><button type="submit" disabled={isRunning}>Place Order</button></form>;
@@ -48,14 +49,15 @@ const result = await generateText({ model, tools: createVercelAITools(bridge, { 
 
 ## Chrome WebMCP Alignment (Chrome changelog through Chrome 160)
 
-- Readiness lifecycle (Chrome 150+): `bridge.waitUntilReady(promise)` forwards to `modelContext.waitForToolsUntil?.(promise)` and tracks concurrent promises; `bridge.whenReady()` resolves once all settle (never rejects or hangs) and is exposed on `window.__DOM2MCP__.whenReady()`.
-- Declarative form auto-discovery: `scanDeclarativeTools({ root?, bridge?, skipExisting?, confirm?, submitWithoutAutoSubmit? })` scans `<form toolname="..." tooldescription="...">`, derives strict JSON Schema from controls, updates React controlled inputs via native setters, honors `toolautosubmit` (real `form.requestSubmit()` + `agentInvoked`/`respondWith` on the submit event; returns `reason: "validation_failed"` when constraint validation blocks it), and returns an idempotent cleanup function.
+- Readiness lifecycle (Chrome 160+): `bridge.waitUntilReady(promise)` forwards to `modelContext.waitForToolsUntil?.(promise)` and tracks concurrent promises; `bridge.whenReady()` resolves once all settle (never rejects or hangs) and is exposed on `window.__DOM2MCP__.whenReady()`.
+- Declarative form auto-discovery: `scanDeclarativeTools({ root?, bridge?, skipExisting?, confirm?, submitWithoutAutoSubmit?, observe?, emitActivityEvents? })` scans `<form toolname="..." tooldescription="...">`, derives strict JSON Schema from controls (HTML `pattern` exported anchored as `^(?:pattern)$`), updates React controlled inputs via native setters, honors `toolautosubmit` (real `form.requestSubmit()` + `agentInvoked`/`respondWith` on the submit event; returns `reason: "validation_failed"` when constraint validation blocks it), and returns an idempotent cleanup function. `observe: true` re-scans (once per microtask batch) when forms are added/removed/changed; `emitActivityEvents: true` sets `data-tool-form-active` / `data-tool-submit-active` and dispatches `toolactivated` / `toolcancel` on `window` only when native WebMCP is absent.
 - Vercel AI SDK & MCP Resources: `exportToolsForProvider(tools, "vercel-ai")` / `createVercelAITools(bridge, options)` expose `{ description, inputSchema, execute }` routed through `bridge.callTool()`; `bridge.listResources()` / `bridge.readResource(uri)` expose sanitized `dom2mcp://context/<encoded-key>` JSON resources served by MCP `resources/list` and `resources/read` (`-32002` for unknown URIs).
 - Namespace order: checks `document.modelContext` first (current Chrome), then legacy `navigator.modelContext` (removed in Chrome 152); `detectWebMcpSupport()` reports `namespace: "document" | "navigator" | null`.
 - Native registration: calls `registerTool(tool, { signal })` and unregisters by aborting the signal (`unregisterTool()` was removed in Chrome 148; still called when present). Falls back to `provideContext({ tools })` / `clearContext()` only on legacy builds without `registerTool`. Native sync/async failures are reported to `onNativeError(error, { operation, toolName })` and never break the fallback registry.
 - Cancellation: Chrome 153+ calls `execute(input, { signal })`; the signal is forwarded to `callTool()` so agent cancellation aborts the approval prompt and the handler's `ctx.signal`.
 - Legacy confirmation: if the browser passes `client.requestUserInteraction`, approval runs inside it and fails closed unless it resolves strictly to `true`.
-- Tool contract: validates names eagerly against `/^[a-zA-Z0-9._-]{1,128}$/` and emits optional `title`, `outputSchema`, and annotations (`readOnlyHint`, `consequentialHint`, `untrustedContentHint` for WebMCP; `destructiveHint`, `idempotentHint`, `openWorldHint` for MCP).
+- Tool contract: validates names eagerly against `/^[a-zA-Z0-9._-]{1,128}$/` and emits optional `title`, `outputSchema`, and annotations (`readOnlyHint`, `consequentialHint`, `untrustedContentHint`, `debugging` for WebMCP; `destructiveHint`, `idempotentHint`, `openWorldHint` for MCP). With an `outputSchema`, native `execute()` returns the sanitized value itself; without one it returns `{ content: [{ type: "text", text }] }`.
+- Duplicate names: Chrome registers `<form toolname>` declaratively, so `useAgentAction` (default `declarative: true`) on the same name makes Chrome reject the imperative registration; `dom2mcp` warns once. Use `declarative: "auto"` (omit the attributes while native `registerTool` exists) or `declarative: false`.
 - Set `untrustedContentHint: true` on tools that return user-generated or third-party content (reviews, emails, scraped HTML).
 
 ## Privilege Isolation & React 18/19 Safety
@@ -64,16 +66,17 @@ const result = await generateText({ model, tools: createVercelAITools(bridge, { 
 - Multi-provider ownership guard prevents secondary `<AgentProvider>` mounts from clobbering an active `window.__DOM2MCP__` owner and hands off ownership cleanly on unmount.
 - `AgentBridge.mount()` / `unmount()` makes `<AgentProvider>` 100% React 18/19 `<StrictMode>` safe across double-invocations.
 - `useAgentAction` moves ref mutations out of render (`useLayoutEffect`), tracks `isRunning` / `lastResult` / `lastError` reactively even when invoked by Chrome WebMCP or `window.__DOM2MCP__.callTool()`, uses a granular `useSyncExternalStore` selector for `webMcpSupported`, re-registers when dynamic schemas change, and attaches `formProps.onSubmit` (`preventDefault()`, `FormData` coercion, `toolautosubmit`, and WebMCP `event.agentInvoked` / `event.respondWith()`).
-- JSX module augmentation (`src/react/jsx.d.ts`) types `toolname`, `tooldescription`, `toolautosubmit`, `toolparamdescription`, and `toolparamtitle` on React form/input/select/textarea elements.
+- JSX module augmentation (`src/react/jsx.d.ts`) types `toolname`, `tooldescription`, `toolautosubmit`, `toolparamdescription`, and legacy `toolparamtitle` (removed from Chrome in 148; `dom2mcp` only copies it into the schema `title`) on React form/input/select/textarea elements.
 
 ## MCP CLI Protocol
 
-- `dom2mcp mcp <url>` negotiates MCP `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`; object tool results are returned as both a text block and `structuredContent`; object `outputSchema`s are advertised in `tools/list`.
+- `dom2mcp mcp <url>` negotiates MCP `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`; `initialize` returns `instructions`; `tools/list` is sorted by name; object tool results are returned as both a text block and `structuredContent`; object `outputSchema`s are advertised, and a non-object result from such a tool is returned as `isError` (`[OUTPUT_SCHEMA_MISMATCH]`).
+- `ping` / `tools/list` / `resources/*` are answered while a `tools/call` is pending (e.g. awaiting approval); `tools/call` runs one at a time; `notifications/cancelled` drops a queued call or the running call's response.
 
 ## Universal Schema Engine
 
 - `toJsonSchema(schema)` order: Standard JSON Schema v1 (`~standard.jsonSchema.input({ target: "draft-2020-12" })`) -> native `.toJSONSchema()` -> duck-typed Zod v3/v4 (`ZodObject`, `ZodString`, `ZodNumber` inclusive/exclusive bounds, `ZodBoolean`, `ZodEnum`, `ZodNativeEnum`, `ZodLiteral`, `ZodArray`, `ZodTuple` `prefixItems`, `ZodRecord` `additionalProperties`, `ZodUnion`/`ZodDiscriminatedUnion` `anyOf`, `ZodEffects`/`ZodPipe`/`ZodTransform`, Zod v4 `catchall: never`) -> Standard Schema v1 -> plain JSON Schema.
-- `validateArgs(schema, input)` enforces `additionalProperties: false` even when `properties` is omitted and caps `schema.pattern` length at `<= 256` against ReDoS.
+- `validateArgs(schema, input)` validates Zod with `safeParseAsync` when present (async refinements work), enforces `additionalProperties: false` even when `properties` is omitted, caps `schema.pattern` length at `<= 256`, and rejects ReDoS-prone patterns (nested unbounded quantifiers, and overlapping alternatives under `*`/`+` such as `(a|a)*`, `(a|ab)+`, `(\w|\d)*`). This is a heuristic guard, not a proof.
 
 ## Security, HITL, Observability & Error Codes
 
@@ -82,3 +85,18 @@ const result = await generateText({ model, tools: createVercelAITools(bridge, { 
 - Audit & inspection: sliding-window rate limiter (`maxCallsPerMinute`), `setContext`/`useAgentContext` (`get_page_context`), structured `getAuditLog()`, and portaled `<AgentXRay />` pulsing `[data-agent-action]` targets.
 - Error codes: `TOOL_NOT_FOUND`, `RATE_LIMIT_EXCEEDED`, `VALIDATION_ERROR`, `APPROVAL_REJECTED`, `APPROVAL_TIMEOUT`, `EXECUTION_TIMEOUT`, `EXECUTION_ERROR`, `ABORTED`, `BRIDGE_UNMOUNTED`, `BRIDGE_NOT_FOUND`.
 - 100% SSR-safe (`typeof window !== "undefined"`, `renderToString` compatible).
+
+## Choosing a package
+
+- Only native Chrome WebMCP registration in React: Chrome Labs `use-webmcp-tool` is enough.
+- WebMCP in browsers without it: `@w3c/webmcp-polyfill` (dom2mcp registers into it like into Chrome).
+- Validation, human approval, sanitization, non-Chrome agents (`window.__DOM2MCP__`), Vercel AI SDK / OpenAI / Anthropic / MCP reuse of the same tools, or a stdio MCP server for coding agents: `dom2mcp`.
+- Driving arbitrary sites without app cooperation: `@playwright/mcp` / `chrome-devtools-mcp`.
+
+## Common mistakes
+
+- Spreading `formProps` (default `declarative: true`) on a tool that is also registered imperatively, in Chrome: use `declarative: "auto"` or `false`.
+- Passing tools to Vercel AI SDK v5+ without `createVercelAITools(bridge, { jsonSchema })`.
+- Declaring an `outputSchema` and returning a non-object (MCP clients reject it), or returning secrets/oversized arrays that the sanitizer redacts/truncates so the result no longer matches the schema.
+- Relying on `<AgentGuard />` as a security boundary: enforce authorization on the server.
+- Inline Zod schemas created on every render: define them at module scope.

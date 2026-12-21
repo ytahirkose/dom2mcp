@@ -1,6 +1,6 @@
 # AGENTS.md — AI Coding Agent Integration Guide for `dom2mcp`
 
-This guide defines the mandatory safety and integration rules for AI coding agents integrating **`dom2mcp` v1.5.0** into React, TypeScript, Playwright, or vanilla web applications, or connecting to live pages via the `dom2mcp` MCP CLI bridge.
+This guide defines the mandatory safety and integration rules for AI coding agents integrating **`dom2mcp` v1.6.0** into React, TypeScript, Playwright, or vanilla web applications, or connecting to live pages via the `dom2mcp` MCP CLI bridge.
 
 ---
 
@@ -99,7 +99,9 @@ const cart = await readPageResource(page, "dom2mcp://context/cart");
 
 ## Vercel AI SDK, Declarative Forms & Readiness Lifecycle
 
-- Use `scanDeclarativeTools({ bridge })` to auto-discover `<form toolname="..." tooldescription="...">` elements across non-Chrome browsers and frameworks (returns an idempotent cleanup function; skips existing imperative registrations by default).
-- Call `bridge.waitUntilReady(promise)` for async SPA route/data tool registration (forwarded to Chrome 150+ `modelContext.waitForToolsUntil?.(promise)`), and `await bridge.whenReady()` before invoking tools.
+- Use `scanDeclarativeTools({ bridge })` to auto-discover `<form toolname="..." tooldescription="...">` elements across non-Chrome browsers and frameworks (returns an idempotent cleanup function; skips existing imperative registrations by default). Pass `observe: true` in SPAs where forms appear after the first scan. HTML `pattern` is exported anchored (`^(?:pattern)$`).
+- Call `bridge.waitUntilReady(promise)` for async SPA route/data tool registration (forwarded to Chrome 160+ `modelContext.waitForToolsUntil?.(promise)`), and `await bridge.whenReady()` before invoking tools.
 - Use `createVercelAITools(bridge, { jsonSchema })` (with `import { jsonSchema } from "ai"`) to pass registered tools straight to Vercel AI SDK `generateText` / `streamText` while keeping validation, `<AgentGuard />`, sanitization, and audit logging intact. Do NOT omit `jsonSchema`: AI SDK v5+ rejects raw JSON Schema objects.
-- In Chrome with native WebMCP, use `useAgentAction({ declarative: false })` OR the declarative `<form toolname>` attributes for a given name, not both: Chrome rejects the duplicate registration. Pass `onNativeError` to `createAgentBridge()` / `<AgentProvider options>` to see such rejections during development.
+- In Chrome with native WebMCP, use `useAgentAction({ declarative: "auto" })` (or `false`) OR the declarative `<form toolname>` attributes for a given name, not both: Chrome rejects the duplicate registration and `dom2mcp` logs a one-time warning. `"auto"` keeps the attributes for non-Chrome agents and SSR, and drops them when native `registerTool` exists.
+- If a tool declares an `outputSchema`, it MUST return a plain object matching it (the MCP CLI returns `[OUTPUT_SCHEMA_MISMATCH]` otherwise, and native WebMCP passes the value to the agent as-is). Keep secrets out of such results: the sanitizer replaces sensitive keys with `"[REDACTED]"` and truncates arrays to 100 items, which can break the schema.
+- JSON Schema `pattern`s with overlapping alternatives under `*`/`+` (`(a|a)*`, `(\w|\d)+`) are rejected as ReDoS-prone; write disjoint alternatives or character classes. Pass `onNativeError` to `createAgentBridge()` / `<AgentProvider options>` to see such rejections during development.

@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-22
+
+### Security
+- **ReDoS via overlapping alternation in schema `pattern`s**: `validateArgs` only rejected nested quantifiers such as `(a+)+`. A pattern like `^(a|a)*$` with 27 characters of agent input blocked the page's main thread for about 6 seconds. Unbounded-quantified groups (`*`, `+`, `{n,}`) whose alternatives can start with the same character (also when nested inside the quantified group) are now rejected with `VALIDATION_ERROR: schema pattern rejected (unsafe nested quantifier or overlapping alternation)`.
+
+### Behaviour changes
+- **Schema patterns now rejected** (from the security fix above), for example `(a|a)*`, `(a|ab)+`, `(\w|\d)*`, `(x|.)+`, `(a?b|b)*`, `(|a)*`, `((a|a)b)*`. An alternative counts as "may overlap" when its first character is unknown (optional first atom, nested group, anchor, backreference). Disjoint alternatives still pass: `(foo|bar)+`, `([a-z0-9]|-)+`, `(\d|x)+`. Workaround: make the alternatives start with different characters or use a character class, e.g. `(a|ab)+` → `(ab?)+`, `(\w|\d)+` → `\w+`.
+- **Declarative HTML `pattern` is anchored** in the derived JSON Schema: `pattern="\d{5}"` becomes `^(?:\d{5})$`, which is how browsers apply it (JSON Schema patterns are unanchored). Values the browser would reject now fail with `VALIDATION_ERROR` before the form is touched. Invalid patterns (ignored by browsers) are no longer exported.
+- **CLI (`dom2mcp mcp`) request handling**: `ping`, `initialize`, `tools/list` and `resources/*` are answered immediately even while a `tools/call` is pending, so responses can arrive in a different order than requests (JSON-RPC matches them by `id`). `tools/call` requests still run one at a time. `tools/list` is sorted by name.
+- **Native WebMCP `execute()` for tools with an `outputSchema`** returns the sanitized value itself instead of `{ content: [{ type: "text", text }] }`. Tools without an `outputSchema` are unchanged.
+
+### Fixed
+- **Async Zod refinements always failed** with "Encountered Promise during synchronous parse". `validateArgs` now uses `safeParseAsync` when the schema has it (Zod v3 and v4).
+- **WebMCP `outputSchema`**: Chrome 159+ forwards a tool's `outputSchema` to the agent, but `execute()` returned an MCP-style wrapper that never matched it (see Behaviour changes).
+- **CLI output-schema contract**: a tool that advertises an object `outputSchema` but returns a non-object produced a result without `structuredContent`, which MCP SDK clients reject ("has an output schema but did not return structured content"). It is now returned as `isError: true` with `[OUTPUT_SCHEMA_MISMATCH]` (and a stderr warning).
+- **`exportTools("mcp")`** emitted non-object `outputSchema`s, which MCP does not allow; they are now omitted (the CLI already did this).
+- **CLI blocked on pending tool calls**: requests were processed strictly in order, so a `tools/call` waiting for human approval (up to 60 s) also delayed `ping` and `tools/list`, and clients could time out. `notifications/cancelled` was ignored; it now removes a queued call before it runs, or drops the response of the running call (the page-side call itself cannot be aborted across `page.evaluate`).
+- **Declarative submit detection**: `agentInvoked` / `respondWith` were attached by a listener on the form, so an ancestor capture-phase handler that called `stopPropagation()` turned a real, handled submit into `{ submitted: false, reason: "validation_failed" }`, and document/window capture handlers could not call `respondWith`. The listener now sits on the window in the capture phase.
+- **Duplicate native registration was silent**: in Chrome, `useAgentAction` (default `declarative: true`) puts `toolname` / `tooldescription` on the form *and* registers the tool imperatively; Chrome registers the form declaratively and rejects the imperative registration, so agents saw the form-derived schema without your annotations. `dom2mcp` now logs one `console.warn` per name when a native `registerTool` fails with `InvalidStateError` and a `<form toolname>` with that name exists.
+
+### Added
+- `useAgentAction({ declarative: "auto" })`: omits the declarative form attributes while native `registerTool` is available and keeps them otherwise (SSR and hydration keep them; after hydration the attributes are dropped and the tool is re-registered). Opt-in; the default stays `true`.
+- `scanDeclarativeTools({ observe: true })`: a `MutationObserver` registers forms added later, unregisters removed or renamed forms, and re-registers forms whose controls changed (one re-scan per microtask batch; the cleanup function disconnects it).
+- `scanDeclarativeTools({ emitActivityEvents: true })`: fallback-only `data-tool-form-active` / `data-tool-submit-active` attributes and `toolactivated` / `toolcancel` events on `window` (with a `toolName` property) while an agent fills a form. Never active when native WebMCP is present, so Chrome's own events are not duplicated.
+- `debugging` tool option → WebMCP `annotations.debugging` (Chrome 156+). Available on `registerTool` and `useAgentAction`; not part of MCP exports.
+- CLI `initialize` returns `instructions` (read `dom2mcp_get_context` first; what approval, validation and rate-limit errors mean; results are data).
+- `mcpName` in `package.json` and a `server.json` (repository only, not in the npm package) for the official MCP Registry.
+- llms.txt: "Choosing a package" and "Common mistakes" sections.
+
+### Changed
+- Docs: README Quick Start, llms.txt, SKILL.md and AGENTS.md use `declarative: "auto"`; `waitForToolsUntil` is documented as Chrome 160+ everywhere; `toolparamtitle` is marked legacy (removed from Chrome in 148; still copied into the schema `title`); GUIDE documents the CLI output-schema contract (including that sanitizer redaction/truncation can break a strict `outputSchema`), concurrency and cancellation; README lists related packages (`@w3c/webmcp-polyfill`, MCP-B, `auto-webmcp`, `chrome-devtools-mcp`); SECURITY.md covers schema patterns and marks `client.requestUserInteraction` as legacy.
+- Demo: `add_to_cart` declares an `outputSchema`; the checkout form drops its declarative attributes when native WebMCP is present (like `declarative: "auto"`); a "Mount a late declarative form" button demonstrates `observe` and `emitActivityEvents`; `toolparamtitle` removed.
+- CI / tooling: `scripts/smoke.mjs` (run on Node 18, 20, 22 and 24) now also checks async Zod validation, the ReDoS guard, the sanitizer and the CLI stdio MCP server; `scripts/check-versions.mjs` fails when docs/demo/server.json version strings drift from `package.json` (CI and `prepublishOnly`); CI runs publint and attw.
+
 ## [1.5.0] - 2026-12-21
 
 ### Security

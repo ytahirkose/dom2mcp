@@ -1,4 +1,4 @@
-# dom2mcp v1.5.0 — Complete Reference
+# dom2mcp v1.6.0 — Complete Reference
 
 Zero-dependency TypeScript bridge connecting any React 18/19 or web application to Chrome WebMCP (`document.modelContext`, legacy `navigator.modelContext` fallback, + declarative `<form toolname="..." tooldescription="...">`), a zero-dependency local stdio MCP CLI (`npx dom2mcp mcp <url>`), and non-Chrome browser AI agents (`window.__DOM2MCP__` + `dom2mcp/playwright`).
 
@@ -109,11 +109,12 @@ If multiple `<AgentProvider>` or `AgentBridge` instances mount with `exposeGloba
    }
    ```
 2. **Tool Name Validation**: Every registered tool name must match `/^[a-zA-Z0-9._-]{1,128}$/`.
-3. **Annotations & Metadata**: Supports `title`, `outputSchema`, `readOnlyHint`, `consequentialHint`, `untrustedContentHint` (Chrome 149+), and `destructiveHint` (`destructive`, an MCP annotation also sent to WebMCP).
+3. **Annotations & Metadata**: Supports `title`, `outputSchema`, `readOnlyHint`, `consequentialHint`, `untrustedContentHint` (Chrome 149+), `debugging` (Chrome 156+, `debugging: true` on the tool), and `destructiveHint` (`destructive`, an MCP annotation also sent to WebMCP, which has no such hint). When a tool has an `outputSchema`, native `execute()` returns the sanitized value itself (Chrome serializes it for the agent); otherwise it returns `{ content: [{ type: "text", text }] }`.
+3b. **Duplicate declarative names**: Chrome registers `<form toolname>` declaratively, so an imperative `registerTool()` with the same name is rejected (`InvalidStateError`); `dom2mcp` warns once per name. `useAgentAction({ declarative: "auto" })` omits the form attributes while native `registerTool` exists (SSR/hydration keep them, the tool is re-registered after they are dropped); `declarative: false` never emits them; default `true`.
 4. **Cancellation & Fallback**: Registers with `mc.registerTool(nativeTool, { signal })` using an `AbortController` and unregisters via `controller.abort()` (Chrome removed `unregisterTool()` in 148; it is still called when present). Native failures (sync throws and Promise rejections) are reported to `onNativeError` and never break the fallback. `mc.provideContext({ tools })` / `mc.clearContext()` (removed in Chrome 147) are used only when `registerTool` is absent.
 5. **Agent cancellation**: Chrome 153+ calls `execute(input, { signal })`; the signal is forwarded to `bridge.callTool()`, so a cancelled agent call aborts the pending `<AgentGuard />` approval (`ABORTED`) and the handler's `ctx.signal`.
 5b. **Legacy user interaction**: If the browser passes `client.requestUserInteraction`, approval runs inside it and fails closed unless the callback executes and resolves strictly to `true`.
-6. **Chrome 150+ Readiness Lifecycle**: `bridge.waitUntilReady(promise)` forwards to `mc.waitForToolsUntil?.(promise)` and tracks concurrent readiness promises; `bridge.whenReady()` awaits all registered promises via `Promise.allSettled` (never hangs or rejects).
+6. **Chrome 160+ Readiness Lifecycle**: `bridge.waitUntilReady(promise)` forwards to `mc.waitForToolsUntil?.(promise)` and tracks concurrent readiness promises; `bridge.whenReady()` awaits all registered promises via `Promise.allSettled` (never hangs or rejects).
 
 ### Declarative WebMCP HTML Form Auto-Discovery (`scanDeclarativeTools`)
 
@@ -124,10 +125,15 @@ const unregister = scanDeclarativeTools({
   skipExisting: true, // default: avoid overwriting React useAgentAction tools
   confirm: "destructive",
   submitWithoutAutoSubmit: false, // default: honors toolautosubmit safely
+  observe: false, // true: track forms added/removed/changed later (one re-scan per microtask batch)
+  emitActivityEvents: false, // true: fallback-only toolactivated/toolcancel + data-tool-*-active attributes
 });
 ```
 
-- Derives strict JSON Schemas (`additionalProperties: false`) from `<input>`, `<textarea>`, `<select>`, radio groups, checkbox groups, `required`, `min`/`max`, `minlength`/`maxlength`, `pattern`, `<label>`, `[toolparamtitle]`, and `[toolparamdescription]`.
+- Derives strict JSON Schemas (`additionalProperties: false`) from `<input>`, `<textarea>`, `<select>`, radio groups, checkbox groups, `required`, `min`/`max`, `minlength`/`maxlength`, `pattern` (exported anchored as `^(?:pattern)$`, the way browsers apply HTML patterns; dropped when invalid), `<label>`, legacy `[toolparamtitle]` (removed from Chrome in 148; copied into the schema `title`), and `[toolparamdescription]`.
+- `agentInvoked` / `respondWith` are attached by a `window` capture listener, so document/ancestor capture handlers (and React) see them, and a handler that stops propagation does not hide the submit from the result.
+- `observe: true`: a `MutationObserver` on `root` registers forms added later, unregisters removed/renamed forms, and re-registers a form whose controls changed; cleanup disconnects it.
+- `emitActivityEvents: true` (only when native WebMCP is absent): sets `data-tool-form-active` on the form and `data-tool-submit-active` on its submit button while the agent fills it (stand-ins for Chrome's `:tool-form-active` / `:tool-submit-active`), dispatches `toolactivated` on `window` (event has `toolName`), clears on submit/reset, and dispatches `toolcancel` on reset.
 - Uses native prototype value/checked setters + `input`/`change` events so React controlled inputs update cleanly.
 - When `toolautosubmit` is present, submits with `form.requestSubmit(submitter)` (constraint validation + default navigation, so plain HTML forms without JavaScript work) and sets `agentInvoked`/`respondWith` on the real submit event; returns `{ submitted: false, reason: "validation_failed" }` when validation blocks it. Otherwise populates fields and focuses the submit button without submitting (`reason: "toolautosubmit_not_set"`).
 - In Chrome with native declarative WebMCP, the browser already registers these forms; the imperative registration of the same name is rejected natively (visible via `onNativeError`) while `window.__DOM2MCP__` and the CLI still see the tool.
@@ -166,7 +172,7 @@ const { formProps, invoke, isRunning, lastResult, lastError, webMcpSupported } =
 });
 ```
 
-- `formProps` contains `{ toolname, tooldescription, toolautosubmit?, "data-agent-action", onSubmit? }`.
+- `formProps` contains `{ toolname, tooldescription, toolautosubmit?, "data-agent-action", onSubmit? }` (`declarative: false` keeps only `data-agent-action`; `"auto"` drops the declarative attributes while native `registerTool` exists).
 - `formProps.onSubmit` calls `event.preventDefault()`, extracts `FormData` (coercing numeric/boolean inputs when typed in HTML or `inputSchema`), detects WebMCP declarative `event.agentInvoked` / `event.respondWith(promise)`, and invokes the bridge safely without full-page reloads.
 - `isRunning`, `lastResult`, and `lastError` update reactively whether invoked via `invoke()`, `<form>` submit, `window.__DOM2MCP__.callTool()`, or native Chrome WebMCP `execute()`.
 - Uses `useSyncExternalStore` with a granular boolean selector for `webMcpSupported` so unrelated audit log entries never re-render other tools.
@@ -175,7 +181,7 @@ const { formProps, invoke, isRunning, lastResult, lastError, webMcpSupported } =
 
 Importing `dom2mcp/react` augments `react` types so strict TypeScript accepts:
 - `<form toolname="..." tooldescription="..." toolautosubmit />`
-- `<input toolparamdescription="..." toolparamtitle="..." />`
+- `<input toolparamdescription="..." toolparamtitle="..." />` (`toolparamtitle` is legacy: Chrome removed it in 148)
 - `<select toolparamdescription="..." toolparamtitle="..." />`
 - `<textarea toolparamdescription="..." toolparamtitle="..." />`
 
@@ -202,7 +208,7 @@ Importing `dom2mcp/react` augments `react` types so strict TypeScript accepts:
 4. Standard Schema v1 fallback (`{ type: "object", additionalProperties: true }`)
 5. Plain JSON Schema object
 
-`validateArgs(schema, input)` validates via Zod `.safeParse()`, Standard Schema v1 `~standard.validate`, or JSON Schema (enforcing `additionalProperties: false` even when `properties` is omitted, and capping `schema.pattern` length at `<= 256` to guard against ReDoS).
+`validateArgs(schema, input)` validates via Zod `.safeParseAsync()` (falling back to `.safeParse()`; async refinements work), Standard Schema v1 `~standard.validate`, or JSON Schema (enforcing `additionalProperties: false` even when `properties` is omitted). JSON Schema `pattern`s run against agent input, so ReDoS-prone patterns are rejected with `VALIDATION_ERROR` (`schema pattern rejected`): longer than 256 chars, nested unbounded quantifiers (`(a+)+`), or unbounded-quantified groups whose alternatives can start with the same character (`(a|a)*`, `(a|ab)+`, `(\w|\d)*`, `(a?b|b)*`). Disjoint alternatives (`(foo|bar)+`, `([a-z0-9]|-)+`) pass. Heuristic only.
 
 ---
 
@@ -253,5 +259,6 @@ npx dom2mcp call http://localhost:3000 search_products '{"query":"keyboard"}'
 
 - Uses project-installed `playwright` / `playwright-core` if resolvable from `cwd`, falling back to local Chrome / Chromium / Edge headless over Node CDP (`fetch` + native `WebSocket`).
 - Lazily connects to `<url>` on the first `tools/list` or `tools/call`, exposes every `window.__DOM2MCP__` tool as a top-level MCP tool plus built-in `dom2mcp_get_context` (`getPageContext(page)`), and forwards `tools/call` into `callPageTool(page, name, args, { source: "mcp-cli" })`.
-- Protocol: negotiates MCP `2025-11-25` (latest), `2025-06-18`, `2025-03-26`, `2024-11-05`. `tools/list` advertises `title`, object `outputSchema`, and `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`). `tools/call` returns a text block plus `structuredContent` for plain-object results.
+- Protocol: negotiates MCP `2025-11-25` (latest), `2025-06-18`, `2025-03-26`, `2024-11-05`. `tools/list` advertises `title`, object `outputSchema`, and `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`). `tools/list` is sorted by name. `initialize` returns `instructions` for the agent. `tools/call` returns a text block plus `structuredContent` for plain-object results; a tool with an object `outputSchema` that returns a non-object gets `isError: true` (`[OUTPUT_SCHEMA_MISMATCH]`), because MCP clients reject it otherwise (the sanitizer's redaction/truncation can also break a strict `outputSchema`).
+- Concurrency: `ping`, `initialize`, `tools/list`, `resources/*` are answered immediately, even while a `tools/call` waits for approval; `tools/call` requests are queued and run one at a time. `notifications/cancelled` removes a queued call (never executed) or drops the response of the running call (the page-side call is not aborted).
 - Exported programmatic helpers (`src/cli.ts`): `parseCliArgs`, `runCli`, `handleMcpMessage`, `createDom2McpServer`, `connectToPage`, `isDirectExecution`.

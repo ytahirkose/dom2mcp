@@ -3,7 +3,7 @@ name: dom2mcp
 description: Safely expose React and web app actions/forms to Chrome WebMCP (document.modelContext, legacy navigator.modelContext) and non-Chrome browser AI agents with schema validation, Playwright helpers, and human approval guards.
 ---
 
-# `dom2mcp` Integration Skill (v1.5.0)
+# `dom2mcp` Integration Skill (v1.6.0)
 
 Use this skill when making a React, TypeScript, or vanilla web application controllable by browser AI agents or connecting an MCP client directly via `npx dom2mcp mcp <url>`.
 
@@ -39,7 +39,8 @@ export function RootLayout({ children }: { children: React.ReactNode }) {
 3. Mark mutations that delete data, transfer funds, or change permissions with `destructive: true` (or `confirm: "always"`).
 4. Set `readOnlyHint: true` and `confirm: "never"` for pure read queries.
 5. Set `maxCallsPerMinute` on expensive or external-side-effect actions.
-6. Spread `formProps` onto `<form {...formProps}>` — it emits `toolname`, `tooldescription`, `toolautosubmit?`, `data-agent-action`, and wires `onSubmit` (`preventDefault()`, `FormData`, and WebMCP `event.agentInvoked` / `event.respondWith()`).
+6. Spread `formProps` onto `<form {...formProps}>` — it emits `toolname`, `tooldescription`, `toolautosubmit?`, `data-agent-action`, and wires `onSubmit` (`preventDefault()`, `FormData`, and WebMCP `event.agentInvoked` / `event.respondWith()`). Pass `declarative: "auto"` so Chrome does not register the same form a second time as a declarative tool.
+7. If you set `outputSchema`, return a plain object that matches it (no secrets: sanitizer redaction changes the shape).
 
 ```tsx
 const { formProps, invoke, isRunning, lastError } = useAgentAction({
@@ -49,6 +50,7 @@ const { formProps, invoke, isRunning, lastError } = useAgentAction({
   confirm: "destructive",
   destructive: false,
   maxCallsPerMinute: 10,
+  declarative: "auto",
   inputSchema: {
     type: "object",
     required: ["title", "priority"],
@@ -68,8 +70,8 @@ Use `useAgentContext(key, value, description)` for non-sensitive UI state (activ
 
 ## Step 5: Declarative Forms, Readiness & Vercel AI SDK
 
-- Call `const cleanup = scanDeclarativeTools({ bridge })` to polyfill `<form toolname="..." tooldescription="...">` (`[toolparamdescription]`, `toolautosubmit`) across all browsers and frameworks.
-- Call `bridge.waitUntilReady(promise)` during async SPA tool registration (forwards to Chrome 150+ `modelContext.waitForToolsUntil?.(promise)`), and `await bridge.whenReady()` (or `waitForPageReady(page)`) before listing/calling tools.
+- Call `const cleanup = scanDeclarativeTools({ bridge })` to polyfill `<form toolname="..." tooldescription="...">` (`[toolparamdescription]`, `toolautosubmit`) across all browsers and frameworks. Add `observe: true` when forms mount later (SPA routes, dialogs).
+- Call `bridge.waitUntilReady(promise)` during async SPA tool registration (forwards to Chrome 160+ `modelContext.waitForToolsUntil?.(promise)`), and `await bridge.whenReady()` (or `waitForPageReady(page)`) before listing/calling tools.
 - Pass `createVercelAITools(bridge, { jsonSchema })` (`import { jsonSchema } from "ai"`) into Vercel AI SDK `generateText` / `streamText` so every execution stays protected by validation, `<AgentGuard />`, sanitization, and audit logging. AI SDK v5+ rejects raw JSON Schema objects, so `jsonSchema` is required there.
 - Set `untrustedContentHint: true` on tools returning user-generated or third-party content.
 
