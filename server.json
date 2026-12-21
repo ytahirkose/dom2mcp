@@ -1,0 +1,52 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.ytahirkose/dom2mcp",
+  "title": "dom2mcp",
+  "description": "Expose the tools a live web app registers (WebMCP / dom2mcp) to MCP clients over stdio, with approvals and sanitized output.",
+  "repository": {
+    "url": "https://github.com/ytahirkose/dom2mcp",
+    "source": "github"
+  },
+  "websiteUrl": "https://ytahirkose.github.io/dom2mcp/",
+  "version": "1.5.0",
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "dom2mcp",
+      "version": "1.5.0",
+      "runtimeHint": "npx",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp"
+        },
+        {
+          "type": "positional",
+          "valueHint": "url",
+          "description": "URL of the running web app that mounts a dom2mcp AgentBridge (for example http://localhost:3000)",
+          "isRequired": true
+        }
+      ],
+      "environmentVariables": [
+        {
+          "name": "DOM2MCP_BROWSER_PATH",
+          "description": "Browser executable for the zero-dependency Chrome/Edge CDP fallback",
+          "isRequired": false
+        },
+        {
+          "name": "DOM2MCP_BRIDGE_TIMEOUT_MS",
+          "description": "Max time to wait for window.__DOM2MCP__ after page load (default 5000)",
+          "isRequired": false
+        },
+        {
+          "name": "DOM2MCP_CDP_TIMEOUT_MS",
+          "description": "Per-command CDP timeout in milliseconds (default 120000)",
+          "isRequired": false
+        }
+      ]
+    }
+  ]
+}

@@ -47,11 +47,23 @@ jobs:
       - name: Smoke test built entry points
         run: npm run smoke
 
+      - name: Check docs/demo version strings
+        run: npm run check-versions
+
       - name: Check published files
         run: npm pack --dry-run
 
-  # The published package supports Node >= 18 (engines). Build once, then load the
-  # built ESM/CJS entry points and the CLI on the older runtimes.
+      - name: Lint package metadata (publint)
+        run: npx --yes publint@0.3
+
+      - name: Check type resolution (attw)
+        # node10 cannot resolve subpath exports (no typesVersions) and llms*.txt are not JS.
+        run: npx --yes @arethetypeswrong/cli@0.18 --pack . --ignore-rules no-resolution
+
+  # The published package supports Node >= 18 (engines). The test runner (Vitest 5)
+  # needs Node >= 22.12, so on Node 18/20 the built package is exercised by
+  # scripts/smoke.mjs: ESM/CJS entry points, a bridge call without a DOM, schema
+  # validation (async Zod, ReDoS guard), the sanitizer, and the CLI stdio MCP server.
   runtime-compat:
     needs: verify
     runs-on: ubuntu-latest
