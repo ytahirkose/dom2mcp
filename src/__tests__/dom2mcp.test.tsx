@@ -1917,9 +1917,11 @@ describe("dom2mcp core, security, WebMCP, Playwright, CLI & React bindings", () 
       .split("\n")
       .map((line) => JSON.parse(line) as { id: number | null; error?: { code: number } });
     expect(parsedLines).toHaveLength(3);
-    expect(parsedLines[0]?.id).toBe(10);
-    expect(parsedLines[1]?.error?.code).toBe(-32601);
-    expect(parsedLines[2]?.error?.code).toBe(-32700);
+    // Responses are matched by id (JSON-RPC); non-tools/call requests are answered
+    // concurrently since v1.6.0, so compare without relying on order.
+    expect(parsedLines.find((l) => l.id === 10)?.error).toBeUndefined();
+    expect(parsedLines.find((l) => l.id === 11)?.error?.code).toBe(-32601);
+    expect(parsedLines.find((l) => l.id === null)?.error?.code).toBe(-32700);
     expect(closeSpy).toHaveBeenCalledTimes(1);
 
     bridge.destroy();

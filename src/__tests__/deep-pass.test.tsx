@@ -389,7 +389,9 @@ describe("v1.5.0 deep review pass", () => {
         { jsonrpc: "2.0", id: 2, method: "tools/list" },
         { page }
       );
-      const listed = (list?.result as { tools: Array<Record<string, unknown>> }).tools;
+      const listed = (list?.result as { tools: Array<Record<string, unknown>> }).tools.filter(
+        (t) => t.name !== "dom2mcp_get_context"
+      );
       expect(listed[0]).toMatchObject({
         name: "get_order",
         title: "Get order",

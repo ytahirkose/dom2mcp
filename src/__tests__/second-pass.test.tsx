@@ -346,4 +346,149 @@ describe("v1.6.0 second review pass", () => {
       native.destroy();
     });
   });
+
+  describe("MCP export & CLI", () => {
+    function fakePage(
+      tools: unknown[],
+      call: (name: string, args: unknown) => Promise<unknown> | unknown
+    ): PlaywrightPageLike {
+      return {
+        evaluate: async (fn: (arg?: unknown) => unknown, arg?: unknown) => {
+          const prev = window.__DOM2MCP__;
+          window.__DOM2MCP__ = {
+            version: "test",
+            listTools: () => tools as never,
+            callTool: (async (name: string, args: unknown) => call(name, args)) as never,
+            getContext: () => ({}),
+            listResources: () => [],
+            readResource: () => null,
+            whenReady: async () => undefined,
+            detectWebMcpSupport: () => ({}) as never
+          };
+          try {
+            return await fn(arg);
+          } finally {
+            window.__DOM2MCP__ = prev;
+          }
+        }
+      } as PlaywrightPageLike;
+    }
+
+    const baseTool = {
+      inputSchema: { type: "object", properties: {} },
+      confirm: "never",
+      destructive: false,
+      readOnlyHint: true,
+      consequentialHint: false
+    };
+
+    it("B4. exportTools('mcp') drops non-object outputSchemas", () => {
+      const bridge = createAgentBridge({ exposeGlobal: false });
+      bridge.registerTool({ name: "s", description: "s", outputSchema: { type: "string" }, handler: () => "x" });
+      bridge.registerTool({ name: "o", description: "o", outputSchema: { type: "object" }, handler: () => ({}) });
+      const [o, str] = [...bridge.exportTools("mcp")].sort((a, b) => a.name.localeCompare(b.name));
+      expect(o).toHaveProperty("outputSchema", { type: "object" });
+      expect(str).not.toHaveProperty("outputSchema");
+      bridge.destroy();
+    });
+
+    it("B3/F4. returns isError for outputSchema mismatches, sends instructions, and sorts tools/list", async () => {
+      const tools = [
+        { ...baseTool, name: "zeta", description: "z", outputSchema: { type: "object" } },
+        { ...baseTool, name: "alpha", description: "a" }
+      ];
+      const page = fakePage(tools, (name) =>
+        name === "zeta"
+          ? { ok: true, data: [1, 2], auditId: "a", durationMs: 1 }
+          : { ok: true, data: "plain", auditId: "a", durationMs: 1 }
+      );
+      const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+
+      const init = await handleMcpMessage({ jsonrpc: "2.0", id: 1, method: "initialize" }, { page });
+      expect((init?.result as { instructions: string }).instructions).toMatch(/dom2mcp_get_context/);
+
+      const list = await handleMcpMessage({ jsonrpc: "2.0", id: 2, method: "tools/list" }, { page });
+      expect((list?.result as { tools: Array<{ name: string }> }).tools.map((t) => t.name)).toEqual([
+        "alpha",
+        "dom2mcp_get_context",
+        "zeta"
+      ]);
+
+      const bad = await handleMcpMessage(
+        { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "zeta", arguments: {} } },
+        { page }
+      );
+      expect(bad?.result).toMatchObject({
+        isError: true,
+        content: [{ type: "text", text: expect.stringContaining("[OUTPUT_SCHEMA_MISMATCH]") }]
+      });
+      expect(bad?.result).not.toHaveProperty("structuredContent");
+      expect(stderr).toHaveBeenCalled();
+
+      const ok = await handleMcpMessage(
+        { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "alpha", arguments: {} } },
+        { page }
+      );
+      expect(ok?.result).toMatchObject({ isError: false, content: [{ text: "plain" }] });
+    });
+
+    it("B5. answers ping while a tools/call is pending, serializes calls, and honors notifications/cancelled", async () => {
+      const started: string[] = [];
+      const releases = new Map<string, () => void>();
+      const tools = [
+        { ...baseTool, name: "slow", description: "slow" },
+        { ...baseTool, name: "queued", description: "queued" },
+        { ...baseTool, name: "third", description: "third" }
+      ];
+      let concurrent = 0;
+      let maxConcurrent = 0;
+      const page = fakePage(tools, async (name) => {
+        started.push(name);
+        concurrent += 1;
+        maxConcurrent = Math.max(maxConcurrent, concurrent);
+        await new Promise<void>((resolve) => releases.set(name, resolve));
+        concurrent -= 1;
+        return { ok: true, data: { name }, auditId: "a", durationMs: 1 };
+      });
+      const server = createDom2McpServer({ page });
+      const stdin = new PassThrough();
+      const stdout = new PassThrough();
+      const lines: Array<{ id: unknown; result?: Record<string, unknown> }> = [];
+      stdout.on("data", (chunk: Buffer) => {
+        for (const line of chunk.toString("utf8").split("\n").filter(Boolean)) {
+          lines.push(JSON.parse(line) as { id: unknown; result?: Record<string, unknown> });
+        }
+      });
+      server.startStdio(stdin, stdout);
+      const send = (msg: unknown) => stdin.write(`${JSON.stringify(msg)}\n`);
+
+      send({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "slow", arguments: {} } });
+      send({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "queued", arguments: {} } });
+      send({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "third", arguments: {} } });
+      send({ jsonrpc: "2.0", id: "p", method: "ping" });
+      send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 2 } });
+      await flush();
+      await flush();
+
+      expect(lines.map((l) => l.id)).toEqual(["p"]); // ping answered while "slow" is pending
+      expect(started).toEqual(["slow"]);
+
+      // Cancel the running call: its response is dropped
+      send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 1 } });
+      await flush();
+      releases.get("slow")!();
+      await flush();
+      await flush();
+      expect(started).toEqual(["slow", "third"]); // cancelled queued call never executed
+      releases.get("third")!();
+      await flush();
+      await flush();
+
+      expect(lines.map((l) => l.id)).toEqual(["p", 3]);
+      expect(lines[1]!.result).toMatchObject({ structuredContent: { name: "third" } });
+      expect(maxConcurrent).toBe(1);
+      stdin.end();
+      await server.close();
+    });
+  });
 });

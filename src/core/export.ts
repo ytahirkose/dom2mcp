@@ -193,13 +193,26 @@ function normalizeParametersSchema(schema: JsonSchemaObject | undefined): JsonSc
   return { type: "object", properties: {} };
 }
 
+/**
+ * MCP (2025-11-25) requires `outputSchema` to describe an object (`type: "object"`
+ * at the root). Other shapes are dropped from MCP tool descriptors.
+ */
+export function isObjectOutputSchema(schema: unknown): schema is JsonSchemaObject {
+  return (
+    typeof schema === "object" &&
+    schema !== null &&
+    !Array.isArray(schema) &&
+    (schema as { type?: unknown }).type === "object"
+  );
+}
+
 function toMcpExportedTool(tool: RegisteredToolInfo): McpExportedTool {
   return {
     name: tool.name,
     ...(tool.title !== undefined ? { title: tool.title } : {}),
     description: tool.description,
     inputSchema: normalizeParametersSchema(tool.inputSchema),
-    ...(tool.outputSchema !== undefined ? { outputSchema: tool.outputSchema } : {}),
+    ...(isObjectOutputSchema(tool.outputSchema) ? { outputSchema: tool.outputSchema } : {}),
     annotations: {
       readOnlyHint: tool.readOnlyHint,
       destructiveHint: tool.destructive,
