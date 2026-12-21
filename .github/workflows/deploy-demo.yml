@@ -32,10 +32,10 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
 
       - name: Install and build
-        run: npm install && npm run build
+        run: npm ci && npm run build
 
       - name: Prepare Pages artifact
         run: |

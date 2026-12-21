@@ -6,12 +6,17 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   verify:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
-        node-version: [20, 22]
+        # The test runner (vitest 5) needs Node >= 22.12.
+        node-version: [22, 24]
 
     steps:
       - name: Checkout repository
@@ -21,9 +26,10 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node-version }}
+          cache: npm
 
       - name: Install dependencies
-        run: npm install
+        run: npm ci
 
       - name: Typecheck
         run: npm run typecheck
@@ -37,3 +43,42 @@ jobs:
 
       - name: Test
         run: npm test
+
+      - name: Smoke test built entry points
+        run: npm run smoke
+
+      - name: Check published files
+        run: npm pack --dry-run
+
+  # The published package supports Node >= 18 (engines). Build once, then load the
+  # built ESM/CJS entry points and the CLI on the older runtimes.
+  runtime-compat:
+    needs: verify
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: [18, 20]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22 for the build
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install and build
+        run: |
+          npm ci
+          npm run build
+
+      - name: Setup Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+
+      - name: Smoke test on Node ${{ matrix.node-version }}
+        run: npm run smoke
