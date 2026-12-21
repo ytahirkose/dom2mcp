@@ -45,7 +45,12 @@ export interface DeclarativeFormToolResult {
   submitted: boolean;
   values: Record<string, unknown>;
   defaultPrevented?: boolean;
-  reason?: "toolautosubmit_not_set";
+  /**
+   * Why the form was not submitted: `toolautosubmit_not_set` (values were filled
+   * in, the human must submit) or `validation_failed` (the browser's constraint
+   * validation blocked `requestSubmit()`; no `submit` event fired).
+   */
+  reason?: "toolautosubmit_not_set" | "validation_failed";
 }
 
 function setOwnProperty(target: Record<string, unknown>, key: string, value: unknown): void {
@@ -440,6 +445,22 @@ function findSubmitter(form: HTMLFormElement): HTMLElement | null {
     : null;
 }
 
+function isSubmitButton(
+  el: HTMLElement | null,
+  form: HTMLFormElement
+): el is HTMLButtonElement | HTMLInputElement {
+  if (!el) return false;
+  const isButton =
+    typeof HTMLButtonElement !== "undefined" &&
+    el instanceof HTMLButtonElement &&
+    el.type === "submit";
+  const isInput =
+    typeof HTMLInputElement !== "undefined" &&
+    el instanceof HTMLInputElement &&
+    (el.type === "submit" || el.type === "image");
+  return (isButton || isInput) && (el as HTMLButtonElement).form === form;
+}
+
 function createSubmitEvent(submitter: HTMLElement | null): Event {
   if (typeof SubmitEvent === "function") {
     try {
@@ -553,24 +574,60 @@ export function scanDeclarativeTools(
           return result;
         }
 
-        const submitEvent = createSubmitEvent(submitter);
         let respondPromise: Promise<unknown> | undefined;
-        try {
-          Object.defineProperty(submitEvent, "agentInvoked", {
-            value: true,
-            configurable: true
-          });
-          Object.defineProperty(submitEvent, "respondWith", {
-            value: (value: Promise<unknown> | unknown) => {
-              respondPromise = Promise.resolve(value);
-            },
-            configurable: true
-          });
-        } catch {
-          // Ignore non-extensible event objects
+        const decorate = (event: Event): void => {
+          try {
+            Object.defineProperty(event, "agentInvoked", {
+              value: true,
+              configurable: true
+            });
+            Object.defineProperty(event, "respondWith", {
+              value: (value: Promise<unknown> | unknown) => {
+                respondPromise = Promise.resolve(value);
+              },
+              configurable: true
+            });
+          } catch {
+            // Ignore non-extensible event objects
+          }
+        };
+
+        let notCancelled: boolean;
+        if (typeof form.requestSubmit === "function") {
+          // requestSubmit() fires a real, trusted-path submit (constraint validation,
+          // submitter, and the browser's default navigation for plain HTML forms).
+          // A synthetic dispatchEvent("submit") never submits a form without JS.
+          let seen: Event | undefined;
+          const onSubmit = (event: Event): void => {
+            seen = event;
+            decorate(event);
+          };
+          form.addEventListener("submit", onSubmit, { capture: true });
+          try {
+            try {
+              form.requestSubmit(isSubmitButton(submitter, form) ? submitter : undefined);
+            } catch {
+              form.requestSubmit();
+            }
+          } finally {
+            form.removeEventListener("submit", onSubmit, { capture: true });
+          }
+          if (!seen) {
+            const invalid: DeclarativeFormToolResult = {
+              toolName,
+              submitted: false,
+              values: applied,
+              reason: "validation_failed"
+            };
+            return invalid;
+          }
+          notCancelled = !seen.defaultPrevented;
+        } else {
+          const submitEvent = createSubmitEvent(submitter);
+          decorate(submitEvent);
+          notCancelled = form.dispatchEvent(submitEvent);
         }
 
-        const notCancelled = form.dispatchEvent(submitEvent);
         if (respondPromise !== undefined) {
           return await respondPromise;
         }

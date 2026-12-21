@@ -8,6 +8,7 @@ import {
   createAgentBridge,
   createVercelAITools,
   sanitizeAgentOutput,
+  scanDeclarativeTools,
   type JsonSchemaObject,
   type NativeErrorDetails,
   type NativeModelContextTool
@@ -262,6 +263,68 @@ describe("v1.5.0 deep review pass", () => {
       expect(Object.getOwnPropertyDescriptor(args, "__proto__")?.value).toEqual(["a", "b"]);
       expect(args.q).toBe("hello");
       bridge.destroy();
+    });
+  });
+
+  describe("declarative forms", () => {
+    it("D1. submits plain HTML forms with requestSubmit() (real submit path) and decorates the real event", async () => {
+      document.body.innerHTML = `
+        <form toolname="newsletter" tooldescription="Subscribe" toolautosubmit action="/subscribe">
+          <input name="email" type="email" />
+          <button type="submit" id="go">Go</button>
+        </form>`;
+      const form = document.querySelector("form")!;
+      const seen: Array<{ agentInvoked?: boolean; submitter?: unknown }> = [];
+      form.addEventListener("submit", (event) => {
+        seen.push({
+          agentInvoked: (event as Event & { agentInvoked?: boolean }).agentInvoked,
+          submitter: (event as SubmitEvent).submitter
+        });
+        event.preventDefault();
+      });
+      const requestSubmit = vi.spyOn(form, "requestSubmit");
+
+      const bridge = createAgentBridge({ exposeGlobal: false, defaultConfirm: "never" });
+      const stop = scanDeclarativeTools({ bridge, root: document });
+      const result = await bridge.callTool("newsletter", { email: "a@b.co" });
+
+      expect(requestSubmit).toHaveBeenCalledWith(document.getElementById("go"));
+      expect(seen).toEqual([{ agentInvoked: true, submitter: document.getElementById("go") }]);
+      expect(result).toMatchObject({
+        ok: true,
+        data: { submitted: true, defaultPrevented: true, values: { email: "a@b.co" } }
+      });
+      stop();
+      bridge.destroy();
+      document.body.innerHTML = "";
+    });
+
+    it("D2. reports validation_failed when constraint validation blocks the submit", async () => {
+      document.body.innerHTML = `
+        <form toolname="signup" tooldescription="Sign up" toolautosubmit>
+          <input name="name" />
+          <input name="code" pattern="[0-9]{4}" />
+          <button type="submit">Go</button>
+        </form>`;
+      const onSubmit = vi.fn((e: Event) => e.preventDefault());
+      document.querySelector("form")!.addEventListener("submit", onSubmit);
+      const bridge = createAgentBridge({ exposeGlobal: false, defaultConfirm: "never" });
+      const stop = scanDeclarativeTools({ bridge, root: document });
+
+      // The derived schema enforces the pattern, so bypass it by leaving the field
+      // invalid through a value the browser rejects but the schema never sees.
+      const input = document.querySelector<HTMLInputElement>('input[name="code"]')!;
+      input.setCustomValidity("server says no");
+      const result = await bridge.callTool("signup", { name: "Ada" });
+
+      expect(onSubmit).not.toHaveBeenCalled();
+      expect(result).toMatchObject({
+        ok: true,
+        data: { submitted: false, reason: "validation_failed", values: { name: "Ada" } }
+      });
+      stop();
+      bridge.destroy();
+      document.body.innerHTML = "";
     });
   });
 
