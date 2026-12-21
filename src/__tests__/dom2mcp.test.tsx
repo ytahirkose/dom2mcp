@@ -3148,7 +3148,8 @@ describe("dom2mcp core, security, WebMCP, Playwright, CLI & React bindings", () 
         type: "string",
         description: "Search keywords",
         minLength: 2,
-        pattern: "^[a-zA-Z0-9 ]+$"
+        // HTML `pattern` is anchored the way browsers apply it: ^(?:...)$ (v1.6.0+)
+        pattern: "^(?:^[a-zA-Z0-9 ]+$)$"
       });
       expect(searchTool?.inputSchema.properties?.maxPrice).toMatchObject({
         type: "number",

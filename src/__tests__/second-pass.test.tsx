@@ -4,6 +4,7 @@ import { z } from "zod";
 import { createDom2McpServer, handleMcpMessage } from "../cli";
 import {
   createAgentBridge,
+  scanDeclarativeTools,
   validateArgs,
   type NativeModelContextTool
 } from "../index";
@@ -93,6 +94,167 @@ describe("v1.6.0 second review pass", () => {
           pattern
         ).resolves.toMatchObject({ success: true });
       }
+    });
+  });
+
+  describe("declarative forms", () => {
+    it("B6. exports HTML pattern anchored like the browser applies it and rejects partial matches", async () => {
+      document.body.innerHTML = `
+        <form toolname="zip" tooldescription="Zip" toolautosubmit>
+          <input name="zip" pattern="\\d{5}" required />
+          <input name="bad" pattern="(" />
+          <button type="submit">Go</button>
+        </form>`;
+      const onSubmit = vi.fn((e: Event) => e.preventDefault());
+      document.querySelector("form")!.addEventListener("submit", onSubmit);
+      const bridge = createAgentBridge({ exposeGlobal: false, defaultConfirm: "never" });
+      const stop = scanDeclarativeTools({ bridge, root: document });
+      const props = bridge.listTools()[0]!.inputSchema.properties!;
+      expect(props.zip!.pattern).toBe("^(?:\\d{5})$");
+      expect(props.bad).not.toHaveProperty("pattern");
+
+      const res = await bridge.callTool("zip", { zip: "abc12345x" });
+      expect(res).toMatchObject({ ok: false, code: "VALIDATION_ERROR" });
+      expect(onSubmit).not.toHaveBeenCalled();
+      await expect(bridge.callTool("zip", { zip: "12345" })).resolves.toMatchObject({
+        ok: true,
+        data: { submitted: true }
+      });
+      stop();
+      bridge.destroy();
+    });
+
+    it("B7. reports the real submit even when an ancestor capture listener stops propagation, and respondWith works for capture handlers", async () => {
+      document.body.innerHTML = `
+        <div id="root">
+          <form toolname="t2" tooldescription="d" toolautosubmit><input name="a" /><button type="submit">Go</button></form>
+        </div>`;
+      const handled = vi.fn();
+      document.getElementById("root")!.addEventListener(
+        "submit",
+        (event) => {
+          handled((event as Event & { agentInvoked?: boolean }).agentInvoked);
+          event.preventDefault();
+          event.stopPropagation();
+        },
+        { capture: true }
+      );
+      const bridge = createAgentBridge({ exposeGlobal: false, defaultConfirm: "never" });
+      const stop = scanDeclarativeTools({ bridge, root: document });
+      const res = await bridge.callTool("t2", { a: "x" });
+      expect(handled).toHaveBeenCalledWith(true);
+      expect(res).toMatchObject({ ok: true, data: { submitted: true, defaultPrevented: true } });
+      stop();
+
+      // document-level capture handler answering through respondWith
+      document.body.innerHTML = `<form toolname="t3" tooldescription="d" toolautosubmit><button type="submit">Go</button></form>`;
+      const onDocSubmit = (event: Event) => {
+        event.preventDefault();
+        (event as Event & { respondWith?: (v: unknown) => void }).respondWith?.(
+          Promise.resolve({ answer: 42 })
+        );
+      };
+      document.addEventListener("submit", onDocSubmit, { capture: true });
+      const stop2 = scanDeclarativeTools({ bridge, root: document });
+      await expect(bridge.callTool("t3", {})).resolves.toMatchObject({
+        ok: true,
+        data: { answer: 42 }
+      });
+      document.removeEventListener("submit", onDocSubmit, { capture: true });
+      stop2();
+      bridge.destroy();
+    });
+
+    it("F1. observe: tracks added/removed/renamed forms with one re-scan per microtask batch and disconnects on cleanup", async () => {
+      const disconnect = vi.spyOn(MutationObserver.prototype, "disconnect");
+      const bridge = createAgentBridge({ exposeGlobal: false, defaultConfirm: "never" });
+      const register = vi.spyOn(bridge, "registerTool");
+      const stop = scanDeclarativeTools({ bridge, root: document, observe: true });
+      expect(bridge.listTools()).toHaveLength(0);
+
+      // Many synchronous mutations -> a single re-scan
+      for (let i = 0; i < 20; i += 1) {
+        const form = document.createElement("form");
+        form.setAttribute("toolname", `f${i}`);
+        form.setAttribute("tooldescription", `Form ${i}`);
+        form.innerHTML = `<input name="q" />`;
+        document.body.appendChild(form);
+      }
+      const listSpy = vi.spyOn(bridge, "listTools");
+      await flush();
+      expect(listSpy).toHaveBeenCalledTimes(1); // one takenNames snapshot = one re-scan
+      expect(register).toHaveBeenCalledTimes(20);
+      expect(bridge.listTools()).toHaveLength(20);
+
+      // Rename, change controls, remove
+      const forms = Array.from(document.querySelectorAll("form"));
+      forms[0]!.setAttribute("toolname", "renamed");
+      forms[1]!.insertAdjacentHTML("beforeend", `<input name="extra" required />`);
+      forms[2]!.remove();
+      await flush();
+      const names = bridge.listTools().map((t) => t.name);
+      expect(names).toContain("renamed");
+      expect(names).not.toContain("f0");
+      expect(names).not.toContain("f2");
+      expect(bridge.listTools().find((t) => t.name === "f1")!.inputSchema.required).toEqual(["extra"]);
+
+      stop();
+      expect(disconnect).toHaveBeenCalledTimes(1);
+      expect(bridge.listTools()).toHaveLength(0);
+      // No re-scan after cleanup
+      document.body.appendChild(Object.assign(document.createElement("form"), {}));
+      document.querySelector("form")!.setAttribute("toolname", "late");
+      await flush();
+      expect(bridge.listTools()).toHaveLength(0);
+      bridge.destroy();
+    });
+
+    it("F2. emitActivityEvents: fallback-only toolactivated/toolcancel + data attributes, never with native WebMCP", async () => {
+      document.body.innerHTML = `<form toolname="draft" tooldescription="Draft"><input name="q" /><button type="submit">Go</button></form>`;
+      const form = document.querySelector("form")!;
+      const events: string[] = [];
+      const onActivated = (e: Event) => events.push(`activated:${(e as Event & { toolName?: string }).toolName}`);
+      const onCancel = (e: Event) => events.push(`cancel:${(e as Event & { toolName?: string }).toolName}`);
+      window.addEventListener("toolactivated", onActivated);
+      window.addEventListener("toolcancel", onCancel);
+      const addSpy = vi.spyOn(window, "addEventListener");
+      const removeSpy = vi.spyOn(window, "removeEventListener");
+
+      const bridge = createAgentBridge({ exposeGlobal: false, defaultConfirm: "never" });
+      let stop = scanDeclarativeTools({ bridge, root: document, emitActivityEvents: true });
+      await bridge.callTool("draft", { q: "hi" });
+      expect(events).toEqual(["activated:draft"]);
+      expect(form.hasAttribute("data-tool-form-active")).toBe(true);
+      expect(form.querySelector("button")!.hasAttribute("data-tool-submit-active")).toBe(true);
+      form.reset();
+      expect(events).toEqual(["activated:draft", "cancel:draft"]);
+      expect(form.hasAttribute("data-tool-form-active")).toBe(false);
+      expect(removeSpy.mock.calls.length).toBe(addSpy.mock.calls.length);
+
+      // Cleanup while active removes the listeners and attributes
+      await bridge.callTool("draft", { q: "again" });
+      stop();
+      expect(form.hasAttribute("data-tool-form-active")).toBe(false);
+      expect(removeSpy.mock.calls.length).toBe(addSpy.mock.calls.length);
+
+      // Native WebMCP present -> nothing emitted
+      events.length = 0;
+      setDocumentModelContext({ registerTool: () => Promise.resolve() });
+      stop = scanDeclarativeTools({ bridge, root: document, emitActivityEvents: true });
+      await bridge.callTool("draft", { q: "x" });
+      expect(events).toEqual([]);
+      expect(form.hasAttribute("data-tool-form-active")).toBe(false);
+
+      // Default: off
+      clearModelContext();
+      stop();
+      stop = scanDeclarativeTools({ bridge, root: document });
+      await bridge.callTool("draft", { q: "x" });
+      expect(events).toEqual([]);
+      stop();
+      window.removeEventListener("toolactivated", onActivated);
+      window.removeEventListener("toolcancel", onCancel);
+      bridge.destroy();
     });
   });
 });

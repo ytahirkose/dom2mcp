@@ -1,4 +1,4 @@
-import { getDefaultBridge, type AgentBridge } from "./bridge";
+import { detectWebMcpSupport, getDefaultBridge, type AgentBridge } from "./bridge";
 import type { ConfirmPolicy, JsonSchemaObject } from "../types";
 
 const TOOL_NAME_RE = /^[a-zA-Z0-9._-]{1,128}$/;
@@ -35,6 +35,28 @@ export interface ScanDeclarativeToolsOptions {
    * discovered forms even when `toolautosubmit` is absent.
    */
   submitWithoutAutoSubmit?: boolean;
+  /**
+   * Keep watching `root` with a `MutationObserver` (default: `false`). Forms that are
+   * added later (SPA routes, modals) are registered, removed or renamed forms are
+   * unregistered, and a form whose controls change is re-registered with a fresh
+   * schema. Mutations are batched: at most one re-scan per microtask. The returned
+   * cleanup function disconnects the observer. No-op where `MutationObserver` is
+   * unavailable (SSR).
+   */
+  observe?: boolean;
+  /**
+   * Fallback-only activity signals (default: `false`). While a discovered form is
+   * being filled by an agent, sets `data-tool-form-active` on the `<form>` and
+   * `data-tool-submit-active` on its submit button (stand-ins for Chrome's
+   * `:tool-form-active` / `:tool-submit-active` pseudo-classes, which cannot be
+   * polyfilled), and dispatches `toolactivated` / `toolcancel` events (with a
+   * `toolName` property, like Chrome's) on `window`. The attributes clear on submit
+   * or reset; a reset also dispatches `toolcancel`.
+   *
+   * Never active when native WebMCP (`document.modelContext` / `navigator.modelContext`)
+   * is present, so Chrome's own events are not duplicated.
+   */
+  emitActivityEvents?: boolean;
 }
 
 /**
@@ -295,12 +317,32 @@ function buildFieldSchema(
   else if (isRequired) schema.minLength = 1;
   if (maxLength !== undefined) schema.maxLength = maxLength;
 
-  const pattern = first.getAttribute("pattern");
-  if (pattern && pattern.length <= MAX_PATTERN_LENGTH) {
+  const pattern = toJsonSchemaPattern(first.getAttribute("pattern"));
+  if (pattern !== undefined) {
     schema.pattern = pattern;
   }
 
   return { schema: applyMeta(schema), required: isRequired };
+}
+
+/**
+ * HTML `pattern` must match the WHOLE value (`^(?:pattern)$`, compiled with the `v`
+ * flag), while JSON Schema `pattern` is unanchored. Anchors the pattern so the
+ * advertised schema matches what the browser enforces, and drops patterns the
+ * browser itself would ignore (invalid regex).
+ */
+function toJsonSchemaPattern(raw: string | null): string | undefined {
+  if (!raw || raw.length > MAX_PATTERN_LENGTH) return undefined;
+  const anchored = `^(?:${raw})$`;
+  for (const flags of ["v", "u"]) {
+    try {
+      new RegExp(anchored, flags);
+      return anchored;
+    } catch {
+      // `v` is unsupported on older engines (e.g. Node 18) or the pattern is invalid
+    }
+  }
+  return undefined;
 }
 
 function deriveFormSchema(form: HTMLFormElement): {
@@ -498,17 +540,48 @@ function collectDeclarativeForms(root: ParentNode): HTMLFormElement[] {
   return found;
 }
 
+function getEventView(form: HTMLFormElement): EventTarget {
+  const view = form.ownerDocument?.defaultView;
+  return view && typeof view.addEventListener === "function" ? view : form;
+}
+
+function dispatchToolEvent(form: HTMLFormElement, type: string, toolName: string): void {
+  const view = form.ownerDocument?.defaultView;
+  if (!view || typeof view.dispatchEvent !== "function") return;
+  const EventCtor = (view as unknown as { Event?: typeof Event }).Event ?? Event;
+  const event = new EventCtor(type);
+  try {
+    Object.defineProperty(event, "toolName", { value: toolName, enumerable: true });
+  } catch {
+    // Ignore non-extensible event objects
+  }
+  view.dispatchEvent(event);
+}
+
+interface RegisteredForm {
+  toolName: string;
+  description: string;
+  autoSubmit: boolean;
+  schemaKey: string;
+  unregister: () => void;
+  /** Clears fallback activity state (attributes + listeners), if any. */
+  clearActivity: () => void;
+}
+
 /**
  * Discovers declarative WebMCP `<form toolname="..." tooldescription="...">` elements
  * inside `root` (default: `document`), derives strict JSON Schemas from their form
- * controls (`input`, `textarea`, `select`, checkbox/radio groups, `min`/`max`/`pattern`,
- * `required`, `[toolparamdescription]`, `[toolparamtitle]`), and registers them on
- * `bridge` (default: `getDefaultBridge()`).
+ * controls (`input`, `textarea`, `select`, checkbox/radio groups, `min`/`max`, anchored
+ * `pattern`, `required`, `[toolparamdescription]`, legacy `[toolparamtitle]`), and
+ * registers them on `bridge` (default: `getDefaultBridge()`).
  *
  * Handlers populate controls using native prototype value/checked setters so React
- * controlled inputs update reliably, dispatch `input`/`change` events, and dispatch
- * `submit` (via `SubmitEvent` when available) when `toolautosubmit` is present.
- * Returns an idempotent cleanup function that unregisters all tools registered by this call.
+ * controlled inputs update reliably, dispatch `input`/`change` events, and submit with
+ * `form.requestSubmit()` when `toolautosubmit` is present (`agentInvoked` /
+ * `respondWith` are set on the real submit event before any page listener sees it).
+ * With `observe: true` forms added/removed/changed later are tracked.
+ * Returns an idempotent cleanup function that unregisters all tools registered by this
+ * call (and disconnects the observer).
  */
 export function scanDeclarativeTools(
   options: ScanDeclarativeToolsOptions = {}
@@ -522,27 +595,51 @@ export function scanDeclarativeTools(
   const bridge = options.bridge ?? getDefaultBridge();
   const skipExisting = options.skipExisting ?? true;
   const submitWithoutAutoSubmit = options.submitWithoutAutoSubmit ?? false;
-  const existingNames = skipExisting
-    ? new Set(bridge.listTools().map((t) => t.name))
-    : null;
+  const emitActivityEvents = options.emitActivityEvents ?? false;
+  const owned = new Map<HTMLFormElement, RegisteredForm>();
 
-  const forms = collectDeclarativeForms(root);
-  const unregisters: Array<() => void> = [];
-
-  for (const form of forms) {
+  const registerForm = (form: HTMLFormElement, takenNames: Set<string> | null): void => {
     const toolName = form.getAttribute("toolname")?.trim() ?? "";
     const description = form.getAttribute("tooldescription")?.trim() ?? "";
     if (!toolName || !description || !TOOL_NAME_RE.test(toolName)) {
-      continue;
+      return;
     }
-    if (existingNames?.has(toolName)) {
-      continue;
+    if (takenNames?.has(toolName)) {
+      return;
     }
-    existingNames?.add(toolName);
+    takenNames?.add(toolName);
 
     const { schema, groups } = deriveFormSchema(form);
     const autoSubmit = isAutoSubmitEnabled(form);
     const shouldSubmit = autoSubmit || submitWithoutAutoSubmit;
+
+    let clearActivity: () => void = () => undefined;
+    const activate = (submitter: HTMLElement | null): void => {
+      clearActivity();
+      if (!emitActivityEvents || detectWebMcpSupport().hasModelContext) return;
+      form.setAttribute("data-tool-form-active", "");
+      submitter?.setAttribute("data-tool-submit-active", "");
+      const view = getEventView(form);
+      const onSubmit = (event: Event): void => {
+        if (event.target === form) clearActivity();
+      };
+      const onReset = (event: Event): void => {
+        if (event.target !== form) return;
+        clearActivity();
+        dispatchToolEvent(form, "toolcancel", toolName);
+      };
+      // Capture on the window so the state clears even if a page handler stops propagation.
+      view.addEventListener("submit", onSubmit, true);
+      view.addEventListener("reset", onReset, true);
+      clearActivity = () => {
+        view.removeEventListener("submit", onSubmit, true);
+        view.removeEventListener("reset", onReset, true);
+        form.removeAttribute("data-tool-form-active");
+        submitter?.removeAttribute("data-tool-submit-active");
+        clearActivity = () => undefined;
+      };
+      dispatchToolEvent(form, "toolactivated", toolName);
+    };
 
     const unregister = bridge.registerTool<Record<string, unknown>, unknown>({
       name: toolName,
@@ -551,6 +648,9 @@ export function scanDeclarativeTools(
       ...(options.confirm !== undefined ? { confirm: options.confirm } : {}),
       consequentialHint: shouldSubmit,
       handler: async (args) => {
+        const submitter = findSubmitter(form);
+        activate(submitter);
+
         const applied: Record<string, unknown> = {};
         if (args && typeof args === "object") {
           for (const [name, controls] of groups.entries()) {
@@ -562,7 +662,6 @@ export function scanDeclarativeTools(
           }
         }
 
-        const submitter = findSubmitter(form);
         if (!shouldSubmit) {
           submitter?.focus?.();
           const result: DeclarativeFormToolResult = {
@@ -597,12 +696,17 @@ export function scanDeclarativeTools(
           // requestSubmit() fires a real, trusted-path submit (constraint validation,
           // submitter, and the browser's default navigation for plain HTML forms).
           // A synthetic dispatchEvent("submit") never submits a form without JS.
+          // The decorating listener sits on the window in the capture phase so it runs
+          // before every page listener (document/ancestor capture handlers, React's
+          // root listener) and still sees the event if one of them stops propagation.
           let seen: Event | undefined;
+          const view = getEventView(form);
           const onSubmit = (event: Event): void => {
+            if (event.target !== form || seen) return;
             seen = event;
             decorate(event);
           };
-          form.addEventListener("submit", onSubmit, { capture: true });
+          view.addEventListener("submit", onSubmit, true);
           try {
             try {
               form.requestSubmit(isSubmitButton(submitter, form) ? submitter : undefined);
@@ -610,7 +714,7 @@ export function scanDeclarativeTools(
               form.requestSubmit();
             }
           } finally {
-            form.removeEventListener("submit", onSubmit, { capture: true });
+            view.removeEventListener("submit", onSubmit, true);
           }
           if (!seen) {
             const invalid: DeclarativeFormToolResult = {
@@ -627,6 +731,7 @@ export function scanDeclarativeTools(
           decorate(submitEvent);
           notCancelled = form.dispatchEvent(submitEvent);
         }
+        clearActivity();
 
         if (respondPromise !== undefined) {
           return await respondPromise;
@@ -642,15 +747,112 @@ export function scanDeclarativeTools(
       }
     });
 
-    unregisters.push(unregister);
+    owned.set(form, {
+      toolName,
+      description,
+      autoSubmit,
+      schemaKey: JSON.stringify(schema),
+      unregister,
+      clearActivity: () => clearActivity()
+    });
+  };
+
+  const release = (form: HTMLFormElement, entry: RegisteredForm): void => {
+    owned.delete(form);
+    entry.clearActivity();
+    entry.unregister();
+  };
+
+  const takenNamesSnapshot = (): Set<string> | null => {
+    // Includes this scan's own registrations, so a second form with the same
+    // toolname never replaces the first one.
+    return skipExisting ? new Set(bridge.listTools().map((t) => t.name)) : null;
+  };
+
+  const initialTaken = takenNamesSnapshot();
+  for (const form of collectDeclarativeForms(root)) {
+    registerForm(form, initialTaken);
   }
 
   let cleaned = false;
+  let observer: MutationObserver | null = null;
+
+  if (options.observe && typeof MutationObserver !== "undefined") {
+    let scheduled = false;
+    const touched = new Set<Node>();
+
+    const rescan = (): void => {
+      scheduled = false;
+      if (cleaned) return;
+      const changedTargets = Array.from(touched);
+      touched.clear();
+
+      for (const [form, entry] of Array.from(owned.entries())) {
+        const stillPresent =
+          form.isConnected && (root === form || (root as Node).contains?.(form) !== false);
+        const name = form.getAttribute("toolname")?.trim() ?? "";
+        const description = form.getAttribute("tooldescription")?.trim() ?? "";
+        if (
+          !stillPresent ||
+          name !== entry.toolName ||
+          description !== entry.description ||
+          isAutoSubmitEnabled(form) !== entry.autoSubmit
+        ) {
+          release(form, entry);
+          continue;
+        }
+        if (changedTargets.some((node) => node === form || form.contains(node))) {
+          if (JSON.stringify(deriveFormSchema(form).schema) !== entry.schemaKey) {
+            release(form, entry);
+          }
+        }
+      }
+
+      const taken = takenNamesSnapshot();
+      for (const form of collectDeclarativeForms(root)) {
+        if (!owned.has(form)) {
+          registerForm(form, taken);
+        }
+      }
+    };
+
+    observer = new MutationObserver((records) => {
+      for (const record of records) touched.add(record.target);
+      if (scheduled) return;
+      scheduled = true;
+      queueMicrotask(rescan);
+    });
+    observer.observe(root as Node, {
+      subtree: true,
+      childList: true,
+      attributes: true,
+      attributeFilter: [
+        "toolname",
+        "tooldescription",
+        "toolautosubmit",
+        "name",
+        "type",
+        "required",
+        "disabled",
+        "pattern",
+        "min",
+        "max",
+        "minlength",
+        "maxlength",
+        "multiple",
+        "toolparamdescription",
+        "toolparamtitle"
+      ]
+    });
+  }
+
   return () => {
     if (cleaned) return;
     cleaned = true;
-    for (const unregister of unregisters) {
-      unregister();
+    observer?.disconnect();
+    observer = null;
+    for (const [form, entry] of Array.from(owned.entries())) {
+      release(form, entry);
     }
   };
 }
