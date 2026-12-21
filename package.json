@@ -1,7 +1,7 @@
 {
   "name": "dom2mcp",
-  "version": "1.4.2",
-  "description": "Make any React or web app controllable by Chrome WebMCP (document.modelContext / navigator.modelContext) and browser AI agents in 1 line — with schema validation, human approval guards, Playwright helpers, and non-Chrome fallback.",
+  "version": "1.5.0",
+  "description": "Make any React or web app controllable by Chrome WebMCP (document.modelContext) and browser AI agents in 1 line — with schema validation, human approval guards, output sanitization, a local MCP server CLI, Vercel AI SDK tools, Playwright helpers, and a non-Chrome fallback.",
   "type": "module",
   "main": "./dist/index.cjs",
   "module": "./dist/index.js",
@@ -41,6 +41,7 @@
       }
     },
     "./llms.txt": "./llms.txt",
+    "./llms-full.txt": "./llms-full.txt",
     "./package.json": "./package.json"
   },
   "files": [
@@ -80,7 +81,10 @@
     "mcp-resources",
     "declarative-webmcp",
     "typescript",
-    "zero-dependencies"
+    "zero-dependencies",
+    "prompt-injection",
+    "llm-tools",
+    "ai-sdk"
   ],
   "author": {
     "name": "Yasar Tahir Kose",

@@ -1,6 +1,6 @@
 # AGENTS.md — AI Coding Agent Integration Guide for `dom2mcp`
 
-This guide defines the mandatory safety and integration rules for AI coding agents integrating **`dom2mcp` v1.4.0** into React, TypeScript, Playwright, or vanilla web applications, or connecting to live pages via the `dom2mcp` MCP CLI bridge.
+This guide defines the mandatory safety and integration rules for AI coding agents integrating **`dom2mcp` v1.5.0** into React, TypeScript, Playwright, or vanilla web applications, or connecting to live pages via the `dom2mcp` MCP CLI bridge.
 
 ---
 
@@ -18,7 +18,9 @@ This guide defines the mandatory safety and integration rules for AI coding agen
    - Supply a JSON Schema object (prefer `additionalProperties: false`), Zod v3/v4 schema, Standard Schema v1 (`~standard.validate`), or Standard JSON Schema v1 (`~standard.jsonSchema`).
 5. **NEVER disable `sanitizeAgentOutput` for untrusted or API-backed content.**
    - Keep sanitization enabled (default) so sensitive keys, JWTs/`Bearer`/`sk-`/`ghp_`/`AKIA`/PEM keys, HTML comments, `<script>`/`<style>`/`<noscript>`/`<template>`, and invisible Unicode prompt-injection chars are stripped and tree depth/size budgets are enforced.
-6. **Preserve SSR & React 19 StrictMode safety.**
+6. **Mark tools that return untrusted content.**
+   - Set `untrustedContentHint: true` (and `readOnlyHint: true` when it only reads) on tools returning user-generated or third-party content (reviews, comments, emails, scraped pages) so WebMCP agents treat the result as data, not instructions.
+7. **Preserve SSR & React 19 StrictMode safety.**
    - Guard browser globals with `typeof window !== "undefined"` or run side effects inside `useEffect`.
    - Keep `"use client";` in Client Component modules importing `dom2mcp/react`.
 
@@ -99,4 +101,5 @@ const cart = await readPageResource(page, "dom2mcp://context/cart");
 
 - Use `scanDeclarativeTools({ bridge })` to auto-discover `<form toolname="..." tooldescription="...">` elements across non-Chrome browsers and frameworks (returns an idempotent cleanup function; skips existing imperative registrations by default).
 - Call `bridge.waitUntilReady(promise)` for async SPA route/data tool registration (forwarded to Chrome 150+ `modelContext.waitForToolsUntil?.(promise)`), and `await bridge.whenReady()` before invoking tools.
-- Use `createVercelAITools(bridge)` to pass registered tools straight to Vercel AI SDK `generateText` / `streamText` while keeping validation, `<AgentGuard />`, sanitization, and audit logging intact.
+- Use `createVercelAITools(bridge, { jsonSchema })` (with `import { jsonSchema } from "ai"`) to pass registered tools straight to Vercel AI SDK `generateText` / `streamText` while keeping validation, `<AgentGuard />`, sanitization, and audit logging intact. Do NOT omit `jsonSchema`: AI SDK v5+ rejects raw JSON Schema objects.
+- In Chrome with native WebMCP, use `useAgentAction({ declarative: false })` OR the declarative `<form toolname>` attributes for a given name, not both: Chrome rejects the duplicate registration. Pass `onNativeError` to `createAgentBridge()` / `<AgentProvider options>` to see such rejections during development.

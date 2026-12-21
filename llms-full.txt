@@ -1,6 +1,6 @@
-# dom2mcp v1.4.0 — Complete Reference
+# dom2mcp v1.5.0 — Complete Reference
 
-Zero-dependency TypeScript bridge connecting any React 18/19 or web application to Chrome WebMCP (`document.modelContext` / `navigator.modelContext` + declarative `<form toolname="..." tooldescription="...">`), a zero-dependency local stdio MCP CLI (`npx dom2mcp mcp <url>`), and non-Chrome browser AI agents (`window.__DOM2MCP__` + `dom2mcp/playwright`).
+Zero-dependency TypeScript bridge connecting any React 18/19 or web application to Chrome WebMCP (`document.modelContext`, legacy `navigator.modelContext` fallback, + declarative `<form toolname="..." tooldescription="...">`), a zero-dependency local stdio MCP CLI (`npx dom2mcp mcp <url>`), and non-Chrome browser AI agents (`window.__DOM2MCP__` + `dom2mcp/playwright`).
 
 - Live Demo: https://ytahirkose.github.io/dom2mcp/
 - Full Guide: https://github.com/ytahirkose/dom2mcp/blob/main/docs/GUIDE.md
@@ -49,8 +49,19 @@ export interface AgentBridgeOptions {
   autoMount?: boolean; // default: true
   sanitize?: SanitizeOptions | boolean; // default: true
   contextToolName?: string; // default: "get_page_context"
+  // Called when a native WebMCP call throws/rejects (e.g. Chrome rejects a duplicate
+  // name or invalid schema). The fallback registry keeps working either way.
+  onNativeError?: (
+    error: unknown,
+    details: {
+      operation: "registerTool" | "unregisterTool" | "provideContext" | "clearContext" | "waitForToolsUntil";
+      toolName?: string;
+    }
+  ) => void;
 }
 ```
+
+Tool definition hints (all optional booleans): `destructive`, `readOnlyHint`, `consequentialHint`, `untrustedContentHint` (WebMCP: result contains untrusted user/third-party content), `idempotentHint` and `openWorldHint` (MCP exports and the CLI only).
 
 ### `window.__DOM2MCP__` Privilege Model
 
@@ -81,9 +92,9 @@ If multiple `<AgentProvider>` or `AgentBridge` instances mount with `exposeGloba
 
 ---
 
-## 3. Chrome WebMCP 2026 Alignment
+## 3. Chrome WebMCP Alignment (Chrome changelog through Chrome 160)
 
-1. **Namespace Priority**: Checks `document.modelContext` first, then `navigator.modelContext`. `detectWebMcpSupport()` returns:
+1. **Namespace Priority**: Checks `document.modelContext` first (current Chrome), then legacy `navigator.modelContext` (deprecated in Chrome 150, removed in 152). `detectWebMcpSupport()` returns:
    ```ts
    {
      supported: boolean;
@@ -98,9 +109,10 @@ If multiple `<AgentProvider>` or `AgentBridge` instances mount with `exposeGloba
    }
    ```
 2. **Tool Name Validation**: Every registered tool name must match `/^[a-zA-Z0-9._-]{1,128}$/`.
-3. **Annotations & Metadata**: Supports `title`, `outputSchema`, `readOnlyHint`, `destructiveHint` (`destructive`), and `consequentialHint`.
-4. **Cancellation & Fallback**: Registers with `mc.registerTool(nativeTool, { signal })` using an `AbortController`, unregisters via `controller.abort()` + `mc.unregisterTool?.(name)`, wraps native calls in `Promise.resolve(...).catch(() => {})`, and falls back to `mc.provideContext({ tools })` / `mc.clearContext()` when `registerTool` is absent.
-5. **User Interaction Focus**: Calls `client?.requestUserInteraction?.(() => requestHumanApproval(...))` when native WebMCP executes a tool requiring human confirmation. Fails closed unless the callback executes and resolves strictly to `true`.
+3. **Annotations & Metadata**: Supports `title`, `outputSchema`, `readOnlyHint`, `consequentialHint`, `untrustedContentHint` (Chrome 149+), and `destructiveHint` (`destructive`, an MCP annotation also sent to WebMCP).
+4. **Cancellation & Fallback**: Registers with `mc.registerTool(nativeTool, { signal })` using an `AbortController` and unregisters via `controller.abort()` (Chrome removed `unregisterTool()` in 148; it is still called when present). Native failures (sync throws and Promise rejections) are reported to `onNativeError` and never break the fallback. `mc.provideContext({ tools })` / `mc.clearContext()` (removed in Chrome 147) are used only when `registerTool` is absent.
+5. **Agent cancellation**: Chrome 153+ calls `execute(input, { signal })`; the signal is forwarded to `bridge.callTool()`, so a cancelled agent call aborts the pending `<AgentGuard />` approval (`ABORTED`) and the handler's `ctx.signal`.
+5b. **Legacy user interaction**: If the browser passes `client.requestUserInteraction`, approval runs inside it and fails closed unless the callback executes and resolves strictly to `true`.
 6. **Chrome 150+ Readiness Lifecycle**: `bridge.waitUntilReady(promise)` forwards to `mc.waitForToolsUntil?.(promise)` and tracks concurrent readiness promises; `bridge.whenReady()` awaits all registered promises via `Promise.allSettled` (never hangs or rejects).
 
 ### Declarative WebMCP HTML Form Auto-Discovery (`scanDeclarativeTools`)
@@ -117,12 +129,14 @@ const unregister = scanDeclarativeTools({
 
 - Derives strict JSON Schemas (`additionalProperties: false`) from `<input>`, `<textarea>`, `<select>`, radio groups, checkbox groups, `required`, `min`/`max`, `minlength`/`maxlength`, `pattern`, `<label>`, `[toolparamtitle]`, and `[toolparamdescription]`.
 - Uses native prototype value/checked setters + `input`/`change` events so React controlled inputs update cleanly.
-- Dispatches `SubmitEvent` (with `agentInvoked`/`respondWith` support) when `toolautosubmit` is present; otherwise populates fields and focuses the submit button without silently submitting.
+- When `toolautosubmit` is present, submits with `form.requestSubmit(submitter)` (constraint validation + default navigation, so plain HTML forms without JavaScript work) and sets `agentInvoked`/`respondWith` on the real submit event; returns `{ submitted: false, reason: "validation_failed" }` when validation blocks it. Otherwise populates fields and focuses the submit button without submitting (`reason: "toolautosubmit_not_set"`).
+- In Chrome with native declarative WebMCP, the browser already registers these forms; the imperative registration of the same name is rejected natively (visible via `onNativeError`) while `window.__DOM2MCP__` and the CLI still see the tool.
 
 ### Vercel AI SDK Adapter & MCP Resources
 
 - `exportToolsForProvider(tools, "vercel-ai")` / `bridge.exportTools("vercel-ai")` returns `VercelAiExportedTool[]` (`{ name, description, inputSchema }`).
 - `createVercelAITools(bridge?, options?)` returns `{ [toolName]: { description, inputSchema, execute } }` routing every call through `bridge.callTool()` with `abortSignal` forwarding, validation, approval, sanitization, and audit logging.
+- **AI SDK v5+ requires `jsonSchema`**: raw JSON Schema objects are rejected by `asSchema()`. Use `createVercelAITools(bridge, { jsonSchema })` with `import { jsonSchema } from "ai"`. Other options: `include`, `exclude`, `signal`, `timeoutMs`, `throwOnError` (default `true`, throws `[CODE] message`), `rewriteNames` (default `true`, `cart.add` -> `cart_add`), `source`.
 - `bridge.listResources()` / `bridge.readResource(uri)` expose sanitized page contexts at `dom2mcp://context/<encoded-key>` (`mimeType: "application/json"`), advertised via MCP `capabilities.resources: {}` and served by `resources/list` and `resources/read` (returning JSON-RPC `-32002` for unknown URIs).
 
 ---
@@ -197,7 +211,8 @@ Importing `dom2mcp/react` augments `react` types so strict TypeScript accepts:
 `sanitizeAgentOutput(value, options?)` enforces:
 - Tokenized key matching (`password`, `token`, `secret`, `authorization`, `cookie`, `apiKey`, `creditCard`, `ssn`, plus `redactKeys`) without mangling `"secretary"`, `"tokenizer"`, or `"maxTokens"`.
 - Value-level secret redaction (`redactSecrets: true`): JWT (`eyJ...`), `Bearer ...`, `sk-...`, `ghp_...`, `github_pat_...`, `AKIA...`, `-----BEGIN ... PRIVATE KEY-----`.
-- Best-effort prompt-injection / active-HTML stripping (not a full HTML sanitizer): HTML comments (`<!--...-->`), `<script>`, `<style>`, `<noscript>`, `<template>`, `<iframe>`, `<frame>`, `<object>`, `<embed>`, `<applet>`, `<link>`, `<meta>`, `<base>`, inline `on*=` handlers, `javascript:`/`vbscript:`/`data:text/html` URLs, and invisible Unicode (`\u200B-\u200F`, `\u202A-\u202E`, `\u2060-\u206F`, `\uFEFF`, Unicode Tag blocks).
+- Invisible Unicode (`stripInvisibleUnicode`) is removed BEFORE HTML/URL scrubbing so zero-width characters cannot split `<script>`, `on*=` or `javascript:` past the scrubber.
+- Best-effort prompt-injection / active-HTML stripping (not a full HTML sanitizer): HTML comments (`<!--...-->`), `<script>`, `<style>`, `<noscript>`, `<template>`, `<iframe>`, `<frame>`, `<object>`, `<embed>`, `<applet>`, `<link>`, `<meta>`, `<base>`, inline `on*=` handlers, `javascript:`/`vbscript:`/`data:text/html` URLs (HTML attributes, Markdown inline links, Markdown reference definitions; entity-encoded schemes such as `javascript&colon;` included), and invisible Unicode (`\u200B-\u200F`, `\u202A-\u202E`, `\u2060-\u206F`, `\uFEFF`, Unicode Tag blocks).
 - Structural budgets: `maxOutputChars` (`8000`), `maxDepth` (`12`), `maxArrayLength` (`100`), `maxTotalChars` (`32000`), and circular reference breaking (`"[Circular]"`).
 - Thrown `Error.message` strings are sanitized before returning `AgentCallResult.error` or storing `AgentAuditEntry.error`.
 
@@ -238,4 +253,5 @@ npx dom2mcp call http://localhost:3000 search_products '{"query":"keyboard"}'
 
 - Uses project-installed `playwright` / `playwright-core` if resolvable from `cwd`, falling back to local Chrome / Chromium / Edge headless over Node CDP (`fetch` + native `WebSocket`).
 - Lazily connects to `<url>` on the first `tools/list` or `tools/call`, exposes every `window.__DOM2MCP__` tool as a top-level MCP tool plus built-in `dom2mcp_get_context` (`getPageContext(page)`), and forwards `tools/call` into `callPageTool(page, name, args, { source: "mcp-cli" })`.
+- Protocol: negotiates MCP `2025-11-25` (latest), `2025-06-18`, `2025-03-26`, `2024-11-05`. `tools/list` advertises `title`, object `outputSchema`, and `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`). `tools/call` returns a text block plus `structuredContent` for plain-object results.
 - Exported programmatic helpers (`src/cli.ts`): `parseCliArgs`, `runCli`, `handleMcpMessage`, `createDom2McpServer`, `connectToPage`, `isDirectExecution`.

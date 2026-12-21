@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-21
+
+### Security
+- **Zero-width obfuscation bypass (`sanitizeAgentOutput`)**: invisible Unicode was stripped *after* HTML/URL scrubbing, so payloads split by zero-width characters were reassembled after the checks had run (`<scr\u200Bipt>` → `<script>`, `java\u200Bscript:` → `javascript:`, `o\u200Bnclick=` → `onclick=`). Invisible Unicode is now removed first.
+- **Markdown script links (`sanitizeAgentOutput`)**: entity-encoded schemes in Markdown inline links (`[x](javascript&colon;alert(1))`, `[x](java&#115;cript:...)`) and Markdown link reference definitions (`[x]: javascript:...`, `[x]: <javascript:...>`) are now replaced with `#blocked`. The whole destination is replaced, so `[x](javascript:alert(1))` no longer leaves a stray `)`.
+- **`useAgentAction` form args**: a form control named `__proto__` could replace the prototype of the extracted arguments object. Values are now written as own properties.
+
+### Fixed
+- **CJS dual package hazard**: the CommonJS build of `dom2mcp/react` bundled its own copy of the core, so `require("dom2mcp")` and `require("dom2mcp/react")` had different `AgentBridge` classes and default bridges. CJS output now shares one chunk, like the ESM output.
+- **Declarative forms did not submit plain HTML forms**: `scanDeclarativeTools` dispatched a synthetic `submit` event, which never submits a form that has no JavaScript handler, yet reported `submitted: true`. It now calls `form.requestSubmit(submitter)` and sets `agentInvoked` / `respondWith` on the real submit event. When constraint validation blocks the submit, the result is `{ submitted: false, reason: "validation_failed" }`.
+- **WebMCP cancellation**: Chrome 153+ calls `execute(input, { signal })`. The signal is now forwarded to `callTool()`, so an agent-side cancel aborts the pending approval (`ABORTED`) and the handler's `ctx.signal`.
+- **Vercel AI SDK v5+**: AI SDK rejects raw JSON Schema objects as `inputSchema`. `createVercelAITools(bridge, { jsonSchema })` now wraps each schema with the `jsonSchema` helper you pass from `ai` (kept as an injected function so `dom2mcp` stays dependency-free). Without the option the output is unchanged.
+- Tests no longer hardcode the package version; `__DOM2MCP_VERSION__` is injected by Vitest like it is by tsup.
+
+### Added
+- `untrustedContentHint` tool option (WebMCP annotation, Chrome 149+) for tools that return user-generated or third-party content, plus `idempotentHint` / `openWorldHint` (MCP annotations). Available on `registerTool`, `useAgentAction`, MCP exports, and the CLI.
+- `AgentBridgeOptions.onNativeError(error, { operation, toolName })`: reports native WebMCP failures (for example Chrome rejecting a duplicate tool name or an invalid schema) that were previously swallowed.
+- CLI (`dom2mcp mcp`): negotiates MCP `2025-11-25`; advertises object `outputSchema`s and `idempotentHint` / `openWorldHint` in `tools/list`; returns `structuredContent` for plain-object results.
+- `dom2mcp/llms-full.txt` package export.
+- `npm run smoke` (`scripts/smoke.mjs`): loads the built ESM/CJS entry points through the exports map, runs a bridge call without a DOM, and checks `dom2mcp --version`.
+
+### Changed
+- Docs describe the current Chrome WebMCP API (`document.modelContext`, `registerTool(tool, { signal })`, `execute(input, { signal })`) and mark `navigator.modelContext`, `unregisterTool`, `provideContext` / `clearContext`, and `client.requestUserInteraction` as legacy fallbacks. Behaviour for those fallbacks is unchanged.
+- README comparison now includes the official `use-webmcp-tool` hook.
+- CI: `npm ci`, Node 22/24 for the full suite (Vitest 5 needs Node >= 22.12), smoke test and `npm pack --dry-run`, plus a runtime job that runs the smoke test on Node 18/20. Demo deploy uses Node 22.
+- Dev dependencies: Vitest 3 → 5 and patched esbuild (`npm audit`: 0 vulnerabilities). No runtime dependency changes.
+- Demo: `read_reviews` uses `untrustedContentHint`, the review payload demonstrates the zero-width and Markdown-entity bypasses being blocked, the wire trace shows `structuredContent`, and the bridge logs `onNativeError`.
+
 ## [1.4.2] - 2026-12-21
 
 ### Security & Fixes

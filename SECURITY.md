@@ -6,8 +6,8 @@ Only the latest minor release (`1.x`) receives active security fixes.
 
 | Version | Supported |
 | :--- | :--- |
-| `1.4.x` | Yes |
-| `< 1.4` | Upgrade to latest `1.x` |
+| `1.5.x` | Yes |
+| `< 1.5` | Upgrade to latest `1.x` |
 
 ## Security Boundaries & Hardening Guidance
 

@@ -1,6 +1,6 @@
-# dom2mcp (v1.4.0)
+# dom2mcp (v1.5.0)
 
-> Zero-dependency TypeScript bridge making any React or web app controllable by Chrome WebMCP (`document.modelContext` / `navigator.modelContext` + declarative `<form toolname="..." tooldescription="...">`), a local stdio JSON-RPC 2.0 MCP CLI (`npx dom2mcp mcp <url>`), and non-Chrome browser AI agents (`window.__DOM2MCP__`), with schema validation, human-in-the-loop approval guards, Playwright helpers, output sanitization, and audit logging.
+> Zero-dependency TypeScript bridge making any React or web app controllable by Chrome WebMCP (`document.modelContext`, legacy `navigator.modelContext` fallback, + declarative `<form toolname="..." tooldescription="...">`), a local stdio JSON-RPC 2.0 MCP CLI (`npx dom2mcp mcp <url>`), and non-Chrome browser AI agents (`window.__DOM2MCP__`), with schema validation, human-in-the-loop approval guards, Playwright helpers, output sanitization, and audit logging.
 
 - Live Demo: https://ytahirkose.github.io/dom2mcp/
 - Full Guide: https://github.com/ytahirkose/dom2mcp/blob/main/docs/GUIDE.md
@@ -37,15 +37,26 @@ function OrderForm() {
 }
 ```
 
-## Chrome WebMCP 2026 Spec Alignment
+## Vercel AI SDK (copy-paste)
+
+```ts
+import { generateText, jsonSchema } from "ai";
+import { createVercelAITools } from "dom2mcp";
+// AI SDK v5+ rejects raw JSON Schema objects: always pass `jsonSchema` from "ai".
+const result = await generateText({ model, tools: createVercelAITools(bridge, { jsonSchema }), prompt });
+```
+
+## Chrome WebMCP Alignment (Chrome changelog through Chrome 160)
 
 - Readiness lifecycle (Chrome 150+): `bridge.waitUntilReady(promise)` forwards to `modelContext.waitForToolsUntil?.(promise)` and tracks concurrent promises; `bridge.whenReady()` resolves once all settle (never rejects or hangs) and is exposed on `window.__DOM2MCP__.whenReady()`.
-- Declarative form auto-discovery: `scanDeclarativeTools({ root?, bridge?, skipExisting?, confirm?, submitWithoutAutoSubmit? })` scans `<form toolname="..." tooldescription="...">`, derives strict JSON Schema from controls, updates React controlled inputs via native setters, honors `toolautosubmit` (`SubmitEvent` + `agentInvoked`/`respondWith`), and returns an idempotent cleanup function.
+- Declarative form auto-discovery: `scanDeclarativeTools({ root?, bridge?, skipExisting?, confirm?, submitWithoutAutoSubmit? })` scans `<form toolname="..." tooldescription="...">`, derives strict JSON Schema from controls, updates React controlled inputs via native setters, honors `toolautosubmit` (real `form.requestSubmit()` + `agentInvoked`/`respondWith` on the submit event; returns `reason: "validation_failed"` when constraint validation blocks it), and returns an idempotent cleanup function.
 - Vercel AI SDK & MCP Resources: `exportToolsForProvider(tools, "vercel-ai")` / `createVercelAITools(bridge, options)` expose `{ description, inputSchema, execute }` routed through `bridge.callTool()`; `bridge.listResources()` / `bridge.readResource(uri)` expose sanitized `dom2mcp://context/<encoded-key>` JSON resources served by MCP `resources/list` and `resources/read` (`-32002` for unknown URIs).
-- Namespace order: checks `document.modelContext` first, then `navigator.modelContext`; `detectWebMcpSupport()` reports `namespace: "document" | "navigator" | null`.
-- Native registration: calls `registerTool(tool, { signal })` with `AbortController` cleanup, guards sync/async rejections (`Promise.resolve(...).catch(() => {})`), calls `unregisterTool(name)`, and falls back to `provideContext({ tools })` / `clearContext()` when `registerTool` is absent.
-- Tab-focus confirmation: passes WebMCP's 2nd `execute(args, client)` parameter (`client?.requestUserInteraction?.(...)`) around `requestHumanApproval`.
-- Tool contract: validates names eagerly against `/^[a-zA-Z0-9._-]{1,128}$/` and emits optional `title`, `outputSchema`, and annotations (`readOnlyHint`, `destructiveHint`, `consequentialHint`).
+- Namespace order: checks `document.modelContext` first (current Chrome), then legacy `navigator.modelContext` (removed in Chrome 152); `detectWebMcpSupport()` reports `namespace: "document" | "navigator" | null`.
+- Native registration: calls `registerTool(tool, { signal })` and unregisters by aborting the signal (`unregisterTool()` was removed in Chrome 148; still called when present). Falls back to `provideContext({ tools })` / `clearContext()` only on legacy builds without `registerTool`. Native sync/async failures are reported to `onNativeError(error, { operation, toolName })` and never break the fallback registry.
+- Cancellation: Chrome 153+ calls `execute(input, { signal })`; the signal is forwarded to `callTool()` so agent cancellation aborts the approval prompt and the handler's `ctx.signal`.
+- Legacy confirmation: if the browser passes `client.requestUserInteraction`, approval runs inside it and fails closed unless it resolves strictly to `true`.
+- Tool contract: validates names eagerly against `/^[a-zA-Z0-9._-]{1,128}$/` and emits optional `title`, `outputSchema`, and annotations (`readOnlyHint`, `consequentialHint`, `untrustedContentHint` for WebMCP; `destructiveHint`, `idempotentHint`, `openWorldHint` for MCP).
+- Set `untrustedContentHint: true` on tools that return user-generated or third-party content (reviews, emails, scraped HTML).
 
 ## Privilege Isolation & React 18/19 Safety
 
@@ -55,6 +66,10 @@ function OrderForm() {
 - `useAgentAction` moves ref mutations out of render (`useLayoutEffect`), tracks `isRunning` / `lastResult` / `lastError` reactively even when invoked by Chrome WebMCP or `window.__DOM2MCP__.callTool()`, uses a granular `useSyncExternalStore` selector for `webMcpSupported`, re-registers when dynamic schemas change, and attaches `formProps.onSubmit` (`preventDefault()`, `FormData` coercion, `toolautosubmit`, and WebMCP `event.agentInvoked` / `event.respondWith()`).
 - JSX module augmentation (`src/react/jsx.d.ts`) types `toolname`, `tooldescription`, `toolautosubmit`, `toolparamdescription`, and `toolparamtitle` on React form/input/select/textarea elements.
 
+## MCP CLI Protocol
+
+- `dom2mcp mcp <url>` negotiates MCP `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`; object tool results are returned as both a text block and `structuredContent`; object `outputSchema`s are advertised in `tools/list`.
+
 ## Universal Schema Engine
 
 - `toJsonSchema(schema)` order: Standard JSON Schema v1 (`~standard.jsonSchema.input({ target: "draft-2020-12" })`) -> native `.toJSONSchema()` -> duck-typed Zod v3/v4 (`ZodObject`, `ZodString`, `ZodNumber` inclusive/exclusive bounds, `ZodBoolean`, `ZodEnum`, `ZodNativeEnum`, `ZodLiteral`, `ZodArray`, `ZodTuple` `prefixItems`, `ZodRecord` `additionalProperties`, `ZodUnion`/`ZodDiscriminatedUnion` `anyOf`, `ZodEffects`/`ZodPipe`/`ZodTransform`, Zod v4 `catchall: never`) -> Standard Schema v1 -> plain JSON Schema.
@@ -63,7 +78,7 @@ function OrderForm() {
 ## Security, HITL, Observability & Error Codes
 
 - Human approval policies: `confirm: "never" | "destructive" | "always"`, `approvalTimeoutMs`, `AbortSignal`, and portaled `<AgentGuard />` (`useId()`, Tab focus trap, focus restoration, Escape-to-reject).
-- `sanitizeAgentOutput`: tokenized sensitive key matching (avoids `"secretary"` / `"tokenizer"` false positives), value-level secret redaction (JWT `eyJ...`, `Bearer ...`, `sk-...`, `ghp_...`, `github_pat_...`, `AKIA...`, PEM private keys), HTML comment (`<!--...-->`) + `<script>`/`<style>`/`<noscript>`/`<template>` + invisible Unicode stripping, `Error.message` sanitization, `maxOutputChars`, `maxDepth`, `maxArrayLength`, `maxTotalChars`, and circular ref breaking.
+- `sanitizeAgentOutput`: invisible Unicode is stripped before HTML/URL scrubbing; script URLs are blocked in HTML attributes, Markdown links, and Markdown reference definitions (entity-encoded schemes included); tokenized sensitive key matching (avoids `"secretary"` / `"tokenizer"` false positives), value-level secret redaction (JWT `eyJ...`, `Bearer ...`, `sk-...`, `ghp_...`, `github_pat_...`, `AKIA...`, PEM private keys), HTML comment (`<!--...-->`) + `<script>`/`<style>`/`<noscript>`/`<template>` + invisible Unicode stripping, `Error.message` sanitization, `maxOutputChars`, `maxDepth`, `maxArrayLength`, `maxTotalChars`, and circular ref breaking.
 - Audit & inspection: sliding-window rate limiter (`maxCallsPerMinute`), `setContext`/`useAgentContext` (`get_page_context`), structured `getAuditLog()`, and portaled `<AgentXRay />` pulsing `[data-agent-action]` targets.
 - Error codes: `TOOL_NOT_FOUND`, `RATE_LIMIT_EXCEEDED`, `VALIDATION_ERROR`, `APPROVAL_REJECTED`, `APPROVAL_TIMEOUT`, `EXECUTION_TIMEOUT`, `EXECUTION_ERROR`, `ABORTED`, `BRIDGE_UNMOUNTED`, `BRIDGE_NOT_FOUND`.
 - 100% SSR-safe (`typeof window !== "undefined"`, `renderToString` compatible).

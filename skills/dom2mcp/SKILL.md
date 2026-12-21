@@ -1,9 +1,9 @@
 ---
 name: dom2mcp
-description: Safely expose React and web app actions/forms to Chrome WebMCP (document.modelContext / navigator.modelContext) and non-Chrome browser AI agents with schema validation, Playwright helpers, and human approval guards.
+description: Safely expose React and web app actions/forms to Chrome WebMCP (document.modelContext, legacy navigator.modelContext) and non-Chrome browser AI agents with schema validation, Playwright helpers, and human approval guards.
 ---
 
-# `dom2mcp` Integration Skill (v1.4.0)
+# `dom2mcp` Integration Skill (v1.5.0)
 
 Use this skill when making a React, TypeScript, or vanilla web application controllable by browser AI agents or connecting an MCP client directly via `npx dom2mcp mcp <url>`.
 
@@ -70,7 +70,8 @@ Use `useAgentContext(key, value, description)` for non-sensitive UI state (activ
 
 - Call `const cleanup = scanDeclarativeTools({ bridge })` to polyfill `<form toolname="..." tooldescription="...">` (`[toolparamdescription]`, `toolautosubmit`) across all browsers and frameworks.
 - Call `bridge.waitUntilReady(promise)` during async SPA tool registration (forwards to Chrome 150+ `modelContext.waitForToolsUntil?.(promise)`), and `await bridge.whenReady()` (or `waitForPageReady(page)`) before listing/calling tools.
-- Pass `createVercelAITools(bridge)` directly into Vercel AI SDK `generateText` / `streamText` so every execution stays protected by validation, `<AgentGuard />`, sanitization, and audit logging.
+- Pass `createVercelAITools(bridge, { jsonSchema })` (`import { jsonSchema } from "ai"`) into Vercel AI SDK `generateText` / `streamText` so every execution stays protected by validation, `<AgentGuard />`, sanitization, and audit logging. AI SDK v5+ rejects raw JSON Schema objects, so `jsonSchema` is required there.
+- Set `untrustedContentHint: true` on tools returning user-generated or third-party content.
 
 ## Step 6: Anti-Patterns to Avoid
 
