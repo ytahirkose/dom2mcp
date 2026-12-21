@@ -3,6 +3,7 @@ import type {
   JsonSchemaObject,
   StandardSchemaIssue,
   StandardSchemaLike,
+  ZodLikeSafeParseResult,
   ZodLikeSchema
 } from "../types";
 
@@ -216,10 +217,142 @@ function isUnboundedQuantifierAt(pattern: string, idx: number): boolean {
   return false;
 }
 
+interface PatternGroupState {
+  start: number;
+  hasUnboundedQuantifier: boolean;
+  /** This group or a nested group has an alternation whose branches can overlap. */
+  overlap: boolean;
+}
+
+/** Character-class escapes that match more than one character. */
+const CLASS_ESCAPE_RE = /^[dDwWsSpP]$/;
+
+/**
+ * Returns the first atom of a regex branch: `{ literal }` for a single literal
+ * character, `{ source }` for a class-like atom (`.`, `[...]`, `\d`, ...), or
+ * `null` when the first atom cannot be determined cheaply (empty branch, nested
+ * group, anchors, backreferences) — callers treat `null` as "may overlap".
+ */
+function firstAtomOfBranch(branch: string): { literal?: string; source?: string } | null {
+  const atom = readFirstAtom(branch);
+  if (!atom) return null;
+  // An optional first atom (`a?`, `a*`, `a{0,2}`) means the branch can start with
+  // whatever follows it, so the first character is unknown.
+  const after = branch.slice(atom.length);
+  if (/^(?:[?*]|\{0[,}])/.test(after)) return null;
+  return atom.atom;
+}
+
+function readFirstAtom(
+  branch: string
+): { atom: { literal?: string; source?: string }; length: number } | null {
+  if (branch.length === 0) return null;
+  const ch = branch[0]!;
+  if (ch === "\\") {
+    const next = branch[1];
+    if (next === undefined) return null;
+    if (CLASS_ESCAPE_RE.test(next)) {
+      if (next === "p" || next === "P") return null;
+      return { atom: { source: `\\${next}` }, length: 2 };
+    }
+    if (/[0-9bBkcxu]/.test(next)) return null;
+    // Escaped metacharacter or control escape, e.g. `\.` / `\-` / `\n`
+    if (next === "n") return { atom: { literal: "\n" }, length: 2 };
+    if (next === "t") return { atom: { literal: "\t" }, length: 2 };
+    if (next === "r") return { atom: { literal: "\r" }, length: 2 };
+    return { atom: { literal: next }, length: 2 };
+  }
+  if (ch === "[") {
+    let i = 1;
+    if (branch[i] === "^") i += 1;
+    if (branch[i] === "]") i += 1;
+    while (i < branch.length && branch[i] !== "]") {
+      if (branch[i] === "\\") i += 1;
+      i += 1;
+    }
+    if (i >= branch.length) return null;
+    return { atom: { source: branch.slice(0, i + 1) }, length: i + 1 };
+  }
+  if (ch === ".") return { atom: { source: "." }, length: 1 };
+  if ("()^$|*+?{".includes(ch)) return null;
+  return { atom: { literal: ch }, length: 1 };
+}
+
+function atomsMayOverlap(
+  a: { literal?: string; source?: string } | null,
+  b: { literal?: string; source?: string } | null
+): boolean {
+  if (!a || !b) return true;
+  if (a.literal !== undefined && b.literal !== undefined) return a.literal === b.literal;
+  const literal = a.literal ?? b.literal;
+  const source = a.literal !== undefined ? b.source : a.source;
+  if (literal === undefined || source === undefined) return true; // class vs class
+  try {
+    return new RegExp(`^(?:${source})$`, "s").test(literal);
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * Splits group content at top-level `|` and reports whether two alternatives can
+ * start with the same character. Under an unbounded quantifier such overlap
+ * (`(a|a)*`, `(a|ab)+`, `(\w|\d)*`) causes exponential backtracking.
+ */
+function hasOverlappingAlternation(content: string): boolean {
+  let body = content;
+  const prefix = /^\?(?:[:=!]|<[=!]|<[A-Za-z_$][\w$]*>)/.exec(body);
+  if (prefix) body = body.slice(prefix[0].length);
+
+  const branches: string[] = [];
+  let depth = 0;
+  let inClass = false;
+  let current = "";
+  for (let i = 0; i < body.length; i += 1) {
+    const c = body[i]!;
+    if (c === "\\") {
+      current += c + (body[i + 1] ?? "");
+      i += 1;
+      continue;
+    }
+    if (inClass) {
+      if (c === "]") inClass = false;
+      current += c;
+      continue;
+    }
+    if (c === "[") inClass = true;
+    else if (c === "(") depth += 1;
+    else if (c === ")") depth -= 1;
+    else if (c === "|" && depth === 0) {
+      branches.push(current);
+      current = "";
+      continue;
+    }
+    current += c;
+  }
+  branches.push(current);
+  if (branches.length < 2) return false;
+
+  const atoms = branches.map(firstAtomOfBranch);
+  for (let i = 0; i < atoms.length; i += 1) {
+    for (let j = i + 1; j < atoms.length; j += 1) {
+      if (atomsMayOverlap(atoms[i]!, atoms[j]!)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Conservative ReDoS heuristic for developer-supplied JSON Schema `pattern`s that
+ * are run against agent-controlled input: rejects nested unbounded quantifiers
+ * (`(a+)+`) and unbounded-quantified groups whose alternatives can start with the
+ * same character (`(a|a)*`, `(a|ab)+`, `(\w|\d)*`). Disjoint alternations such as
+ * `(foo|bar)+` or `([a-z0-9]|-)+` are allowed.
+ */
 function hasUnsafeNestedQuantifier(pattern: string): boolean {
-  const stack: Array<{ hasUnboundedQuantifier: boolean }> = [];
+  const stack: PatternGroupState[] = [];
   let inCharClass = false;
-  let lastPopped: { hasUnboundedQuantifier: boolean } | null = null;
+  let lastPopped: PatternGroupState | null = null;
 
   for (let i = 0; i < pattern.length; i += 1) {
     const ch = pattern[i]!;
@@ -238,19 +371,29 @@ function hasUnsafeNestedQuantifier(pattern: string): boolean {
       continue;
     }
     if (ch === "(") {
-      stack.push({ hasUnboundedQuantifier: false });
+      stack.push({ start: i, hasUnboundedQuantifier: false, overlap: false });
       lastPopped = null;
       continue;
     }
     if (ch === ")") {
       lastPopped = stack.pop() ?? null;
-      if (lastPopped && lastPopped.hasUnboundedQuantifier && stack.length > 0) {
-        stack[stack.length - 1]!.hasUnboundedQuantifier = true;
+      if (lastPopped) {
+        if (!lastPopped.overlap) {
+          lastPopped.overlap = hasOverlappingAlternation(pattern.slice(lastPopped.start + 1, i));
+        }
+        const parent = stack[stack.length - 1];
+        if (parent) {
+          if (lastPopped.hasUnboundedQuantifier) parent.hasUnboundedQuantifier = true;
+          if (lastPopped.overlap) parent.overlap = true;
+        }
       }
       continue;
     }
     if (isUnboundedQuantifierAt(pattern, i)) {
       if (lastPopped?.hasUnboundedQuantifier) {
+        return true;
+      }
+      if (lastPopped?.overlap) {
         return true;
       }
       if (stack.length > 0) {
@@ -844,7 +987,7 @@ function validateAgainstJsonSchema(
         return `${path}: schema pattern exceeds maximum length (${MAX_SCHEMA_PATTERN_LENGTH})`;
       }
       if (hasUnsafeNestedQuantifier(schema.pattern)) {
-        return `${path}: schema pattern rejected (unsafe nested quantifier)`;
+        return `${path}: schema pattern rejected (unsafe nested quantifier or overlapping alternation)`;
       }
       try {
         const regex = new RegExp(schema.pattern);
@@ -1015,10 +1158,18 @@ export async function validateArgs(
     return { success: true, data: input ?? {} };
   }
 
-  if (isZodLikeSchema(schema) && typeof schema.safeParse === "function") {
-    let parsed: ReturnType<NonNullable<ZodLikeSchema["safeParse"]>>;
+  if (
+    isZodLikeSchema(schema) &&
+    (typeof schema.safeParseAsync === "function" || typeof schema.safeParse === "function")
+  ) {
+    let parsed: ZodLikeSafeParseResult;
     try {
-      parsed = schema.safeParse(input);
+      // Prefer the async parser so async refinements / transforms work; the sync
+      // parser throws "Encountered Promise during synchronous parse" for those.
+      parsed =
+        typeof schema.safeParseAsync === "function"
+          ? await schema.safeParseAsync(input)
+          : schema.safeParse!(input);
     } catch (err) {
       return {
         success: false,

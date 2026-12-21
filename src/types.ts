@@ -74,21 +74,29 @@ export interface ZodLikeSchema<TOutput = unknown> {
     def?: Record<string, unknown>;
   };
   toJSONSchema?: (options?: Record<string, unknown>) => unknown;
-  safeParse?: (
-    input: unknown
-  ) =>
-    | { success: true; data: TOutput }
-    | {
-        success: false;
-        error: {
-          message?: string;
-          issues?: Array<{
-            message: string;
-            path?: Array<string | number>;
-          }>;
-        };
-      };
+  safeParse?: (input: unknown) => ZodLikeSafeParseResult<TOutput>;
+  /**
+   * Async variant (Zod v3/v4). Preferred by `validateArgs()` when present so async
+   * refinements / transforms work.
+   */
+  safeParseAsync?: (input: unknown) => Promise<ZodLikeSafeParseResult<TOutput>>;
 }
+
+/**
+ * Result shape of Zod's `safeParse` / `safeParseAsync`.
+ */
+export type ZodLikeSafeParseResult<TOutput = unknown> =
+  | { success: true; data: TOutput }
+  | {
+      success: false;
+      error: {
+        message?: string;
+        issues?: Array<{
+          message: string;
+          path?: Array<string | number>;
+        }>;
+      };
+    };
 
 /**
  * Standard Schema v1 issue shape.
