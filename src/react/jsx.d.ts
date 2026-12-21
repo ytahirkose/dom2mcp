@@ -15,6 +15,10 @@ export interface WebMcpFormAttributes {
  */
 export interface WebMcpFieldAttributes {
   toolparamdescription?: string;
+  /**
+   * Legacy: removed from Chrome in 148. `scanDeclarativeTools` still copies it into the
+   * field's schema `title`; prefer `toolparamdescription`.
+   */
   toolparamtitle?: string;
 }
 
@@ -27,16 +31,19 @@ declare module "react" {
 
   interface InputHTMLAttributes<T> {
     toolparamdescription?: string;
+    /** Legacy (removed from Chrome in 148); see `WebMcpFieldAttributes.toolparamtitle`. */
     toolparamtitle?: string;
   }
 
   interface SelectHTMLAttributes<T> {
     toolparamdescription?: string;
+    /** Legacy (removed from Chrome in 148); see `WebMcpFieldAttributes.toolparamtitle`. */
     toolparamtitle?: string;
   }
 
   interface TextareaHTMLAttributes<T> {
     toolparamdescription?: string;
+    /** Legacy (removed from Chrome in 148); see `WebMcpFieldAttributes.toolparamtitle`. */
     toolparamtitle?: string;
   }
 }

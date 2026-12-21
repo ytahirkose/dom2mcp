@@ -58,5 +58,6 @@ export type {
   StandardSchemaLike,
   StandardSchemaResult,
   WebMcpSupportInfo,
+  ZodLikeSafeParseResult,
   ZodLikeSchema
 } from "./types";
