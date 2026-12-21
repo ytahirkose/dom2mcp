@@ -48,6 +48,12 @@ import {
   type PlaywrightPageLike
 } from "../playwright";
 import { z } from "zod";
+
+const PKG_VERSION = (
+  JSON.parse(fs.readFileSync(path.resolve(__dirname, "../../package.json"), "utf8")) as {
+    version: string;
+  }
+).version;
 import {
   AgentGuard,
   AgentProvider,
@@ -183,7 +189,7 @@ describe("dom2mcp core, security, WebMCP, Playwright, CLI & React bindings", () 
 
     const bridge = createAgentBridge();
     expect(window.__DOM2MCP__).toBeDefined();
-    expect(window.__DOM2MCP__?.version).toBe("1.4.0");
+    expect(window.__DOM2MCP__?.version).toBe(PKG_VERSION);
 
     // Privilege isolation: approve, reject, pending approvals, audit log, raw bridge must NOT exist
     expect(Object.keys(window.__DOM2MCP__!).sort()).toEqual([
@@ -1830,7 +1836,7 @@ describe("dom2mcp core, security, WebMCP, Playwright, CLI & React bindings", () 
         tools: { listChanged: false },
         resources: {},
       },
-      serverInfo: { name: "dom2mcp", version: "1.4.0" },
+      serverInfo: { name: "dom2mcp", version: PKG_VERSION },
     });
 
     expect(
@@ -1922,7 +1928,7 @@ describe("dom2mcp core, security, WebMCP, Playwright, CLI & React bindings", () 
   it("39. runCli and parseCliArgs handle --version, --help, list, call, and validation errors offline", async () => {
     const version = await runCli(["--version"]);
     expect(version.exitCode).toBe(0);
-    expect(version.output.trim()).toBe("dom2mcp v1.4.0");
+    expect(version.output.trim()).toBe(`dom2mcp v${PKG_VERSION}`);
 
     const help = await runCli(["--help"]);
     expect(help.exitCode).toBe(0);
@@ -2754,7 +2760,7 @@ describe("dom2mcp core, security, WebMCP, Playwright, CLI & React bindings", () 
       const known = await handleMcpMessage({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05" } });
       expect((known?.result as { protocolVersion: string }).protocolVersion).toBe("2024-11-05");
       const unknown = await handleMcpMessage({ jsonrpc: "2.0", id: 2, method: "initialize", params: { protocolVersion: "2099-01-01" } });
-      expect((unknown?.result as { protocolVersion: string }).protocolVersion).toBe("2025-06-18");
+      expect((unknown?.result as { protocolVersion: string }).protocolVersion).toBe("2025-11-25");
     });
 
     it("R12. CLI parses --wait and forwards it to the page connector", async () => {

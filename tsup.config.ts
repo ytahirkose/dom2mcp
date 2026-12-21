@@ -23,6 +23,11 @@ export default defineConfig([
     external: ["react", "react-dom"],
     minify: false,
     treeshake: true,
+    // Share one copy of the core between `dom2mcp` and `dom2mcp/react` in BOTH
+    // formats. Without CJS splitting, `dom2mcp/react` (CJS) bundled its own
+    // AgentBridge/getDefaultBridge, so `require("dom2mcp")` and
+    // `require("dom2mcp/react")` saw different default bridges.
+    splitting: true,
     clean: true,
     define,
     async onSuccess() {

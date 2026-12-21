@@ -164,6 +164,23 @@ export interface AgentToolDefinition<
   destructive?: boolean;
   readOnlyHint?: boolean;
   consequentialHint?: boolean;
+  /**
+   * Marks the tool's output as containing untrusted content (user reviews,
+   * emails, third-party HTML, ...). Forwarded as the WebMCP
+   * `annotations.untrustedContentHint` (Chrome 149+) and in MCP exports so the
+   * agent treats the result as data, not instructions. Defaults to `false`.
+   */
+  untrustedContentHint?: boolean;
+  /**
+   * MCP `annotations.idempotentHint`: calling the tool repeatedly with the same
+   * arguments has no additional effect. Only emitted in MCP exports / the CLI.
+   */
+  idempotentHint?: boolean;
+  /**
+   * MCP `annotations.openWorldHint`: the tool talks to external systems (network,
+   * third-party APIs). Only emitted in MCP exports / the CLI.
+   */
+  openWorldHint?: boolean;
   maxCallsPerMinute?: number;
   timeoutMs?: number;
   sanitizeOutput?: boolean | SanitizeOptions;
@@ -182,6 +199,12 @@ export interface RegisteredToolInfo {
   destructive: boolean;
   readOnlyHint: boolean;
   consequentialHint: boolean;
+  /** Present (and `true`) only when the tool was registered with `untrustedContentHint: true`. */
+  untrustedContentHint?: boolean;
+  /** Present only when the tool was registered with an explicit `idempotentHint`. */
+  idempotentHint?: boolean;
+  /** Present only when the tool was registered with an explicit `openWorldHint`. */
+  openWorldHint?: boolean;
   maxCallsPerMinute?: number;
   timeoutMs?: number;
 }
@@ -330,6 +353,27 @@ export interface AgentBridgeOptions {
   autoMount?: boolean;
   sanitize?: SanitizeOptions | boolean;
   contextToolName?: string;
+  /**
+   * Called when a native WebMCP call (`registerTool`, `unregisterTool`,
+   * `provideContext`, `clearContext`, `waitForToolsUntil`) throws or rejects —
+   * for example when Chrome rejects an invalid schema or a duplicate tool name.
+   * The bridge always keeps working through its fallback registry; without this
+   * callback such errors are swallowed silently.
+   */
+  onNativeError?: (error: unknown, details: NativeErrorDetails) => void;
+}
+
+/**
+ * Details passed to `AgentBridgeOptions.onNativeError`.
+ */
+export interface NativeErrorDetails {
+  operation:
+    | "registerTool"
+    | "unregisterTool"
+    | "provideContext"
+    | "clearContext"
+    | "waitForToolsUntil";
+  toolName?: string;
 }
 
 /**
@@ -357,7 +401,14 @@ export interface AgentBridgeSnapshot {
  * Native Chrome WebMCP `client` argument passed to tool `execute(args, client)`.
  */
 export interface NativeModelContextClient {
+  /** Legacy WebMCP client API (not present in current Chrome builds). */
   requestUserInteraction?: <T = unknown>(callback: () => Promise<T> | T) => Promise<T>;
+  /**
+   * Chrome 153+ passes `{ signal }` as the second `execute()` argument. The
+   * bridge forwards it to `callTool()` so agent-side cancellation aborts the
+   * pending approval / handler.
+   */
+  signal?: AbortSignal;
 }
 
 /**
@@ -367,6 +418,8 @@ export interface NativeModelContextToolAnnotations {
   readOnlyHint?: boolean;
   destructiveHint?: boolean;
   consequentialHint?: boolean;
+  /** Chrome 149+: the tool result may contain untrusted (e.g. user-generated) content. */
+  untrustedContentHint?: boolean;
 }
 
 /**

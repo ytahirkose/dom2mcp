@@ -69,9 +69,15 @@ const URL_ATTR_NAMES = new Set([
 const MARKDOWN_SCRIPT_SCHEME =
   "(?:javascript\\s*:|vbscript\\s*:|data\\s*:\\s*(?:text\\/html|image\\/svg\\+xml|application\\/xhtml\\+xml))";
 const MARKDOWN_SCRIPT_LINK_RE = new RegExp(
-  `(\\]\\(\\s*)(?:<\\s*${MARKDOWN_SCRIPT_SCHEME}[^>]*>|${MARKDOWN_SCRIPT_SCHEME}[^)\\s]*)`,
+  `(\\]\\(\\s*)(?:<\\s*${MARKDOWN_SCRIPT_SCHEME}[^>]*>|${MARKDOWN_SCRIPT_SCHEME}(?:[^()\\s]|\\([^()\\s]*\\))*)`,
   "gi"
 );
+// Any inline Markdown link/image destination: `](<dest>)` or `](dest)` with one level of
+// balanced parentheses. CommonMark decodes HTML entities inside destinations, so the
+// destination is re-checked with `isScriptUrl()` (which decodes entities) below.
+const MARKDOWN_INLINE_DEST_RE = /(\]\(\s*)(<[^>\n]*>|(?:[^()\s]|\([^()\s]*\))+)/g;
+// Markdown link reference definitions: `[label]: destination`.
+const MARKDOWN_REF_DEF_RE = /^( {0,3}\[[^\]\n]+\]:[ \t]*(?:\n[ \t]*)?)(<[^>\n]*>|\S+)/gm;
 const SCRIPT_URL_SCHEME_RE =
   /^(?:javascript:|vbscript:|data:(?:text\/html|image\/svg\+xml|application\/xhtml\+xml))/i;
 const UNSAFE_URL_PLACEHOLDER = "#blocked";
@@ -299,16 +305,25 @@ function stripHtml(raw: string): string {
     text = text.replace(DANGEROUS_TAG_BLOCK_RE, "");
   } while (text !== previous);
   text = scrubTagAttributes(text);
-  return text.replace(MARKDOWN_SCRIPT_LINK_RE, `$1${UNSAFE_URL_PLACEHOLDER}`);
+  text = text.replace(MARKDOWN_SCRIPT_LINK_RE, `$1${UNSAFE_URL_PLACEHOLDER}`);
+  const blockScriptDestination = (match: string, prefix: string, dest: string): string => {
+    const inner = dest.startsWith("<") && dest.endsWith(">") ? dest.slice(1, -1) : dest;
+    return isScriptUrl(inner) ? `${prefix}${UNSAFE_URL_PLACEHOLDER}` : match;
+  };
+  text = text.replace(MARKDOWN_INLINE_DEST_RE, blockScriptDestination);
+  return text.replace(MARKDOWN_REF_DEF_RE, blockScriptDestination);
 }
 
 function sanitizeString(raw: string, opts: SanitizeStringOptions): string {
   let text = raw;
-  if (opts.stripHtmlTags) {
-    text = stripHtml(text);
-  }
+  // Strip invisible Unicode BEFORE HTML/URL scrubbing. Stripping it afterwards would
+  // reassemble payloads that were split by zero-width characters, e.g.
+  // `<scr\u200Bipt>` -> `<script>` or `java\u200Bscript:` -> `javascript:`.
   if (opts.stripInvisibleUnicode) {
     text = text.replace(INVISIBLE_UNICODE_RE, "");
+  }
+  if (opts.stripHtmlTags) {
+    text = stripHtml(text);
   }
   if (opts.redactSecrets) {
     text = redactStringSecrets(text, opts.placeholder);

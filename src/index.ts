@@ -45,6 +45,7 @@ export type {
   McpResourceContent,
   McpResourceDescriptor,
   NativeModelContext,
+  NativeErrorDetails,
   NativeModelContextClient,
   NativeModelContextRegisterOptions,
   NativeModelContextTool,

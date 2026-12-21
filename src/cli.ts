@@ -18,10 +18,10 @@ import type { RegisteredToolInfo } from "./types";
 declare const __DOM2MCP_VERSION__: string | undefined;
 
 export const DOM2MCP_VERSION: string =
-  typeof __DOM2MCP_VERSION__ !== "undefined" ? __DOM2MCP_VERSION__ : "1.4.0";
+  typeof __DOM2MCP_VERSION__ !== "undefined" ? __DOM2MCP_VERSION__ : "0.0.0-dev";
 
 /** Supported MCP protocol versions, newest first. */
-const SUPPORTED_MCP_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
+const SUPPORTED_MCP_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const LATEST_MCP_VERSION = SUPPORTED_MCP_VERSIONS[0]!;
 const CONTEXT_TOOL_NAME = "dom2mcp_get_context";
 
@@ -971,6 +971,20 @@ async function connectToPageUntracked(
   return connectViaNodeCdp(url, options);
 }
 
+function isObjectOutputSchema(schema: unknown): boolean {
+  return (
+    typeof schema === "object" &&
+    schema !== null &&
+    (schema as { type?: unknown }).type === "object"
+  );
+}
+
+function isPlainJsonObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
 function toMcpToolDescriptor(tool: RegisteredToolInfo) {
   return {
     name: tool.name,
@@ -980,9 +994,17 @@ function toMcpToolDescriptor(tool: RegisteredToolInfo) {
       tool.inputSchema && typeof tool.inputSchema === "object"
         ? tool.inputSchema
         : { type: "object", properties: {} },
+    // MCP requires `outputSchema` to describe an object; other shapes are omitted.
+    ...(isObjectOutputSchema(tool.outputSchema) ? { outputSchema: tool.outputSchema } : {}),
     annotations: {
-      readOnlyHint: tool.readOnlyHint,
-      destructiveHint: tool.destructive,
+      readOnlyHint: Boolean(tool.readOnlyHint),
+      destructiveHint: Boolean(tool.destructive),
+      ...(typeof tool.idempotentHint === "boolean"
+        ? { idempotentHint: tool.idempotentHint }
+        : {}),
+      ...(typeof tool.openWorldHint === "boolean"
+        ? { openWorldHint: tool.openWorldHint }
+        : {}),
     },
   };
 }
@@ -1186,12 +1208,17 @@ async function processMcpRequestWithPage(
         typeof callResult.data === "string"
           ? callResult.data
           : JSON.stringify(callResult.data ?? null, null, 2);
+      // MCP 2025-06-18+: object results are also returned as `structuredContent`
+      // (the text block stays for clients that only read `content`).
       return {
         jsonrpc: "2.0",
         id,
         result: {
           isError: false,
           content: [{ type: "text", text }],
+          ...(isPlainJsonObject(callResult.data)
+            ? { structuredContent: callResult.data }
+            : {}),
         },
       };
     } catch (error) {

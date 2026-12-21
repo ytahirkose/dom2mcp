@@ -38,6 +38,12 @@ export interface UseAgentActionOptions<
   destructive?: boolean;
   readOnlyHint?: boolean;
   consequentialHint?: boolean;
+  /** See `AgentToolDefinition.untrustedContentHint` (WebMCP `untrustedContentHint`). */
+  untrustedContentHint?: boolean;
+  /** See `AgentToolDefinition.idempotentHint` (MCP annotation). */
+  idempotentHint?: boolean;
+  /** See `AgentToolDefinition.openWorldHint` (MCP annotation). */
+  openWorldHint?: boolean;
   maxCallsPerMinute?: number;
   timeoutMs?: number;
   sanitizeOutput?: boolean | SanitizeOptions;
@@ -189,7 +195,14 @@ function extractFormArgs(
 
   const args: Record<string, unknown> = {};
   for (const [key, values] of grouped.entries()) {
-    args[key] = values.length === 1 ? values[0] : values;
+    // defineProperty (not `args[key] = ...`) so a control named `__proto__`
+    // becomes an own property instead of replacing the object's prototype.
+    Object.defineProperty(args, key, {
+      value: values.length === 1 ? values[0] : values,
+      enumerable: true,
+      writable: true,
+      configurable: true
+    });
   }
   return args;
 }
@@ -218,6 +231,9 @@ export function useAgentAction<
     destructive,
     readOnlyHint,
     consequentialHint,
+    untrustedContentHint,
+    idempotentHint,
+    openWorldHint,
     maxCallsPerMinute,
     timeoutMs,
     sanitizeOutput,
@@ -304,6 +320,9 @@ export function useAgentAction<
       destructive,
       readOnlyHint,
       consequentialHint,
+      untrustedContentHint,
+      idempotentHint,
+      openWorldHint,
       maxCallsPerMinute,
       timeoutMs,
       sanitizeOutput: sanitizeRef.current,
@@ -357,6 +376,9 @@ export function useAgentAction<
     destructive,
     readOnlyHint,
     consequentialHint,
+    untrustedContentHint,
+    idempotentHint,
+    openWorldHint,
     maxCallsPerMinute,
     timeoutMs,
     enabled,

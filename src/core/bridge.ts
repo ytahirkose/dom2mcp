@@ -25,7 +25,9 @@ import type {
   AgentToolDefinition,
   AuditLogFilter,
   ConfirmPolicy,
+  NativeErrorDetails,
   FormToolAttributes,
+  JsonSchemaObject,
   McpResourceContent,
   McpResourceDescriptor,
   NativeModelContext,
@@ -39,8 +41,9 @@ import type {
 
 declare const __DOM2MCP_VERSION__: string | undefined;
 
+// Injected from package.json by tsup (build) and vitest (tests).
 const DOM2MCP_VERSION =
-  typeof __DOM2MCP_VERSION__ !== "undefined" ? __DOM2MCP_VERSION__ : "1.4.0";
+  typeof __DOM2MCP_VERSION__ !== "undefined" ? __DOM2MCP_VERSION__ : "0.0.0-dev";
 
 const TOOL_NAME_RE = /^[a-zA-Z0-9._-]{1,128}$/;
 const CONTEXT_RESOURCE_PREFIX = "dom2mcp://context/";
@@ -130,6 +133,15 @@ function nextId(prefix: string): string {
   return `${prefix}_${Date.now().toString(36)}_${idCounter.toString(36)}`;
 }
 
+function isAbortSignalLike(value: unknown): value is AbortSignal {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    typeof (value as AbortSignal).aborted === "boolean" &&
+    typeof (value as AbortSignal).addEventListener === "function"
+  );
+}
+
 function getNativeModelContextInfo(): {
   mc: NativeModelContext | undefined;
   namespace: "document" | "navigator" | null;
@@ -155,13 +167,26 @@ function getNativeModelContextInfo(): {
   return { mc: undefined, namespace: null };
 }
 
-function safeCallNative(fn: () => unknown): void {
+function safeCallNative(
+  fn: () => unknown,
+  onError?: (error: unknown) => void
+): void {
+  const report = (error: unknown): void => {
+    if (!onError) return;
+    try {
+      onError(error);
+    } catch {
+      // A throwing error reporter must never break the bridge
+    }
+  };
   try {
-    Promise.resolve(fn()).catch(() => {
+    Promise.resolve(fn()).catch((error: unknown) => {
       // Never allow async native WebMCP rejections to leak unhandled
+      report(error);
     });
-  } catch {
+  } catch (error) {
     // Never allow synchronous experimental browser API errors to break fallback registration
+    report(error);
   }
 }
 
@@ -236,7 +261,7 @@ export class AgentBridge {
       | "contextToolName"
     >
   > &
-    Pick<AgentBridgeOptions, "defaultMaxCallsPerMinute" | "sanitize">;
+    Pick<AgentBridgeOptions, "defaultMaxCallsPerMinute" | "sanitize" | "onNativeError">;
 
   private readonly tools = new Map<string, InternalToolEntry>();
   private readonly contexts = new Map<string, AgentContextEntry>();
@@ -274,7 +299,8 @@ export class AgentBridge {
       autoMount: options.autoMount ?? true,
       contextToolName,
       defaultMaxCallsPerMinute: options.defaultMaxCallsPerMinute,
-      sanitize: options.sanitize ?? true
+      sanitize: options.sanitize ?? true,
+      onNativeError: options.onNativeError
     };
 
     this.snapshot = this.buildSnapshot();
@@ -282,6 +308,11 @@ export class AgentBridge {
     if (this.options.autoMount) {
       this.mount();
     }
+  }
+
+  private callNative(fn: () => unknown, details: NativeErrorDetails): void {
+    const handler = this.options.onNativeError;
+    safeCallNative(fn, handler ? (error) => handler(error, details) : undefined);
   }
 
   /**
@@ -340,9 +371,11 @@ export class AgentBridge {
 
     if (hasProvideOnly && mc) {
       if (typeof mc.clearContext === "function") {
-        safeCallNative(() => mc.clearContext?.());
+        this.callNative(() => mc.clearContext?.(), { operation: "clearContext" });
       } else {
-        safeCallNative(() => mc.provideContext?.({ tools: [] }));
+        this.callNative(() => mc.provideContext?.({ tools: [] }), {
+          operation: "provideContext"
+        });
       }
     }
 
@@ -573,6 +606,13 @@ export class AgentBridge {
       destructive,
       readOnlyHint,
       consequentialHint,
+      ...(definition.untrustedContentHint ? { untrustedContentHint: true } : {}),
+      ...(definition.idempotentHint !== undefined
+        ? { idempotentHint: Boolean(definition.idempotentHint) }
+        : {}),
+      ...(definition.openWorldHint !== undefined
+        ? { openWorldHint: Boolean(definition.openWorldHint) }
+        : {}),
       maxCallsPerMinute: definition.maxCallsPerMinute ?? this.options.defaultMaxCallsPerMinute,
       timeoutMs: definition.timeoutMs
     };
@@ -603,12 +643,18 @@ export class AgentBridge {
       annotations: {
         readOnlyHint: info.readOnlyHint,
         destructiveHint: info.destructive,
-        consequentialHint: info.consequentialHint
+        consequentialHint: info.consequentialHint,
+        ...(info.untrustedContentHint ? { untrustedContentHint: true } : {})
       },
       execute: async (args: Record<string, unknown>, client?: NativeModelContextClient) => {
-        const result = await this.callTool(info.name, args, {
+        // Chrome 153+ calls `execute(input, { signal })`; older builds passed a
+        // client with `requestUserInteraction`. Forward the agent's signal so a
+        // cancelled call aborts the pending approval and the handler.
+        const signal = isAbortSignalLike(client?.signal) ? client?.signal : undefined;
+        const result = await this.callTool(info.name, args ?? {}, {
           source: "webmcp",
-          client
+          client,
+          ...(signal ? { signal } : {})
         });
         if (!result.ok) {
           throw new Error(result.error ?? "Tool execution failed");
@@ -638,7 +684,7 @@ export class AgentBridge {
     const tools = Array.from(this.tools.values(), (entry) =>
       this.buildNativeTool(entry.info)
     );
-    safeCallNative(() => mc.provideContext?.({ tools }));
+    this.callNative(() => mc.provideContext?.({ tools }), { operation: "provideContext" });
   }
 
   private registerNativeTool(info: RegisteredToolInfo): void {
@@ -660,10 +706,12 @@ export class AgentBridge {
 
       const nativeTool = this.buildNativeTool(info);
       this.nativeRegisteredTools.add(info.name);
-      safeCallNative(() =>
-        controller
-          ? mc.registerTool?.(nativeTool, { signal: controller.signal })
-          : mc.registerTool?.(nativeTool)
+      this.callNative(
+        () =>
+          controller
+            ? mc.registerTool?.(nativeTool, { signal: controller.signal })
+            : mc.registerTool?.(nativeTool),
+        { operation: "registerTool", toolName: info.name }
       );
       return;
     }
@@ -686,13 +734,16 @@ export class AgentBridge {
     if (!mc) return;
 
     if (typeof mc.unregisterTool === "function") {
-      safeCallNative(() => mc.unregisterTool?.(name));
+      this.callNative(() => mc.unregisterTool?.(name), {
+        operation: "unregisterTool",
+        toolName: name
+      });
       return;
     }
 
     if (syncProvide && typeof mc.provideContext === "function" && typeof mc.registerTool !== "function") {
       if (this.tools.size === 0 && typeof mc.clearContext === "function") {
-        safeCallNative(() => mc.clearContext?.());
+        this.callNative(() => mc.clearContext?.(), { operation: "clearContext" });
       } else {
         this.syncNativeProvideContext(mc);
       }
@@ -732,7 +783,9 @@ export class AgentBridge {
 
     const { mc } = getNativeModelContextInfo();
     if (mc && typeof mc.waitForToolsUntil === "function") {
-      safeCallNative(() => mc.waitForToolsUntil?.(promise));
+      this.callNative(() => mc.waitForToolsUntil?.(promise), {
+        operation: "waitForToolsUntil"
+      });
     }
   }
 
@@ -1474,10 +1527,10 @@ function createCombinedSignal(
  * Every invocation routes through `bridge.callTool()` for schema validation,
  * human-in-the-loop approvals, rate limiting, output sanitization, and audit logging.
  */
-export function createVercelAITools(
+export function createVercelAITools<TSchema = JsonSchemaObject>(
   bridge: AgentBridge = getDefaultBridge(),
-  options: CreateVercelAIToolsOptions = {}
-): Record<string, VercelAiExecutableTool> {
+  options: CreateVercelAIToolsOptions<TSchema> = {}
+): Record<string, VercelAiExecutableTool<TSchema>> {
   const includeSet = options.include ? new Set(options.include) : null;
   const excludeSet = options.exclude ? new Set(options.exclude) : null;
   const rewriteNames = options.rewriteNames ?? true;
@@ -1494,13 +1547,16 @@ export function createVercelAITools(
     ? createProviderToolNameMap(selected.map((tool) => tool.name))
     : null;
 
-  const out: Record<string, VercelAiExecutableTool> = {};
+  const wrapSchema = options.jsonSchema;
+  const out: Record<string, VercelAiExecutableTool<TSchema>> = {};
   for (const tool of selected) {
     const exportedName = nameMap ? (nameMap.get(tool.name) ?? tool.name) : tool.name;
     const originalName = tool.name;
-    const entry: VercelAiExecutableTool = {
+    const entry: VercelAiExecutableTool<TSchema> = {
       description: tool.description,
-      inputSchema: tool.inputSchema,
+      inputSchema: wrapSchema
+        ? wrapSchema(tool.inputSchema)
+        : (tool.inputSchema as unknown as TSchema),
       execute: async (args: unknown, execOptions?: { abortSignal?: AbortSignal }) => {
         const combined = createCombinedSignal(options.signal, execOptions?.abortSignal);
         try {

@@ -17,7 +17,14 @@ export interface McpExportedTool {
   annotations: {
     readOnlyHint: boolean;
     destructiveHint: boolean;
+    /** Only present when set on the tool definition. */
+    idempotentHint?: boolean;
+    /** Only present when set on the tool definition. */
+    openWorldHint?: boolean;
+    /** WebMCP-specific hint (not part of the MCP spec; clients ignore unknown keys). */
     consequentialHint: boolean;
+    /** WebMCP-specific hint; only present (and `true`) when set on the tool definition. */
+    untrustedContentHint?: boolean;
   };
 }
 
@@ -53,10 +60,15 @@ export interface VercelAiExportedTool {
 
 /**
  * Executable tool entry compatible with Vercel AI SDK `generateText` / `streamText`.
+ *
+ * `TSchema` is `JsonSchemaObject` by default. AI SDK v5+ does NOT accept a raw
+ * JSON Schema object as `inputSchema`; pass `{ jsonSchema }` (imported from `"ai"`)
+ * to `createVercelAITools()` so `inputSchema` is wrapped and `TSchema` becomes the
+ * AI SDK `Schema` type.
  */
-export interface VercelAiExecutableTool {
+export interface VercelAiExecutableTool<TSchema = JsonSchemaObject> {
   description: string;
-  inputSchema: JsonSchemaObject;
+  inputSchema: TSchema;
   execute: (
     args: unknown,
     execOptions?: { abortSignal?: AbortSignal }
@@ -66,7 +78,21 @@ export interface VercelAiExecutableTool {
 /**
  * Options accepted by `createVercelAITools(bridge?, options?)`.
  */
-export interface CreateVercelAIToolsOptions {
+export interface CreateVercelAIToolsOptions<TSchema = JsonSchemaObject> {
+  /**
+   * Wraps each tool's JSON Schema before it is assigned to `inputSchema`.
+   * Pass the `jsonSchema` helper from the `ai` package — AI SDK v5+ rejects raw
+   * JSON Schema objects (`asSchema()` only accepts Zod, Standard Schema, or
+   * `jsonSchema()` results):
+   *
+   * ```ts
+   * import { jsonSchema, generateText } from "ai";
+   * const tools = createVercelAITools(bridge, { jsonSchema });
+   * ```
+   *
+   * Kept as an injected function so `dom2mcp` stays dependency-free.
+   */
+  jsonSchema?: (schema: JsonSchemaObject) => TSchema;
   /** Audit source tag forwarded to `bridge.callTool` (default: `"bridge"`). */
   source?: AgentCallSource;
   /** Optional caller `AbortSignal` applied to tool executions. */
@@ -177,7 +203,10 @@ function toMcpExportedTool(tool: RegisteredToolInfo): McpExportedTool {
     annotations: {
       readOnlyHint: tool.readOnlyHint,
       destructiveHint: tool.destructive,
-      consequentialHint: tool.consequentialHint
+      ...(tool.idempotentHint !== undefined ? { idempotentHint: tool.idempotentHint } : {}),
+      ...(tool.openWorldHint !== undefined ? { openWorldHint: tool.openWorldHint } : {}),
+      consequentialHint: tool.consequentialHint,
+      ...(tool.untrustedContentHint ? { untrustedContentHint: true } : {})
     }
   };
 }
