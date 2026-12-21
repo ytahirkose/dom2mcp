@@ -1,6 +1,8 @@
 import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
+import { cleanup, render } from "@testing-library/react";
+import { AgentProvider, useAgentAction } from "../react";
 import { createDom2McpServer, handleMcpMessage } from "../cli";
 import {
   createAgentBridge,
@@ -35,6 +37,7 @@ describe("v1.6.0 second review pass", () => {
   afterEach(() => {
     clearModelContext();
     delete window.__DOM2MCP__;
+    cleanup();
     document.body.innerHTML = "";
     vi.restoreAllMocks();
   });
@@ -255,6 +258,92 @@ describe("v1.6.0 second review pass", () => {
       window.removeEventListener("toolactivated", onActivated);
       window.removeEventListener("toolcancel", onCancel);
       bridge.destroy();
+    });
+  });
+
+  describe("native WebMCP", () => {
+    it("B2. execute returns the raw value for tools with an outputSchema (wrapper only without one) and forwards debugging", async () => {
+      const registered: NativeModelContextTool[] = [];
+      setDocumentModelContext({
+        registerTool: (tool: NativeModelContextTool) => {
+          registered.push(tool);
+          return Promise.resolve();
+        }
+      });
+      const bridge = createAgentBridge({ exposeGlobal: false });
+      bridge.registerTool({
+        name: "price",
+        description: "Price",
+        outputSchema: { type: "object", properties: { price: { type: "number" } } },
+        debugging: true,
+        handler: () => ({ price: 5 })
+      });
+      bridge.registerTool({ name: "plain", description: "Plain", handler: () => ({ a: 1 }) });
+      const signal = new AbortController().signal;
+      const price = registered.find((t) => t.name === "price")!;
+      await expect(Promise.resolve(price.execute({}, { signal }))).resolves.toEqual({ price: 5 });
+      expect(price.annotations).toMatchObject({ debugging: true });
+      expect(bridge.exportTools("mcp")[0]!.annotations).not.toHaveProperty("debugging");
+      const plain = registered.find((t) => t.name === "plain")!;
+      expect(plain.annotations).not.toHaveProperty("debugging");
+      await expect(Promise.resolve(plain.execute({}, { signal }))).resolves.toEqual({
+        content: [{ type: "text", text: '{"a":1}' }]
+      });
+      bridge.destroy();
+    });
+
+    it("B9. warns once when Chrome rejects an imperative tool that duplicates a declarative <form toolname>", async () => {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      document.body.innerHTML = `<form toolname="dup_tool" tooldescription="d"></form>`;
+      const duplicate = Object.assign(new Error("Duplicate tool name"), { name: "InvalidStateError" });
+      const onNativeError = vi.fn();
+      setDocumentModelContext({ registerTool: () => Promise.reject(duplicate) });
+      const bridge = createAgentBridge({ exposeGlobal: false, onNativeError });
+      bridge.registerTool({ name: "dup_tool", description: "d", handler: () => 1 });
+      bridge.registerTool({ name: "dup_tool", description: "d2", handler: () => 2 });
+      bridge.registerTool({ name: "other_tool", description: "d", handler: () => 1 });
+      await flush();
+      const dupWarnings = warn.mock.calls.filter((c) => String(c[0]).includes("dup_tool"));
+      expect(dupWarnings).toHaveLength(1);
+      expect(warn.mock.calls.some((c) => String(c[0]).includes("other_tool"))).toBe(false);
+      expect(onNativeError).toHaveBeenCalledTimes(3);
+      bridge.destroy();
+    });
+
+    it("F5. useAgentAction({ declarative: \"auto\" }) drops toolname/tooldescription only when native registerTool exists", async () => {
+      function Form({ declarative }: { declarative: boolean | "auto" }) {
+        const { formProps } = useAgentAction({
+          name: "auto_form",
+          description: "Auto form",
+          declarative,
+          handler: () => "ok"
+        });
+        return <form data-testid="f" {...formProps} />;
+      }
+      const noNative = createAgentBridge({ exposeGlobal: false });
+      const { getByTestId, unmount } = render(
+        <AgentProvider bridge={noNative}>
+          <Form declarative="auto" />
+        </AgentProvider>
+      );
+      expect(getByTestId("f").getAttribute("toolname")).toBe("auto_form");
+      unmount();
+      noNative.destroy();
+
+      setDocumentModelContext({ registerTool: () => Promise.resolve() });
+      const native = createAgentBridge({ exposeGlobal: false });
+      const view = render(
+        <AgentProvider bridge={native}>
+          <Form declarative="auto" />
+          <Form declarative={true} />
+        </AgentProvider>
+      );
+      const forms = view.getAllByTestId("f");
+      expect(forms[0]!.hasAttribute("toolname")).toBe(false);
+      expect(forms[0]!.getAttribute("data-agent-action")).toBe("auto_form");
+      expect(forms[1]!.getAttribute("toolname")).toBe("auto_form"); // default unchanged
+      view.unmount();
+      native.destroy();
     });
   });
 });

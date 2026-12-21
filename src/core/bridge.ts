@@ -190,6 +190,35 @@ function safeCallNative(
   }
 }
 
+const warnedDuplicateNames = new Set<string>();
+
+/**
+ * Chrome registers `<form toolname="...">` as a declarative tool by itself, so an
+ * imperative `registerTool()` with the same name is rejected (`InvalidStateError`).
+ * The agent then sees the form-derived schema instead of the registered one (no
+ * Zod schema, annotations or output schema). Warn once per name in that case.
+ */
+function warnDeclarativeDuplicate(error: unknown, toolName: string): void {
+  if (warnedDuplicateNames.has(toolName)) return;
+  const name = typeof error === "object" && error !== null ? (error as { name?: unknown }).name : undefined;
+  if (name !== "InvalidStateError" || typeof document === "undefined") return;
+  let hasForm = false;
+  try {
+    hasForm = Array.from(document.querySelectorAll("form[toolname]")).some(
+      (form) => form.getAttribute("toolname")?.trim() === toolName
+    );
+  } catch {
+    hasForm = false;
+  }
+  if (!hasForm) return;
+  warnedDuplicateNames.add(toolName);
+  if (typeof console !== "undefined" && typeof console.warn === "function") {
+    console.warn(
+      `[dom2mcp] Native WebMCP rejected registerTool("${toolName}"): a <form toolname="${toolName}"> is already registered declaratively by the browser, so agents see the form-derived schema. Pass \`declarative: false\` (or \`"auto"\`) to useAgentAction, or remove the form's toolname attribute.`
+    );
+  }
+}
+
 /**
  * Inspects the runtime environment for native Chrome WebMCP
  * (`document.modelContext` first, falling back to `navigator.modelContext`).
@@ -312,7 +341,12 @@ export class AgentBridge {
 
   private callNative(fn: () => unknown, details: NativeErrorDetails): void {
     const handler = this.options.onNativeError;
-    safeCallNative(fn, handler ? (error) => handler(error, details) : undefined);
+    safeCallNative(fn, (error) => {
+      if (details.operation === "registerTool" && details.toolName) {
+        warnDeclarativeDuplicate(error, details.toolName);
+      }
+      handler?.(error, details);
+    });
   }
 
   /**
@@ -607,6 +641,7 @@ export class AgentBridge {
       readOnlyHint,
       consequentialHint,
       ...(definition.untrustedContentHint ? { untrustedContentHint: true } : {}),
+      ...(definition.debugging ? { debugging: true } : {}),
       ...(definition.idempotentHint !== undefined
         ? { idempotentHint: Boolean(definition.idempotentHint) }
         : {}),
@@ -644,7 +679,8 @@ export class AgentBridge {
         readOnlyHint: info.readOnlyHint,
         destructiveHint: info.destructive,
         consequentialHint: info.consequentialHint,
-        ...(info.untrustedContentHint ? { untrustedContentHint: true } : {})
+        ...(info.untrustedContentHint ? { untrustedContentHint: true } : {}),
+        ...(info.debugging ? { debugging: true } : {})
       },
       execute: async (args: Record<string, unknown>, client?: NativeModelContextClient) => {
         // Chrome 153+ calls `execute(input, { signal })`; older builds passed a
@@ -658,6 +694,11 @@ export class AgentBridge {
         });
         if (!result.ok) {
           throw new Error(result.error ?? "Tool execution failed");
+        }
+        // With an `outputSchema` the agent expects a value matching it (Chrome
+        // JSON-serializes whatever execute returns), not an MCP-style wrapper.
+        if (info.outputSchema !== undefined) {
+          return result.data ?? null;
         }
         const text =
           typeof result.data === "string"

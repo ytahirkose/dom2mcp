@@ -40,6 +40,8 @@ export interface UseAgentActionOptions<
   consequentialHint?: boolean;
   /** See `AgentToolDefinition.untrustedContentHint` (WebMCP `untrustedContentHint`). */
   untrustedContentHint?: boolean;
+  /** See `AgentToolDefinition.debugging` (WebMCP `debugging` annotation). */
+  debugging?: boolean;
   /** See `AgentToolDefinition.idempotentHint` (MCP annotation). */
   idempotentHint?: boolean;
   /** See `AgentToolDefinition.openWorldHint` (MCP annotation). */
@@ -61,8 +63,15 @@ export interface UseAgentActionOptions<
    * Set to `false` when the tool should only be exposed through imperative
    * `registerTool()` (avoids the browser also registering the `<form>` as a
    * declarative tool with the same name).
+   *
+   * `"auto"` omits the declarative attributes while native WebMCP
+   * (`modelContext.registerTool`) is available — the imperative registration
+   * already exposes the tool there, with its full schema and annotations — and
+   * includes them otherwise (non-Chrome agents, DOM-reading agents). Server
+   * rendering and hydration use the attribute-included form; they are dropped on
+   * the client after hydration.
    */
-  declarative?: boolean;
+  declarative?: boolean | "auto";
   /**
    * When `false`, the tool is not registered and `formProps` omits all
    * agent-facing attributes (`toolname`, `tooldescription`, `toolautosubmit`,
@@ -232,6 +241,7 @@ export function useAgentAction<
     readOnlyHint,
     consequentialHint,
     untrustedContentHint,
+    debugging,
     idempotentHint,
     openWorldHint,
     maxCallsPerMinute,
@@ -279,6 +289,17 @@ export function useAgentAction<
     getWebMcpSupported,
     getServerWebMcpSupported
   );
+  const getNativeRegisterTool = useCallback(
+    () => bridge.getSnapshot().webMcp.hasRegisterTool,
+    [bridge]
+  );
+  // Server snapshot is `false`, so SSR output and hydration keep the declarative
+  // attributes for `declarative: "auto"`; they are dropped right after hydration.
+  const nativeRegisterTool = useSyncExternalStore(
+    bridge.subscribe,
+    getNativeRegisterTool,
+    getServerWebMcpSupported
+  );
 
   const resolvedInputJsonSchema = useMemo(
     () => (inputSchema ? toJsonSchema(inputSchema) : undefined),
@@ -321,6 +342,7 @@ export function useAgentAction<
       readOnlyHint,
       consequentialHint,
       untrustedContentHint,
+      debugging,
       idempotentHint,
       openWorldHint,
       maxCallsPerMinute,
@@ -377,6 +399,7 @@ export function useAgentAction<
     readOnlyHint,
     consequentialHint,
     untrustedContentHint,
+    debugging,
     idempotentHint,
     openWorldHint,
     maxCallsPerMinute,
@@ -487,7 +510,9 @@ export function useAgentAction<
     let attrs: UseAgentActionFormProps = {};
     if (enabled) {
       const all = bridge.getFormAttributes(name, description, { toolautosubmit });
-      attrs = declarative ? all : { "data-agent-action": all["data-agent-action"] };
+      const includeDeclarative =
+        declarative === "auto" ? !nativeRegisterTool : declarative !== false;
+      attrs = includeDeclarative ? all : { "data-agent-action": all["data-agent-action"] };
     }
     return autoHandleSubmit ? { ...attrs, onSubmit: handleSubmit } : attrs;
   }, [
@@ -497,6 +522,7 @@ export function useAgentAction<
     toolautosubmit,
     autoHandleSubmit,
     declarative,
+    nativeRegisterTool,
     enabled,
     handleSubmit
   ]);

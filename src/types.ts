@@ -180,6 +180,11 @@ export interface AgentToolDefinition<
    */
   untrustedContentHint?: boolean;
   /**
+   * Forwarded as the WebMCP `annotations.debugging` hint (Chrome 156+). Only
+   * emitted to native WebMCP (not part of MCP exports). Defaults to `false`.
+   */
+  debugging?: boolean;
+  /**
    * MCP `annotations.idempotentHint`: calling the tool repeatedly with the same
    * arguments has no additional effect. Only emitted in MCP exports / the CLI.
    */
@@ -209,6 +214,8 @@ export interface RegisteredToolInfo {
   consequentialHint: boolean;
   /** Present (and `true`) only when the tool was registered with `untrustedContentHint: true`. */
   untrustedContentHint?: boolean;
+  /** Present (and `true`) only when the tool was registered with `debugging: true`. */
+  debugging?: boolean;
   /** Present only when the tool was registered with an explicit `idempotentHint`. */
   idempotentHint?: boolean;
   /** Present only when the tool was registered with an explicit `openWorldHint`. */
@@ -428,6 +435,8 @@ export interface NativeModelContextToolAnnotations {
   consequentialHint?: boolean;
   /** Chrome 149+: the tool result may contain untrusted (e.g. user-generated) content. */
   untrustedContentHint?: boolean;
+  /** Chrome 156+: WebMCP `debugging` annotation. */
+  debugging?: boolean;
 }
 
 /**
