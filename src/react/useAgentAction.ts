@@ -301,6 +301,9 @@ export function useAgentAction<
     getServerWebMcpSupported
   );
 
+  const includeDeclarative =
+    declarative === "auto" ? !nativeRegisterTool : declarative !== false;
+
   const resolvedInputJsonSchema = useMemo(
     () => (inputSchema ? toJsonSchema(inputSchema) : undefined),
     [inputSchema]
@@ -407,7 +410,11 @@ export function useAgentAction<
     enabled,
     serializedInputSchema,
     serializedOutputSchema,
-    serializedSanitize
+    serializedSanitize,
+    // Re-register after `declarative: "auto"` drops the form attributes on the client
+    // (after SSR hydration), in case the browser rejected the first registration as a
+    // duplicate of the then-present declarative <form toolname>.
+    includeDeclarative
   ]);
 
   const invokeWithSource = useCallback(
@@ -510,8 +517,6 @@ export function useAgentAction<
     let attrs: UseAgentActionFormProps = {};
     if (enabled) {
       const all = bridge.getFormAttributes(name, description, { toolautosubmit });
-      const includeDeclarative =
-        declarative === "auto" ? !nativeRegisterTool : declarative !== false;
       attrs = includeDeclarative ? all : { "data-agent-action": all["data-agent-action"] };
     }
     return autoHandleSubmit ? { ...attrs, onSubmit: handleSubmit } : attrs;
@@ -521,8 +526,7 @@ export function useAgentAction<
     description,
     toolautosubmit,
     autoHandleSubmit,
-    declarative,
-    nativeRegisterTool,
+    includeDeclarative,
     enabled,
     handleSubmit
   ]);

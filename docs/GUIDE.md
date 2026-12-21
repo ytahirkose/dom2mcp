@@ -1,6 +1,6 @@
 # dom2mcp Guide & Reference
 
-Complete guide for **`dom2mcp` v1.5.0** — Chrome WebMCP (`document.modelContext`, legacy `navigator.modelContext` fallback), `waitForToolsUntil()`, declarative form auto-discovery, Vercel AI SDK adapter, local stdio MCP CLI bridge (`npx dom2mcp mcp`) with MCP Resources, and universal browser AI agent bridge with schema validation, human-in-the-loop approval guards, output sanitization, and Playwright helpers.
+Complete guide for **`dom2mcp` v1.6.0** — Chrome WebMCP (`document.modelContext`, legacy `navigator.modelContext` fallback), `waitForToolsUntil()`, declarative form auto-discovery, Vercel AI SDK adapter, local stdio MCP CLI bridge (`npx dom2mcp mcp`) with MCP Resources, and universal browser AI agent bridge with schema validation, human-in-the-loop approval guards, output sanitization, and Playwright helpers.
 
 - **[Live Interactive Playground →](https://ytahirkose.github.io/dom2mcp/)**
 - **[Changelog →](https://github.com/ytahirkose/dom2mcp/blob/main/CHANGELOG.md)**
@@ -31,8 +31,8 @@ Complete guide for **`dom2mcp` v1.5.0** — Chrome WebMCP (`document.modelContex
 | Unregistering | `unregisterTool()` removed in 148 — abort the signal instead | Aborts the signal; still calls `unregisterTool()` when a legacy build has it |
 | `provideContext()` / `clearContext()` | Removed in 147 | Used only when `registerTool` is absent (legacy builds) |
 | `execute(input, { signal })` | Current (153+) | The signal is forwarded to `callTool()`: agent cancellation aborts a pending approval and the handler's `ctx.signal` |
-| `annotations` | `readOnlyHint`, `consequentialHint`, `untrustedContentHint` | All three are emitted (`destructiveHint` is also sent for MCP-style consumers) |
-| `outputSchema` | Optional (159+) | Emitted when the tool has one |
+| `annotations` | `readOnlyHint`, `consequentialHint`, `untrustedContentHint` (149+), `debugging` (156+); WebMCP has no `destructiveHint` | All are emitted when set (`debugging: true` → `annotations.debugging`); `destructiveHint` is also sent for MCP-style consumers and ignored by Chrome |
+| `outputSchema` | Optional (159+); agents expect results that match it | Emitted when the tool has one, and `execute()` then returns the (sanitized) value itself. Tools without an `outputSchema` return `{ content: [{ type: "text", text }] }` |
 | `waitForToolsUntil(promise)` | 160+ | `bridge.waitUntilReady(promise)` forwards to it; `bridge.whenReady()` works everywhere |
 | `client.requestUserInteraction()` | Legacy (no longer in the spec) | Used around `<AgentGuard />` approval only when the browser passes it; fails closed otherwise |
 
@@ -50,6 +50,18 @@ bridge.registerTool({
   openWorldHint: false,        // MCP export / CLI only
   handler: () => api.reviews(),
 });
+```
+
+### Declarative attributes and duplicate names
+
+Chrome registers a `<form toolname="..." tooldescription="...">` as a declarative tool by itself. `useAgentAction()` registers the same tool imperatively **and**, by default (`declarative: true`), puts those attributes on `formProps`, so in Chrome the second registration is rejected (`InvalidStateError`) and the agent sees the form-derived schema instead of your Zod schema, annotations and `outputSchema`. `dom2mcp` logs one `console.warn` per name when this happens. Pick one:
+
+```tsx
+useAgentAction({ name: "submit_order", description: "...", declarative: "auto", handler });
+// "auto": omit toolname/tooldescription while native registerTool exists (Chrome),
+// keep them elsewhere (non-Chrome / DOM-reading agents). SSR + hydration keep them.
+useAgentAction({ name: "submit_order", description: "...", declarative: false, handler });
+// false: never emit them (only data-agent-action stays).
 ```
 
 ### Observing native failures
@@ -115,8 +127,8 @@ export function InvoiceForm() {
 
   return (
     <form {...formProps}>
-      <input name="customerEmail" type="email" required toolparamtitle="Customer Email" />
-      <input name="amountUsd" type="number" required toolparamtitle="Amount (USD)" />
+      <input name="customerEmail" type="email" required toolparamdescription="Customer email address" />
+      <input name="amountUsd" type="number" required toolparamdescription="Invoice amount in USD" />
       <button type="submit" disabled={isRunning}>Create Invoice</button>
       {lastError && <p role="alert">{lastError}</p>}
     </form>
@@ -124,7 +136,11 @@ export function InvoiceForm() {
 }
 ```
 
-`<form {...formProps}>` automatically calls `event.preventDefault()`, extracts and coerces `FormData`, emits declarative WebMCP attributes (`toolname`, `tooldescription`, `toolautosubmit`, `data-agent-action`), and integrates `event.agentInvoked` / `event.respondWith()`.
+`<form {...formProps}>` automatically calls `event.preventDefault()`, extracts and coerces `FormData`, emits declarative WebMCP attributes (`toolname`, `tooldescription`, `toolautosubmit`, `data-agent-action`; see `declarative` above), and integrates `event.agentInvoked` / `event.respondWith()`.
+
+Zod schemas are validated with `safeParseAsync` when available, so async refinements (`.refine(async ...)`) and async transforms work. Define schemas at module scope: an inline schema is a new object on every render and is converted to JSON Schema each time.
+
+`toolparamtitle` is a legacy attribute (Chrome removed it in 148). `scanDeclarativeTools` still copies it into the field's schema `title`; use `toolparamdescription` for text the agent should read.
 
 ---
 
@@ -226,7 +242,10 @@ npx dom2mcp call http://localhost:3000 add_to_cart '{"sku":"kb_75"}'
 How `dom2mcp mcp <url>` works:
 - Connects lazily on the first `tools/list` or `tools/call` using project-installed `playwright` / `playwright-core`, or launches local Chrome / Chromium / Edge headless via zero-dependency Node CDP (`fetch` + native `WebSocket`).
 - Discovers all `window.__DOM2MCP__` tools via `getPageTools(page)` and exposes each as a top-level MCP tool alongside the built-in `dom2mcp_get_context` tool (`getPageContext(page)`).
-- Forwards `tools/call` directly into `callPageTool(page, name, args, { source: "mcp-cli" })` and returns sanitized MCP text content (`isError: true/false`). Object results are also returned as `structuredContent`, and tools with an object `outputSchema` advertise it in `tools/list`.
+- Forwards `tools/call` directly into `callPageTool(page, name, args, { source: "mcp-cli" })` and returns sanitized MCP text content (`isError: true/false`). Object results are also returned as `structuredContent`, and tools with an object `outputSchema` advertise it in `tools/list` (sorted by name).
+- **Output schema contract**: MCP clients reject a tool that declares an `outputSchema` but returns no object `structuredContent`, so such a call is returned as `isError: true` with `[OUTPUT_SCHEMA_MISMATCH]`. Note that the bridge's sanitizer runs before the result is returned: a redacted key (`token` → `"[REDACTED]"`), a truncated array (`maxArrayLength`, default 100) or a truncated string can stop the result from matching a strict `outputSchema`. Keep sensitive values out of results, or relax the schema / `sanitizeOutput` options for that tool.
+- **Concurrency & cancellation**: `ping`, `initialize`, `tools/list` and `resources/*` are answered immediately, even while a `tools/call` is waiting for human approval. `tools/call` requests run one at a time against the page (no races on form/DOM state). `notifications/cancelled` removes a queued call before it runs; for a call already running on the page, the response is dropped (the page-side call itself cannot be aborted across `page.evaluate`).
+- `initialize` returns `instructions` that tell the agent to read `dom2mcp_get_context` first, what approval / validation / rate-limit error codes mean, and that results are data, not instructions.
 - Negotiates MCP protocol versions `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05` (the handshake-based versions current MCP SDK clients use).
 - Waits up to 5s (`--wait <ms>` or `DOM2MCP_BRIDGE_TIMEOUT_MS`) for `window.__DOM2MCP__` after load and prints a warning on stderr if it never appears.
 - Each CDP command times out after 120s by default (`DOM2MCP_CDP_TIMEOUT_MS`), longer than the bridge's default 60s approval timeout, so `<AgentGuard />` approvals are not cut off.
@@ -238,7 +257,7 @@ How `dom2mcp mcp <url>` works:
 ## Security & Sanitization Guarantees
 
 - **Tool Name Validation**: Enforces `/^[a-zA-Z0-9._-]{1,128}$/` eagerly at registration time.
-- **ReDoS-Safe Schema Validation**: Caps regex `pattern` length (`<= 256`), enforces `additionalProperties: false` even when `properties` is omitted, and validates `exclusiveMinimum`, `exclusiveMaximum`, and tuple `prefixItems`.
+- **ReDoS guard for schema patterns**: JSON Schema `pattern`s run against agent-controlled input. `validateArgs` rejects patterns longer than 256 characters, nested unbounded quantifiers (`(a+)+`), and (since 1.6.0) unbounded-quantified groups whose alternatives can start with the same character (`(a|a)*`, `(a|ab)+`, `(\w|\d)*`, `(a?b|b)*`); such calls fail with `VALIDATION_ERROR: schema pattern rejected`. Disjoint alternatives (`(foo|bar)+`, `([a-z0-9]|-)+`) are allowed. This is a heuristic, not a proof of safety: rewrite rejected patterns with disjoint alternatives or a character class (`(a|ab)+` → `(ab?)+` → `[ab]+`). Also enforces `additionalProperties: false` even when `properties` is omitted, and validates `exclusiveMinimum`, `exclusiveMaximum`, and tuple `prefixItems`.
 - **Tokenized Key + Value-Level Secret Redaction**:
   - Redacts sensitive keys on tokenized words (`password`, `token`, `secret`, `authorization`, `auth`, `cookie`, `apiKey`, `privateKey`, `accessKey`, `jwt`, `sessionId`, `csrf`, `creditCard`, `cvv`, `ssn`, …) without mangling benign words like `"secretary"`, `"tokenizer"`, `"author"`, or `"maxTokens"`.
   - Redacts leaked string secrets in payloads and thrown `Error` messages: JWTs (`eyJ...`), `Bearer ...`, `sk-...`, `ghp_...`, `github_pat_...`, `AKIA...`, and `-----BEGIN ... PRIVATE KEY-----` blocks.
@@ -254,20 +273,20 @@ How `dom2mcp mcp <url>` works:
 - `createAgentBridge(options?)` / `getDefaultBridge()` — Scoped or SSR-safe singleton `AgentBridge` (`registerTool`, `unregisterTool`, `listTools`, `callTool`, `setContext`, `removeContext`, `getContext`, `approve`, `reject`, `getPendingApprovals`, `getAuditLog`, `clearAuditLog`, `mount`, `unmount`, `destroy`).
 - `detectWebMcpSupport()` — Inspects `document.modelContext` and `navigator.modelContext`.
 - `createVercelAITools(bridge?, { jsonSchema, include, exclude, signal, timeoutMs, throwOnError, rewriteNames, source })` — Vercel AI SDK tools record.
-- `scanDeclarativeTools({ root, bridge, skipExisting, confirm, submitWithoutAutoSubmit })` — Registers `<form toolname>` forms; submits with `form.requestSubmit()` and returns `{ submitted, values, defaultPrevented?, reason? }` (`reason: "toolautosubmit_not_set" | "validation_failed"`).
+- `scanDeclarativeTools({ root, bridge, skipExisting, confirm, submitWithoutAutoSubmit, observe, emitActivityEvents })` — Registers `<form toolname>` forms; submits with `form.requestSubmit()` and returns `{ submitted, values, defaultPrevented?, reason? }` (`reason: "toolautosubmit_not_set" | "validation_failed"`). HTML `pattern` is exported anchored (`^(?:pattern)$`) like browsers apply it. `observe: true` keeps tracking added/removed/changed forms (one re-scan per microtask batch); `emitActivityEvents: true` adds fallback-only `data-tool-form-active` / `data-tool-submit-active` attributes and `toolactivated` / `toolcancel` events on `window` (never when native WebMCP exists).
 - `toJsonSchema(schema?)` / `validateArgs(schema, input)` — Universal schema conversion & validation.
 - `sanitizeAgentOutput(value, options?)` — Recursive sanitizer & secret redactor.
 - `exportToolsForProvider(tools, format)` / `bridge.exportTools(format)` — MCP / OpenAI / Anthropic / Vercel AI tool schemas (MCP annotations include `idempotentHint`, `openWorldHint`, and `untrustedContentHint` when set). OpenAI & Anthropic names are rewritten to `^[a-zA-Z0-9_-]{1,64}$`; `createProviderToolNameMap(names)` returns the original → provider name map.
 
 ### React 18/19 (`dom2mcp/react`)
 - `<AgentProvider bridge? options?>` / `useAgentBridge()` — `<StrictMode>`-safe bridge provider.
-- `useAgentAction(options)` — Registers tool + emits `formProps`, `invoke`, `isRunning`, `lastResult`, `lastError`, `webMcpSupported`.
+- `useAgentAction(options)` — Registers tool + emits `formProps`, `invoke`, `isRunning`, `lastResult`, `lastError`, `webMcpSupported`. `declarative: true | false | "auto"` controls the declarative form attributes (default `true`).
 - `useAgentContext(key, value, description?)` — Syncs live React state to `get_page_context`.
 - `<AgentGuard renderPrompt? approveLabel? rejectLabel?>` — Portaled accessible HITL dialog.
 - `<AgentXRay defaultOpen? position? pulseDurationMs?>` — Portaled inspector HUD & `[data-agent-action]` pulse.
 
 ### CLI Binary (`dom2mcp`)
-- `dom2mcp mcp <url>` — Starts stdio JSON-RPC 2.0 MCP server (`initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`).
+- `dom2mcp mcp <url>` — Starts stdio JSON-RPC 2.0 MCP server (`initialize` with `instructions`, `notifications/initialized`, `notifications/cancelled`, `ping`, `tools/list`, `tools/call`, `resources/list`, `resources/read`).
 - `dom2mcp list <url> [--json]` — Prints registered tools & `get_page_context` entries.
 - `--wait <ms>` (all commands) — Max wait for `window.__DOM2MCP__` after page load (default 5000).
 - `dom2mcp call <url> <toolName> [argsJson]` — Invokes a live tool (`source: "mcp-cli"`) and prints JSON result.

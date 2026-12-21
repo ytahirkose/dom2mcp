@@ -345,6 +345,49 @@ describe("v1.6.0 second review pass", () => {
       view.unmount();
       native.destroy();
     });
+
+    it("F5b. declarative \"auto\" after SSR hydration drops the attributes and re-registers the native tool", async () => {
+      const { renderToString } = await import("react-dom/server");
+      const { hydrateRoot } = await import("react-dom/client");
+      const { act } = await import("react");
+      function Form() {
+        const { formProps } = useAgentAction({
+          name: "ssr_form",
+          description: "SSR form",
+          declarative: "auto",
+          handler: () => "ok"
+        });
+        return <form data-testid="ssr" {...formProps} />;
+      }
+      const ssrBridge = createAgentBridge({ exposeGlobal: false, autoMount: false });
+      const html = renderToString(
+        <AgentProvider bridge={ssrBridge}>
+          <Form />
+        </AgentProvider>
+      );
+      expect(html).toContain('toolname="ssr_form"');
+
+      const registerTool = vi.fn(() => Promise.resolve());
+      setDocumentModelContext({ registerTool });
+      const container = document.createElement("div");
+      container.innerHTML = html;
+      document.body.appendChild(container);
+      const bridge = createAgentBridge({ exposeGlobal: false });
+      let root: { unmount: () => void } | undefined;
+      await act(async () => {
+        root = hydrateRoot(
+          container,
+          <AgentProvider bridge={bridge}>
+            <Form />
+          </AgentProvider>
+        );
+      });
+      expect(container.querySelector("form")!.hasAttribute("toolname")).toBe(false);
+      const names = (registerTool.mock.calls as unknown as Array<[{ name: string }]>).map((c) => c[0].name);
+      expect(names.filter((n) => n === "ssr_form").length).toBeGreaterThanOrEqual(2);
+      await act(async () => root!.unmount());
+      bridge.destroy();
+    });
   });
 
   describe("MCP export & CLI", () => {

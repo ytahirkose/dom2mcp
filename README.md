@@ -28,6 +28,7 @@ function CheckoutButton() {
     name: "submit_order",
     description: "Place the current shopping cart order",
     destructive: true, // Pauses at <AgentGuard /> for human confirmation
+    declarative: "auto", // In Chrome, avoid a duplicate declarative <form toolname> registration
     handler: async () => api.checkout(),
   });
   return <form {...formProps}><button type="submit" disabled={isRunning}>Place Order</button></form>;
@@ -43,10 +44,10 @@ export function App() {
 ## Highlights
 
 - **Local Stdio MCP Bridge CLI (`npx dom2mcp`)**: Connect Claude Code / Cursor / Codex via `dom2mcp mcp <url>` (Playwright or zero-dep Chrome/Edge CDP), inspect tools with `dom2mcp list <url>`, or invoke tools via `dom2mcp call <url> <toolName>`.
-- **Chrome WebMCP (current API) + Universal Fallback**: Registers with `document.modelContext.registerTool(tool, { signal })` (unregisters by aborting the signal), forwards the agent's `execute(input, { signal })` cancellation to your handler, supports `waitForToolsUntil()` and the `readOnlyHint` / `consequentialHint` / `untrustedContentHint` annotations, and keeps legacy fallbacks (`navigator.modelContext`, `unregisterTool`, `provideContext`) for older builds. Everything is also exposed on `window.__DOM2MCP__` (with `whenReady()`) for non-WebMCP agents. Native registration failures can be observed with `onNativeError`.
-- **Declarative HTML Form Auto-Discovery (`scanDeclarativeTools`)**: Discovers `<form toolname="..." tooldescription="...">` (`[toolparamdescription]`, `toolautosubmit`, `input`/`textarea`/`select`, checkbox/radio groups), derives strict JSON Schemas, populates React controlled inputs via native setters, and honors `toolautosubmit` (real `form.requestSubmit()`, so plain HTML forms without JavaScript submit too) / approval guards across all browsers.
+- **Chrome WebMCP (current API) + Universal Fallback**: Registers with `document.modelContext.registerTool(tool, { signal })` (unregisters by aborting the signal), forwards the agent's `execute(input, { signal })` cancellation to your handler, supports `waitForToolsUntil()`, `outputSchema` (the agent gets the raw value) and the `readOnlyHint` / `consequentialHint` / `untrustedContentHint` / `debugging` annotations, and keeps legacy fallbacks (`navigator.modelContext`, `unregisterTool`, `provideContext`) for older builds. Everything is also exposed on `window.__DOM2MCP__` (with `whenReady()`) for non-WebMCP agents. Native registration failures can be observed with `onNativeError`.
+- **Declarative HTML Form Auto-Discovery (`scanDeclarativeTools`)**: Discovers `<form toolname="..." tooldescription="...">` (`[toolparamdescription]`, `toolautosubmit`, `input`/`textarea`/`select`, checkbox/radio groups), derives strict JSON Schemas (HTML `pattern` anchored like the browser applies it), populates React controlled inputs via native setters, and honors `toolautosubmit` (real `form.requestSubmit()`, so plain HTML forms without JavaScript submit too) / approval guards across all browsers. Opt in to `observe: true` for SPA forms that appear later, and `emitActivityEvents: true` for fallback `toolactivated` / `toolcancel` events.
 - **Privilege-Isolated Facade**: `window.__DOM2MCP__` exposes only `{ version, listTools, callTool, getContext, listResources, readResource, whenReady, detectWebMcpSupport }` — `approve`/`reject`/audit logs stay private, and context/resource outputs are sanitized.
-- **Universal Schema & Forms**: Validates Standard JSON Schema v1, Zod v3/v4, and JSON Schema; `<form {...formProps}>` handles `preventDefault()`, `FormData`, and WebMCP `event.agentInvoked`.
+- **Universal Schema & Forms**: Validates Standard JSON Schema v1, Zod v3/v4 (including async refinements), and JSON Schema (with a ReDoS guard for `pattern`); `<form {...formProps}>` handles `preventDefault()`, `FormData`, and WebMCP `event.agentInvoked`.
 - **HITL Guard & Sanitizer**: Portaled `<AgentGuard />` focus-trapped confirmation modal, `<AgentXRay />` inspector, and `sanitizeAgentOutput` redacting JWT/`Bearer`/`sk-`/Stripe/Slack/Google API keys and URL basic-auth credentials (including DB/socket schemes), plus best-effort removal of active HTML (`<script>`, `<iframe>`, `<object>`, `<embed>`, `<link>`, `<meta>`, `on*=` handlers including slash-separated `<svg/onload=...>`, `javascript:`/`&#106;avascript:`/`vbscript:`/`data:text/html` URLs in HTML attributes and Markdown links / reference definitions, including zero-width-character and entity obfuscation).
 - **Vercel AI SDK, MCP Resources & Multi-Provider Exports**: Export tools via `bridge.exportTools('mcp' | 'openai' | 'anthropic' | 'vercel-ai')`, bind directly to Vercel AI SDK with `createVercelAITools(bridge, { jsonSchema })`, expose page context as MCP Resources (`resources/list`, `resources/read`), run batches with `bridge.callToolsBatch()`, and query logs with `bridge.getAuditLog(filter)`.
 
@@ -54,7 +55,7 @@ export function App() {
 
 ## Comparison
 
-| Capability | `dom2mcp` v1.5 | Raw `document.modelContext` | `use-webmcp-tool` (Chrome Labs) | `@playwright/mcp` |
+| Capability | `dom2mcp` v1.6 | Raw `document.modelContext` | `use-webmcp-tool` (Chrome Labs) | `@playwright/mcp` |
 | --- | --- | --- | --- | --- |
 | Works without native WebMCP | Yes (`window.__DOM2MCP__`, CLI, `scanDeclarativeTools`) | No | No (no-op when unsupported) | Yes (Playwright browser) |
 | Semantic app tools & schemas (no DOM scraping) | Yes (Zod v3/v4, Standard Schema, JSON Schema) | JSON Schema only | JSON Schema | Accessibility tree / selectors |
@@ -63,9 +64,11 @@ export function App() {
 | Output sanitizer (secrets, active HTML, invisible Unicode) | Built-in | No | No | No |
 | Vercel AI SDK / OpenAI / Anthropic / MCP export | Built-in | Manual | No | MCP server only |
 | Local stdio MCP server for coding agents | Yes (`npx dom2mcp mcp <url>`) | No | No | Yes |
-| Runtime dependencies | `0` | `0` (browser API) | 1 (`webmcp-types`) | Node + Playwright |
+| Runtime dependencies | `0` | `0` (browser API) | 1 (types-only `webmcp-types`) | Node + Playwright |
 
 Use the official hook when you only need native WebMCP registration in Chrome. Use `dom2mcp` when you also need validation, approval, sanitization, non-Chrome agents, or AI SDK / MCP reuse of the same tools.
+
+Related packages: [`@w3c/webmcp-polyfill`](https://github.com/w3c-oss/webmcp-polyfill) provides `document.modelContext` where the browser has none (`dom2mcp` registers into it like into Chrome's); the MCP-B packages (`@mcp-b/global`, `@mcp-b/webmcp-local-relay`) bridge WebMCP tools to desktop MCP clients through a browser extension / local relay; [`auto-webmcp`](https://www.npmjs.com/package/auto-webmcp) turns HTML forms into tools (compare `scanDeclarativeTools({ observe: true })`); [`chrome-devtools-mcp`](https://github.com/ChromeDevTools/chrome-devtools-mcp) can list and run WebMCP tools in Chrome (experimental flag), including tools registered by `dom2mcp`.
 
 ---
 
@@ -125,8 +128,9 @@ bridge.registerTool({
 - **`<AgentGuard />` is a UX confirmation step, not a security boundary.** An agent that can drive the DOM (click buttons, dispatch events, run page scripts) can also click "Approve". Enforce authorization for sensitive actions on your server.
 - **`sanitizeAgentOutput` is not a full HTML sanitizer.** It strips common active-content tags, inline event handlers, and script URLs (decoding entities only to detect obfuscated schemes) for LLM-bound text, but it does not parse HTML. Use a dedicated sanitizer (e.g. DOMPurify) before rendering tool output as HTML.
 - **OpenAI / Anthropic exports** require tool names matching `^[a-zA-Z0-9_-]{1,64}$`; names such as `cart.add` are rewritten (`cart_add`, with a hash suffix on collisions or truncation). Use `createProviderToolNameMap(names)` to map provider tool calls back to the original names.
+- **Schema `pattern`s run against agent input.** `validateArgs` rejects ReDoS-prone patterns (nested quantifiers such as `(a+)+`, and since 1.6.0 overlapping alternatives under `*` / `+` such as `(a|a)*` or `(\w|\d)+`) with `VALIDATION_ERROR`; rewrite them with disjoint alternatives or a character class.
 - **Rate limits** (`maxCallsPerMinute`) count only calls whose arguments pass validation; calls that then await (or fail) human approval still count, so an agent cannot flood the user with prompts.
-- **CLI runtime:** the CDP fallback of `npx dom2mcp` needs Node >= 22 (built-in `WebSocket`); on Node 18/20 install `playwright` or `playwright-core` in the project. Use `--wait <ms>` (or `DOM2MCP_BRIDGE_TIMEOUT_MS`) if your app mounts `window.__DOM2MCP__` late, and `DOM2MCP_CDP_TIMEOUT_MS` (default 120000) for long approvals.
+- **CLI runtime:** the CDP fallback of `npx dom2mcp` needs Node >= 22 (built-in `WebSocket`); on Node 18/20 install `playwright` or `playwright-core` in the project. Use `--wait <ms>` (or `DOM2MCP_BRIDGE_TIMEOUT_MS`) if your app mounts `window.__DOM2MCP__` late, and `DOM2MCP_CDP_TIMEOUT_MS` (default 120000) for long approvals. `ping` and `tools/list` are answered while a `tools/call` waits for approval; tool calls themselves run one at a time.
 
 ---
 
