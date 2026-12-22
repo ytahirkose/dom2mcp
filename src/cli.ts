@@ -37,6 +37,13 @@ const DEFAULT_CDP_TIMEOUT_MS = 120_000;
  * `--wait <ms>` or `DOM2MCP_BRIDGE_TIMEOUT_MS`.
  */
 const DEFAULT_BRIDGE_WAIT_MS = 5_000;
+/**
+ * Largest stdio JSON-RPC message (one line, in UTF-16 code units) the MCP server
+ * buffers. Longer lines are discarded and answered with `-32600`, so a client that
+ * never sends a newline cannot grow memory without bound. Override with
+ * `DOM2MCP_MAX_MESSAGE_BYTES`.
+ */
+const DEFAULT_MAX_MESSAGE_SIZE = 16 * 1024 * 1024;
 
 function readPositiveIntEnv(name: string): number | undefined {
   const raw = process.env[name];
@@ -47,6 +54,11 @@ function readPositiveIntEnv(name: string): number | undefined {
 
 function resolveCdpTimeoutMs(): number {
   return readPositiveIntEnv("DOM2MCP_CDP_TIMEOUT_MS") ?? DEFAULT_CDP_TIMEOUT_MS;
+}
+
+function resolveMaxMessageSize(): number {
+  const value = readPositiveIntEnv("DOM2MCP_MAX_MESSAGE_BYTES");
+  return value !== undefined && value > 0 ? value : DEFAULT_MAX_MESSAGE_SIZE;
 }
 
 function resolveBridgeWaitMs(explicit?: number): number {
@@ -1390,7 +1402,11 @@ export function createDom2McpServer(
     inputStream: NodeJS.ReadableStream = process.stdin,
     outputStream: NodeJS.WritableStream = process.stdout,
   ) => {
+    const maxMessageSize = resolveMaxMessageSize();
+    /** Unterminated input; never longer than `maxMessageSize`. */
     let buffer = "";
+    /** Dropping the rest of an oversized line until its newline arrives. */
+    let discarding = false;
     let ended = false;
     /** Requests other than tools/call that are still being answered. */
     const inFlight = new Set<Promise<void>>();
@@ -1490,6 +1506,12 @@ export function createDom2McpServer(
 
       const request = parsed as JsonRpcRequest;
       const id = request.id;
+      // JSON-RPC / MCP ids are strings or numbers; never echo other values back
+      // (and never queue them as tool calls). `null` stays a notification.
+      if (id !== undefined && id !== null && typeof id !== "string" && typeof id !== "number") {
+        write({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } });
+        return;
+      }
 
       if (request.method === "notifications/cancelled") {
         const params = request.params ?? {};
@@ -1522,19 +1544,51 @@ export function createDom2McpServer(
     };
 
     inputStream.setEncoding?.("utf8");
+    const rejectOversized = (): void => {
+      write({
+        jsonrpc: "2.0",
+        id: null,
+        error: {
+          code: -32600,
+          message: `Invalid Request: message exceeds ${maxMessageSize} characters (DOM2MCP_MAX_MESSAGE_BYTES)`,
+        },
+      });
+    };
+
     inputStream.on("data", (chunk: string | Buffer) => {
-      buffer += typeof chunk === "string" ? chunk : chunk.toString("utf8");
-      let newlineIndex = buffer.indexOf("\n");
+      const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+      // Only the new chunk is searched for newlines, so a long line arriving in many
+      // chunks is not rescanned from the start each time.
+      let start = 0;
+      let newlineIndex = text.indexOf("\n");
       while (newlineIndex !== -1) {
-        const line = buffer.slice(0, newlineIndex);
-        buffer = buffer.slice(newlineIndex + 1);
-        processLine(line);
-        newlineIndex = buffer.indexOf("\n");
+        const piece = text.slice(start, newlineIndex);
+        if (discarding) {
+          discarding = false;
+        } else if (buffer.length + piece.length > maxMessageSize) {
+          buffer = "";
+          rejectOversized();
+        } else {
+          const line = buffer + piece;
+          buffer = "";
+          processLine(line);
+        }
+        start = newlineIndex + 1;
+        newlineIndex = text.indexOf("\n", start);
+      }
+      if (discarding || start === text.length) return;
+      const rest = text.slice(start);
+      if (buffer.length + rest.length > maxMessageSize) {
+        buffer = "";
+        discarding = true;
+        rejectOversized();
+      } else {
+        buffer += rest;
       }
     });
 
     inputStream.on("end", () => {
-      if (buffer.trim()) {
+      if (!discarding && buffer.trim()) {
         const remaining = buffer;
         buffer = "";
         processLine(remaining);

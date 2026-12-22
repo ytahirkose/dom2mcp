@@ -1,10 +1,34 @@
+import { PassThrough } from "node:stream";
 import { describe, expect, it } from "vitest";
+import { createDom2McpServer } from "../cli";
 import { validateArgs } from "../index";
+import type { PlaywrightPageLike } from "../playwright";
 
 const patternSchema = (pattern: string) => ({
   type: "object",
   properties: { v: { type: "string", pattern } }
 });
+
+function startServer(page: unknown = { evaluate: async () => [] }) {
+  const server = createDom2McpServer({ page: page as PlaywrightPageLike });
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  const lines: Array<Record<string, unknown>> = [];
+  let pending = "";
+  stdout.on("data", (chunk: Buffer) => {
+    pending += chunk.toString("utf8");
+    let idx = pending.indexOf("\n");
+    while (idx !== -1) {
+      lines.push(JSON.parse(pending.slice(0, idx)) as Record<string, unknown>);
+      pending = pending.slice(idx + 1);
+      idx = pending.indexOf("\n");
+    }
+  });
+  server.startStdio(stdin, stdout);
+  return { stdin, lines };
+}
+
+const flush = () => new Promise((resolve) => setTimeout(resolve, 20));
 
 describe("1.6.1 third review pass", () => {
   describe("ReDoS guard", () => {
@@ -48,6 +72,46 @@ describe("1.6.1 third review pass", () => {
           success: true
         });
       }
+    });
+  });
+
+  describe("CLI stdio framing", () => {
+    it("C2. rejects an oversized message without buffering it and keeps serving", async () => {
+      const { stdin, lines } = startServer();
+      const chunk = "x".repeat(1024 * 1024);
+      // 20 MiB without a newline: above the 16 MiB default limit.
+      for (let i = 0; i < 20; i += 1) stdin.write(chunk);
+      stdin.write("\n");
+      stdin.write('{"jsonrpc":"2.0","id":2,"method":"ping"}\n');
+      await flush();
+      expect(lines).toEqual([
+        {
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32600, message: expect.stringContaining("exceeds") }
+        },
+        { jsonrpc: "2.0", id: 2, result: {} }
+      ]);
+    });
+
+    it("C3. rejects ids that are not a string or number instead of echoing them", async () => {
+      const calls: unknown[] = [];
+      const { stdin, lines } = startServer({
+        evaluate: async (_fn: unknown, arg: unknown) => {
+          calls.push(arg);
+          return { ok: true, data: "done" };
+        }
+      });
+      stdin.write('{"jsonrpc":"2.0","id":{"a":1},"method":"ping"}\n');
+      stdin.write('{"jsonrpc":"2.0","id":true,"method":"tools/call","params":{"name":"x"}}\n');
+      stdin.write('{"jsonrpc":"2.0","id":[1],"method":"tools/list"}\n');
+      await flush();
+      expect(calls).toHaveLength(0);
+      expect(lines).toEqual([
+        { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } },
+        { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } },
+        { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } }
+      ]);
     });
   });
 });
