@@ -304,3 +304,48 @@ describe("v1.6.0 independent review fixes", () => {
     bridge.destroy();
   });
 });
+
+describe("dev-only warning for schema patterns the ReDoS guard rejects", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+    document.body.innerHTML = "";
+  });
+
+  it("R10. warns once per tool + property at registration (registerTool and scanDeclarativeTools), not in production", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const bridge = createAgentBridge({ exposeGlobal: false, defaultConfirm: "never" });
+    const def = {
+      name: "w1",
+      description: "d",
+      inputSchema: {
+        type: "object" as const,
+        properties: {
+          bad: { type: "string" as const, pattern: "^(foo|far)+$" },
+          ok: { type: "string" as const, pattern: "^([a-z]|[0-9])+$" }
+        }
+      },
+      handler: () => "x"
+    };
+    bridge.registerTool(def);
+    bridge.registerTool(def); // re-registration: no second warning
+    const patternWarnings = () =>
+      warn.mock.calls.map((c) => String(c[0])).filter((m) => m.includes("schema pattern"));
+    expect(patternWarnings()).toHaveLength(1);
+    expect(patternWarnings()[0]).toContain('Tool "w1"');
+    expect(patternWarnings()[0]).toContain("args.bad");
+    expect(patternWarnings()[0]).toContain("(f(?:oo|ar))+");
+
+    document.body.innerHTML = `<form toolname="w2" tooldescription="d"><input name="code" pattern="(a|a)*" /></form>`;
+    const stop = scanDeclarativeTools({ bridge, root: document });
+    expect(patternWarnings()).toHaveLength(2);
+    expect(patternWarnings()[1]).toContain('Tool "w2"');
+    expect(patternWarnings()[1]).toContain("args.code");
+    stop();
+
+    vi.stubEnv("NODE_ENV", "production");
+    bridge.registerTool({ ...def, name: "w3" });
+    expect(patternWarnings()).toHaveLength(2);
+    bridge.destroy();
+  });
+});

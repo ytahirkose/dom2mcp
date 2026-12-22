@@ -10,7 +10,7 @@ import {
   type VercelAiExportedTool
 } from "./export";
 import { sanitizeAgentOutput } from "./sanitize";
-import { toJsonSchema, validateArgs } from "./schema";
+import { toJsonSchema, validateArgs, warnRejectedSchemaPatterns } from "./schema";
 import type {
   AgentAuditEntry,
   AgentAuditStatus,
@@ -618,6 +618,7 @@ export class AgentBridge {
     }
 
     const token = Symbol(definition.name);
+    warnRejectedSchemaPatterns(definition.name, definition.inputSchema);
     const inputSchema = toJsonSchema(definition.inputSchema);
     const outputSchema = definition.outputSchema
       ? toJsonSchema(definition.outputSchema)

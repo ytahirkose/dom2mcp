@@ -1348,6 +1348,70 @@ function validateAgainstJsonSchema(
   return null;
 }
 
+function isProductionBuild(): boolean {
+  try {
+    // Bundlers replace `process.env.NODE_ENV`; guarded for browsers without `process`.
+    return typeof process !== "undefined" && process.env?.NODE_ENV === "production";
+  } catch {
+    return false;
+  }
+}
+
+const warnedPatternKeys = new Set<string>();
+
+/**
+ * Development-only: warns once per tool + property when a plain JSON Schema
+ * `pattern` would be rejected by the `validateArgs` ReDoS / length guard, so the
+ * problem shows up at registration instead of on the first agent call. Zod and
+ * Standard Schema validators run their own regexes and are not checked. No-op
+ * when `NODE_ENV === "production"`; never changes behaviour.
+ */
+export function warnRejectedSchemaPatterns(toolName: string, schema: unknown): void {
+  if (isProductionBuild() || !isPlainObject(schema)) return;
+  if (isZodLikeSchema(schema) || isStandardSchema(schema)) return;
+  if (typeof console === "undefined" || typeof console.warn !== "function") return;
+  const seen = new WeakSet<object>();
+  const visit = (node: unknown, path: string, depth: number): void => {
+    if (!isPlainObject(node) || seen.has(node) || depth > 32) return;
+    seen.add(node);
+    const pattern = node.pattern;
+    if (typeof pattern === "string") {
+      const reason =
+        pattern.length > MAX_SCHEMA_PATTERN_LENGTH
+          ? `is longer than ${MAX_SCHEMA_PATTERN_LENGTH} characters`
+          : hasUnsafeNestedQuantifier(pattern)
+            ? "has a nested unbounded quantifier or alternatives that can start with the same character under * / + (ReDoS guard)"
+            : undefined;
+      const key = `${toolName}\u0000${path}`;
+      if (reason && !warnedPatternKeys.has(key)) {
+        warnedPatternKeys.add(key);
+        console.warn(
+          `[dom2mcp] Tool "${toolName}": schema pattern at ${path} ${reason}, so calls that set it fail with VALIDATION_ERROR. ` +
+            "Rewrite it so alternatives start with different characters or use a character class " +
+            "(e.g. (a|ab)+ -> (ab?)+, (\\w|\\d)+ -> \\w+, (foo|far)+ -> (f(?:oo|ar))+)."
+        );
+      }
+    }
+    if (isPlainObject(node.properties)) {
+      for (const [key, child] of Object.entries(node.properties)) {
+        visit(child, `${path}.${key}`, depth + 1);
+      }
+    }
+    if (Array.isArray(node.prefixItems)) {
+      node.prefixItems.forEach((child, i) => visit(child, `${path}[${i}]`, depth + 1));
+    }
+    if (isPlainObject(node.items)) visit(node.items, `${path}[]`, depth + 1);
+    if (isPlainObject(node.additionalProperties)) {
+      visit(node.additionalProperties, `${path}.*`, depth + 1);
+    }
+    for (const keyword of ["anyOf", "oneOf", "allOf"] as const) {
+      const list = node[keyword];
+      if (Array.isArray(list)) list.forEach((child) => visit(child, path, depth + 1));
+    }
+  };
+  visit(schema, "args", 0);
+}
+
 /**
  * Validates input arguments against a Zod-like schema, Standard Schema v1,
  * or plain JSON Schema object without bundling any external validator.
