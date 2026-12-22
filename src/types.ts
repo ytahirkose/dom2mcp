@@ -493,7 +493,7 @@ export interface NativeModelContext {
   provideContext?: (context: { tools: NativeModelContextTool[] }) => void | Promise<void>;
   clearContext?: () => void | Promise<void>;
   /**
-   * Chrome 150+ WebMCP readiness lifecycle hook notifying the browser when
+   * Chrome 160+ WebMCP readiness lifecycle hook notifying the browser when
    * dynamically loaded tools (e.g. SPA routes or lazy data fetches) are ready.
    */
   waitForToolsUntil?: (promise: Promise<unknown>) => void | Promise<void>;

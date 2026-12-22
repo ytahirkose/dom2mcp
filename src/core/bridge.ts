@@ -809,7 +809,7 @@ export class AgentBridge {
   }
 
   /**
-   * Chrome 150+ WebMCP readiness lifecycle hook. Registers a pending readiness
+   * Chrome 160+ WebMCP readiness lifecycle hook. Registers a pending readiness
    * promise so agents waiting via `whenReady()` pause until all async route/data
    * tools finish registering. Forwards to `modelContext.waitForToolsUntil?.(promise)`
    * when supported. Rejected promises are safely absorbed so `whenReady()` never hangs.
