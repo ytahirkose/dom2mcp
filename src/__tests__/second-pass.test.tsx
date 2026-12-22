@@ -346,7 +346,7 @@ describe("v1.6.0 second review pass", () => {
       native.destroy();
     });
 
-    it("F5b. declarative \"auto\" after SSR hydration drops the attributes and re-registers the native tool", async () => {
+    it("F5b. declarative \"auto\" after SSR hydration drops the attributes and registers the native tool only after that", async () => {
       const { renderToString } = await import("react-dom/server");
       const { hydrateRoot } = await import("react-dom/client");
       const { act } = await import("react");
@@ -367,9 +367,17 @@ describe("v1.6.0 second review pass", () => {
       );
       expect(html).toContain('toolname="ssr_form"');
 
-      const registerTool = vi.fn(() => Promise.resolve());
-      setDocumentModelContext({ registerTool });
       const container = document.createElement("div");
+      // The tool must only be registered once the declarative attributes are gone,
+      // otherwise Chrome rejects it as a duplicate of the <form toolname>.
+      const attrsAtRegistration: boolean[] = [];
+      const registerTool = vi.fn((tool: { name: string }) => {
+        if (tool.name === "ssr_form") {
+          attrsAtRegistration.push(container.querySelector("form")!.hasAttribute("toolname"));
+        }
+        return Promise.resolve();
+      });
+      setDocumentModelContext({ registerTool });
       container.innerHTML = html;
       document.body.appendChild(container);
       const bridge = createAgentBridge({ exposeGlobal: false });
@@ -384,7 +392,8 @@ describe("v1.6.0 second review pass", () => {
       });
       expect(container.querySelector("form")!.hasAttribute("toolname")).toBe(false);
       const names = (registerTool.mock.calls as unknown as Array<[{ name: string }]>).map((c) => c[0].name);
-      expect(names.filter((n) => n === "ssr_form").length).toBeGreaterThanOrEqual(2);
+      expect(names.filter((n) => n === "ssr_form").length).toBe(1);
+      expect(attrsAtRegistration).toEqual([false]);
       await act(async () => root!.unmount());
       bridge.destroy();
     });

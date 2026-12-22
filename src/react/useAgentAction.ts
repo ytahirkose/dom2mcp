@@ -323,6 +323,18 @@ export function useAgentAction<
 
   useEffect(() => {
     if (!enabled) return;
+    // Hydration pass of `declarative: "auto"`: the server snapshot keeps the form
+    // attributes although native registerTool exists. Registering now would make the
+    // browser reject the tool as a duplicate of the declarative <form toolname> (and
+    // log the duplicate warning); React re-renders with the client snapshot right
+    // after hydration, drops the attributes and this effect registers then.
+    if (
+      declarative === "auto" &&
+      includeDeclarative &&
+      bridge.getSnapshot().webMcp.hasRegisterTool
+    ) {
+      return;
+    }
 
     const hasResultSubscription = typeof bridge.subscribeToolResult === "function";
     const unsubscribeResult = hasResultSubscription
@@ -411,9 +423,9 @@ export function useAgentAction<
     serializedInputSchema,
     serializedOutputSchema,
     serializedSanitize,
-    // Re-register after `declarative: "auto"` drops the form attributes on the client
-    // (after SSR hydration), in case the browser rejected the first registration as a
-    // duplicate of the then-present declarative <form toolname>.
+    // Register once `declarative: "auto"` drops the form attributes on the client
+    // (after SSR hydration); see the hydration guard above.
+    declarative,
     includeDeclarative
   ]);
 
