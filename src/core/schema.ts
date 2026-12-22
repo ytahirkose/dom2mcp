@@ -204,22 +204,49 @@ function isPlainRecordObject(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
-function isUnboundedQuantifierAt(pattern: string, idx: number): boolean {
+interface PatternQuantifier {
+  min: number;
+  /** `Infinity` for `*`, `+` and `{n,}`. */
+  max: number;
+  /** Source length, including a lazy `?` suffix. */
+  length: number;
+}
+
+/** Reads the quantifier (`*`, `+`, `?`, `{n}`, `{n,}`, `{n,m}`) at `idx`, if any. */
+function readQuantifierAt(pattern: string, idx: number): PatternQuantifier | null {
   const ch = pattern[idx];
-  if (ch === "+" || ch === "*") return true;
-  if (ch === "{") {
-    const rest = pattern.slice(idx);
-    const match = /^\{(\d+),(\d*)\}/.exec(rest);
+  let q: PatternQuantifier | null = null;
+  if (ch === "*") q = { min: 0, max: Infinity, length: 1 };
+  else if (ch === "+") q = { min: 1, max: Infinity, length: 1 };
+  else if (ch === "?") q = { min: 0, max: 1, length: 1 };
+  else if (ch === "{") {
+    const match = /^\{(\d+)(,(\d*))?\}/.exec(pattern.slice(idx, idx + 24));
     if (match) {
-      return match[2] === "";
+      const min = Number(match[1]);
+      const max = match[2] === undefined ? min : match[3] === "" ? Infinity : Number(match[3]);
+      q = { min, max, length: match[0].length };
     }
   }
-  return false;
+  if (q && pattern[idx + q.length] === "?") q.length += 1; // lazy
+  return q;
 }
+
+/**
+ * Upper bound on the number of ways a repeated group may be matched before
+ * `hasUnsafeNestedQuantifier` rejects it (e.g. `(a|a){10}` = 2^10 is allowed,
+ * `(a|a){11}` and `(a{1,10}){1,10}` are not).
+ */
+const MAX_PATTERN_AMBIGUITY = 1024;
 
 interface PatternGroupState {
   start: number;
   hasUnboundedQuantifier: boolean;
+  /**
+   * Product of the repetition ranges of the quantified atoms inside the group
+   * (`a{1,3}` = 3, `a+` = Infinity, `a?` = 1): roughly how many ways the group
+   * body can split the same input. 1 means fixed-width.
+   */
+  variability: number;
   /** This group or a nested group has an alternation whose branches can overlap. */
   overlap: boolean;
 }
@@ -545,6 +572,13 @@ function hasOverlappingAlternation(content: string, assumeOverlap = false): bool
  * same character (`(a|a)*`, `(a|ab)+`, `(\w|\d)*`), judged by intersecting the
  * first-character sets of the alternatives (see `firstCharSet`). Disjoint
  * alternations such as `(foo|bar)+`, `([a-z]|[0-9])+` or `(\d|\s)+` are allowed.
+ * Bounded repeats count too: a group whose body is ambiguous (contains a
+ * variable-length quantifier or overlapping alternatives) is rejected when
+ * ambiguity ^ max-repeats exceeds `MAX_PATTERN_AMBIGUITY` (`(a+){2}`,
+ * `(a|a){1,100}`, `(a{1,10}){1,10}`, `(a{1,2})+`); `(\d{1,3}\.){3}` is allowed.
+ * Adjacent quantifiers outside a repeated group (`a*a*b`, `.*.*=`) are not
+ * detected: their cost is polynomial in the input length, so bound it with
+ * `maxLength`.
  */
 function hasUnsafeNestedQuantifier(pattern: string): boolean {
   const stack: PatternGroupState[] = [];
@@ -553,25 +587,62 @@ function hasUnsafeNestedQuantifier(pattern: string): boolean {
   // `(?i:...)` makes `a` and `A` overlap; treat every alternation as overlapping.
   const assumeOverlap = MODIFIER_GROUP_RE.test(pattern);
 
+  const multiplyInto = (factor: number): void => {
+    const top = stack[stack.length - 1];
+    if (top && factor > 1) top.variability = Math.min(Infinity, top.variability * factor);
+  };
+  // A group that is not followed by a quantifier contributes its own variability.
+  const flushPopped = (): void => {
+    if (lastPopped) multiplyInto(lastPopped.variability);
+    lastPopped = null;
+  };
+
   for (let i = 0; i < pattern.length; i += 1) {
     const ch = pattern[i]!;
-    if (ch === "\\") {
-      i += 1;
-      lastPopped = null;
+    if (inCharClass) {
+      if (ch === "\\") i += 1;
+      else if (ch === "]") inCharClass = false;
       continue;
     }
-    if (inCharClass) {
-      if (ch === "]") inCharClass = false;
+    const quantifier = readQuantifierAt(pattern, i);
+    if (quantifier) {
+      const { min, max } = quantifier;
+      if (lastPopped) {
+        if (max === Infinity && (lastPopped.hasUnboundedQuantifier || lastPopped.overlap)) {
+          return true;
+        }
+        // Bounded repetition of an ambiguous body: `(a+){2,100}`, `(a|a){1,100}`,
+        // `(a{1,30}){1,10}`. The cost grows like body-ambiguity ^ max-repeats.
+        const body = Math.max(
+          lastPopped.hasUnboundedQuantifier ? Infinity : lastPopped.variability,
+          lastPopped.overlap ? 2 : 1
+        );
+        if (max >= 2 && body > 1 && Math.pow(body, max) > MAX_PATTERN_AMBIGUITY) {
+          return true;
+        }
+        multiplyInto(body > 1 ? Math.pow(body, max) : max - min + 1);
+      } else if (max !== 1 || min !== 0) {
+        // `x?` stays 1 so `(ab?)+` (the documented rewrite of `(a|ab)+`) is allowed.
+        multiplyInto(max - min + 1);
+      }
+      if (max === Infinity && stack.length > 0) {
+        stack[stack.length - 1]!.hasUnboundedQuantifier = true;
+      }
+      lastPopped = null;
+      i += quantifier.length - 1;
+      continue;
+    }
+    flushPopped();
+    if (ch === "\\") {
+      i += 1;
       continue;
     }
     if (ch === "[") {
       inCharClass = true;
-      lastPopped = null;
       continue;
     }
     if (ch === "(") {
-      stack.push({ start: i, hasUnboundedQuantifier: false, overlap: false });
-      lastPopped = null;
+      stack.push({ start: i, hasUnboundedQuantifier: false, variability: 1, overlap: false });
       continue;
     }
     if (ch === ")") {
@@ -591,20 +662,6 @@ function hasUnsafeNestedQuantifier(pattern: string): boolean {
       }
       continue;
     }
-    if (isUnboundedQuantifierAt(pattern, i)) {
-      if (lastPopped?.hasUnboundedQuantifier) {
-        return true;
-      }
-      if (lastPopped?.overlap) {
-        return true;
-      }
-      if (stack.length > 0) {
-        stack[stack.length - 1]!.hasUnboundedQuantifier = true;
-      }
-      lastPopped = null;
-      continue;
-    }
-    lastPopped = null;
   }
 
   return false;
@@ -1380,7 +1437,7 @@ export function warnRejectedSchemaPatterns(toolName: string, schema: unknown): v
         pattern.length > MAX_SCHEMA_PATTERN_LENGTH
           ? `is longer than ${MAX_SCHEMA_PATTERN_LENGTH} characters`
           : hasUnsafeNestedQuantifier(pattern)
-            ? "has a nested unbounded quantifier or alternatives that can start with the same character under * / + (ReDoS guard)"
+            ? "has a nested quantifier or alternatives that can start with the same character under * / + / a large {n,m} (ReDoS guard)"
             : undefined;
       const key = `${toolName}\u0000${path}`;
       if (reason && !warnedPatternKeys.has(key)) {
@@ -1388,7 +1445,7 @@ export function warnRejectedSchemaPatterns(toolName: string, schema: unknown): v
         console.warn(
           `[dom2mcp] Tool "${toolName}": schema pattern at ${path} ${reason}, so calls that set it fail with VALIDATION_ERROR. ` +
             "Rewrite it so alternatives start with different characters or use a character class " +
-            "(e.g. (a|ab)+ -> (ab?)+, (\\w|\\d)+ -> \\w+, (foo|far)+ -> (f(?:oo|ar))+)."
+            "(e.g. (a|ab)+ -> (ab?)+, (\\w|\\d)+ -> \\w+, (foo|far)+ -> (f(?:oo|ar))+, (a+){2,9} -> a{2,})."
         );
       }
     }
