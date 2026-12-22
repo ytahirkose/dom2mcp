@@ -332,17 +332,33 @@ function buildFieldSchema(
  * browser itself would ignore (invalid regex).
  */
 function toJsonSchemaPattern(raw: string | null): string | undefined {
-  if (!raw || raw.length > MAX_PATTERN_LENGTH) return undefined;
+  if (!raw) return undefined;
   const anchored = `^(?:${raw})$`;
-  for (const flags of ["v", "u"]) {
+  // The length limit applies to the advertised (anchored) pattern, so a pattern
+  // that `validateArgs` would refuse is never advertised.
+  if (anchored.length > MAX_PATTERN_LENGTH) return undefined;
+  try {
+    // Browsers compile `pattern` with the `v` flag; only engines without `v`
+    // (e.g. Node 18) fall back to `u`. A pattern invalid under `v` is ignored
+    // by the browser, so it is dropped here too.
+    new RegExp(anchored, supportsUnicodeSetsFlag() ? "v" : "u");
+    return anchored;
+  } catch {
+    return undefined;
+  }
+}
+
+let unicodeSetsFlagSupported: boolean | undefined;
+function supportsUnicodeSetsFlag(): boolean {
+  if (unicodeSetsFlagSupported === undefined) {
     try {
-      new RegExp(anchored, flags);
-      return anchored;
+      new RegExp("", "v");
+      unicodeSetsFlagSupported = true;
     } catch {
-      // `v` is unsupported on older engines (e.g. Node 18) or the pattern is invalid
+      unicodeSetsFlagSupported = false;
     }
   }
-  return undefined;
+  return unicodeSetsFlagSupported;
 }
 
 function deriveFormSchema(form: HTMLFormElement): {
@@ -540,9 +556,33 @@ function collectDeclarativeForms(root: ParentNode): HTMLFormElement[] {
   return found;
 }
 
-function getEventView(form: HTMLFormElement): EventTarget {
+/**
+ * Capture-phase listener targets for events fired at `form`: the window (runs
+ * before every page listener in the document) and the form's root node. `submit`
+ * and `reset` are not composed, so for a form inside a shadow root only the
+ * ShadowRoot (not the window) is on the event path.
+ */
+function getEventTargets(form: HTMLFormElement): EventTarget[] {
+  const targets: EventTarget[] = [];
   const view = form.ownerDocument?.defaultView;
-  return view && typeof view.addEventListener === "function" ? view : form;
+  if (view && typeof view.addEventListener === "function") targets.push(view);
+  const rootNode = typeof form.getRootNode === "function" ? form.getRootNode() : null;
+  if (rootNode && rootNode !== form && typeof rootNode.addEventListener === "function") {
+    targets.push(rootNode);
+  }
+  if (targets.length === 0) targets.push(form);
+  return targets;
+}
+
+function addCaptureListener(
+  targets: EventTarget[],
+  type: string,
+  listener: (event: Event) => void
+): () => void {
+  for (const target of targets) target.addEventListener(type, listener, true);
+  return () => {
+    for (const target of targets) target.removeEventListener(type, listener, true);
+  };
 }
 
 function dispatchToolEvent(form: HTMLFormElement, type: string, toolName: string): void {
@@ -566,6 +606,8 @@ interface RegisteredForm {
   unregister: () => void;
   /** Clears fallback activity state (attributes + listeners), if any. */
   clearActivity: () => void;
+  /** Calls in progress and whether an observed change is waiting for them. */
+  inFlight: { count: number; releaseWhenIdle: boolean };
 }
 
 /**
@@ -597,6 +639,7 @@ export function scanDeclarativeTools(
   const submitWithoutAutoSubmit = options.submitWithoutAutoSubmit ?? false;
   const emitActivityEvents = options.emitActivityEvents ?? false;
   const owned = new Map<HTMLFormElement, RegisteredForm>();
+  let scheduleRescan: (() => void) | undefined;
 
   const registerForm = (form: HTMLFormElement, takenNames: Set<string> | null): void => {
     const toolName = form.getAttribute("toolname")?.trim() ?? "";
@@ -613,27 +656,51 @@ export function scanDeclarativeTools(
     const autoSubmit = isAutoSubmitEnabled(form);
     const shouldSubmit = autoSubmit || submitWithoutAutoSubmit;
 
+    // Calls in progress for this form. While one runs, an observed change defers
+    // unregistering the tool (see `releaseWhenIdle`) so the call can finish.
+    const inFlight = { count: 0, releaseWhenIdle: false };
+    const trackInFlight = async <T>(run: () => Promise<T>): Promise<T> => {
+      inFlight.count += 1;
+      try {
+        return await run();
+      } finally {
+        inFlight.count -= 1;
+        if (inFlight.count === 0 && inFlight.releaseWhenIdle) {
+          inFlight.releaseWhenIdle = false;
+          const entry = owned.get(form);
+          if (entry?.inFlight === inFlight) {
+            release(form, entry);
+            scheduleRescan?.();
+          }
+        }
+      }
+    };
+
     let clearActivity: () => void = () => undefined;
     const activate = (submitter: HTMLElement | null): void => {
       clearActivity();
       if (!emitActivityEvents || detectWebMcpSupport().hasModelContext) return;
       form.setAttribute("data-tool-form-active", "");
       submitter?.setAttribute("data-tool-submit-active", "");
-      const view = getEventView(form);
+      const targets = getEventTargets(form);
+      let active = true;
       const onSubmit = (event: Event): void => {
         if (event.target === form) clearActivity();
       };
       const onReset = (event: Event): void => {
-        if (event.target !== form) return;
+        if (event.target !== form || !active) return;
         clearActivity();
         dispatchToolEvent(form, "toolcancel", toolName);
       };
-      // Capture on the window so the state clears even if a page handler stops propagation.
-      view.addEventListener("submit", onSubmit, true);
-      view.addEventListener("reset", onReset, true);
+      // Capture on the window and the root node so the state clears even if a page
+      // handler stops propagation and for forms inside a shadow root. `active`
+      // keeps toolcancel to one event when both listeners see the reset.
+      const removeSubmit = addCaptureListener(targets, "submit", onSubmit);
+      const removeReset = addCaptureListener(targets, "reset", onReset);
       clearActivity = () => {
-        view.removeEventListener("submit", onSubmit, true);
-        view.removeEventListener("reset", onReset, true);
+        active = false;
+        removeSubmit();
+        removeReset();
         form.removeAttribute("data-tool-form-active");
         submitter?.removeAttribute("data-tool-submit-active");
         clearActivity = () => undefined;
@@ -647,7 +714,7 @@ export function scanDeclarativeTools(
       inputSchema: schema,
       ...(options.confirm !== undefined ? { confirm: options.confirm } : {}),
       consequentialHint: shouldSubmit,
-      handler: async (args) => {
+      handler: (args) => trackInFlight(async () => {
         const submitter = findSubmitter(form);
         activate(submitter);
 
@@ -700,13 +767,12 @@ export function scanDeclarativeTools(
           // before every page listener (document/ancestor capture handlers, React's
           // root listener) and still sees the event if one of them stops propagation.
           let seen: Event | undefined;
-          const view = getEventView(form);
           const onSubmit = (event: Event): void => {
             if (event.target !== form || seen) return;
             seen = event;
             decorate(event);
           };
-          view.addEventListener("submit", onSubmit, true);
+          const removeSubmit = addCaptureListener(getEventTargets(form), "submit", onSubmit);
           try {
             try {
               form.requestSubmit(isSubmitButton(submitter, form) ? submitter : undefined);
@@ -714,7 +780,7 @@ export function scanDeclarativeTools(
               form.requestSubmit();
             }
           } finally {
-            view.removeEventListener("submit", onSubmit, true);
+            removeSubmit();
           }
           if (!seen) {
             const invalid: DeclarativeFormToolResult = {
@@ -744,7 +810,7 @@ export function scanDeclarativeTools(
           values: applied
         };
         return result;
-      }
+      })
     });
 
     owned.set(form, {
@@ -753,7 +819,8 @@ export function scanDeclarativeTools(
       autoSubmit,
       schemaKey: JSON.stringify(schema),
       unregister,
-      clearActivity: () => clearActivity()
+      clearActivity: () => clearActivity(),
+      inFlight
     });
   };
 
@@ -787,7 +854,18 @@ export function scanDeclarativeTools(
       const changedTargets = Array.from(touched);
       touched.clear();
 
+      // Unregisters `form` now, or after its in-flight calls finish (the tool
+      // stays registered until then, and a rescan runs afterwards).
+      const releaseChanged = (form: HTMLFormElement, entry: RegisteredForm): void => {
+        if (entry.inFlight.count > 0) {
+          entry.inFlight.releaseWhenIdle = true;
+        } else {
+          release(form, entry);
+        }
+      };
+
       for (const [form, entry] of Array.from(owned.entries())) {
+        if (entry.inFlight.releaseWhenIdle) continue;
         const stillPresent =
           form.isConnected && (root === form || (root as Node).contains?.(form) !== false);
         const name = form.getAttribute("toolname")?.trim() ?? "";
@@ -798,12 +876,12 @@ export function scanDeclarativeTools(
           description !== entry.description ||
           isAutoSubmitEnabled(form) !== entry.autoSubmit
         ) {
-          release(form, entry);
+          releaseChanged(form, entry);
           continue;
         }
         if (changedTargets.some((node) => node === form || form.contains(node))) {
           if (JSON.stringify(deriveFormSchema(form).schema) !== entry.schemaKey) {
-            release(form, entry);
+            releaseChanged(form, entry);
           }
         }
       }
@@ -816,11 +894,14 @@ export function scanDeclarativeTools(
       }
     };
 
-    observer = new MutationObserver((records) => {
-      for (const record of records) touched.add(record.target);
-      if (scheduled) return;
+    scheduleRescan = () => {
+      if (scheduled || cleaned) return;
       scheduled = true;
       queueMicrotask(rescan);
+    };
+    observer = new MutationObserver((records) => {
+      for (const record of records) touched.add(record.target);
+      scheduleRescan?.();
     });
     observer.observe(root as Node, {
       subtree: true,
@@ -840,6 +921,7 @@ export function scanDeclarativeTools(
         "minlength",
         "maxlength",
         "multiple",
+        "value",
         "toolparamdescription",
         "toolparamtitle"
       ]
