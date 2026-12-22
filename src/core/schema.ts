@@ -224,86 +224,203 @@ interface PatternGroupState {
   overlap: boolean;
 }
 
-/** Character-class escapes that match more than one character. */
-const CLASS_ESCAPE_RE = /^[dDwWsSpP]$/;
+/** Inclusive UTF-16 / code-point ranges, sorted and non-overlapping. */
+type CharRanges = Array<[number, number]>;
 
-/**
- * Returns the first atom of a regex branch: `{ literal }` for a single literal
- * character, `{ source }` for a class-like atom (`.`, `[...]`, `\d`, ...), or
- * `null` when the first atom cannot be determined cheaply (empty branch, nested
- * group, anchors, backreferences) — callers treat `null` as "may overlap".
- */
-function firstAtomOfBranch(branch: string): { literal?: string; source?: string } | null {
-  const atom = readFirstAtom(branch);
-  if (!atom) return null;
-  // An optional first atom (`a?`, `a*`, `a{0,2}`) means the branch can start with
-  // whatever follows it, so the first character is unknown.
-  const after = branch.slice(atom.length);
-  if (/^(?:[?*]|\{0[,}])/.test(after)) return null;
-  return atom.atom;
+const MAX_CODE_POINT = 0x10ffff;
+const DIGIT_RANGES: CharRanges = [[0x30, 0x39]];
+const WORD_RANGES: CharRanges = [
+  [0x30, 0x39],
+  [0x41, 0x5a],
+  [0x5f, 0x5f],
+  [0x61, 0x7a]
+];
+const SPACE_RANGES: CharRanges = [
+  [0x09, 0x0d],
+  [0x20, 0x20],
+  [0xa0, 0xa0],
+  [0x1680, 0x1680],
+  [0x2000, 0x200a],
+  [0x2028, 0x2029],
+  [0x202f, 0x202f],
+  [0x205f, 0x205f],
+  [0x3000, 0x3000],
+  [0xfeff, 0xfeff]
+];
+const LINE_TERMINATOR_RANGES: CharRanges = [
+  [0x0a, 0x0a],
+  [0x0d, 0x0d],
+  [0x2028, 0x2029]
+];
+
+function normalizeRanges(ranges: CharRanges): CharRanges {
+  const sorted = ranges.map((r) => [r[0], r[1]] as [number, number]).sort((a, b) => a[0] - b[0]);
+  const out: CharRanges = [];
+  for (const r of sorted) {
+    const last = out[out.length - 1];
+    if (last && r[0] <= last[1] + 1) {
+      if (r[1] > last[1]) last[1] = r[1];
+    } else {
+      out.push(r);
+    }
+  }
+  return out;
 }
 
-function readFirstAtom(
-  branch: string
-): { atom: { literal?: string; source?: string }; length: number } | null {
-  if (branch.length === 0) return null;
-  const ch = branch[0]!;
-  if (ch === "\\") {
-    const next = branch[1];
-    if (next === undefined) return null;
-    if (CLASS_ESCAPE_RE.test(next)) {
-      if (next === "p" || next === "P") return null;
-      return { atom: { source: `\\${next}` }, length: 2 };
-    }
-    if (/[0-9bBkcxu]/.test(next)) return null;
-    // Escaped metacharacter or control escape, e.g. `\.` / `\-` / `\n`
-    if (next === "n") return { atom: { literal: "\n" }, length: 2 };
-    if (next === "t") return { atom: { literal: "\t" }, length: 2 };
-    if (next === "r") return { atom: { literal: "\r" }, length: 2 };
-    return { atom: { literal: next }, length: 2 };
+function complementRanges(ranges: CharRanges): CharRanges {
+  const out: CharRanges = [];
+  let next = 0;
+  for (const [lo, hi] of normalizeRanges(ranges)) {
+    if (lo > next) out.push([next, lo - 1]);
+    next = Math.max(next, hi + 1);
   }
-  if (ch === "[") {
-    let i = 1;
-    if (branch[i] === "^") i += 1;
-    if (branch[i] === "]") i += 1;
-    while (i < branch.length && branch[i] !== "]") {
-      if (branch[i] === "\\") i += 1;
+  if (next <= MAX_CODE_POINT) out.push([next, MAX_CODE_POINT]);
+  return out;
+}
+
+function rangesIntersect(a: CharRanges, b: CharRanges): boolean {
+  for (const [alo, ahi] of a) {
+    for (const [blo, bhi] of b) {
+      if (alo <= bhi && blo <= ahi) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Reads one regex escape (`text[0] === "\\"`) as a set of characters, using the
+ * no-flag (Annex B) semantics `validateArgs` compiles patterns with. Returns
+ * `null` for escapes that are not a single character class (`\b` outside a
+ * class, backreferences, `\k`, `\p`, unknown letter escapes) — callers treat
+ * `null` as "unknown, may overlap".
+ */
+function readEscapeSet(
+  text: string,
+  inClass: boolean
+): { set: CharRanges; length: number } | null {
+  const next = text[1];
+  if (next === undefined) return null;
+  const single = (code: number, length = 2) => ({ set: [[code, code]] as CharRanges, length });
+  switch (next) {
+    case "d":
+      return { set: DIGIT_RANGES, length: 2 };
+    case "D":
+      return { set: complementRanges(DIGIT_RANGES), length: 2 };
+    case "w":
+      return { set: WORD_RANGES, length: 2 };
+    case "W":
+      return { set: complementRanges(WORD_RANGES), length: 2 };
+    case "s":
+      return { set: SPACE_RANGES, length: 2 };
+    case "S":
+      return { set: complementRanges(SPACE_RANGES), length: 2 };
+    case "f":
+      return single(0x0c);
+    case "v":
+      return single(0x0b);
+    case "t":
+      return single(0x09);
+    case "n":
+      return single(0x0a);
+    case "r":
+      return single(0x0d);
+    case "b":
+      return inClass ? single(0x08) : null;
+    case "0":
+      return /[0-9]/.test(text[2] ?? "") ? null : single(0);
+    case "x": {
+      const hex = /^[0-9a-fA-F]{2}/.exec(text.slice(2));
+      return hex ? single(parseInt(hex[0], 16), 4) : null;
+    }
+    case "u": {
+      const hex = /^[0-9a-fA-F]{4}/.exec(text.slice(2));
+      return hex ? single(parseInt(hex[0], 16), 6) : null;
+    }
+    case "c": {
+      const letter = text[2];
+      return letter !== undefined && /[A-Za-z]/.test(letter)
+        ? single(letter.charCodeAt(0) % 32, 3)
+        : null;
+    }
+    default:
+      // Identity escapes are only unambiguous for non-alphanumeric characters
+      // (`\.`, `\-`, `\/`); letters and digits mean something else or nothing.
+      if (/[A-Za-z0-9]/.test(next)) return null;
+      return single(next.codePointAt(0)!, next.length + 1);
+  }
+}
+
+/** Reads a `[...]` class (`text[0] === "["`) as a character set. */
+function readClassSet(text: string): { set: CharRanges; length: number } | null {
+  let i = 1;
+  let negate = false;
+  if (text[i] === "^") {
+    negate = true;
+    i += 1;
+  }
+  const ranges: CharRanges = [];
+  const readItem = (): { set: CharRanges; single?: number } | null => {
+    if (text[i] === "\\") {
+      const esc = readEscapeSet(text.slice(i), true);
+      if (!esc) return null;
+      i += esc.length;
+      const only = esc.set.length === 1 && esc.set[0]![0] === esc.set[0]![1];
+      return only ? { set: esc.set, single: esc.set[0]![0] } : { set: esc.set };
+    }
+    const code = text.codePointAt(i)!;
+    i += code > 0xffff ? 2 : 1;
+    return { set: [[code, code]], single: code };
+  };
+  // In JavaScript `[]` matches nothing and `[^]` matches everything.
+  while (i < text.length && text[i] !== "]") {
+    const first = readItem();
+    if (!first) return null;
+    if (text[i] === "-" && i + 1 < text.length && text[i + 1] !== "]") {
       i += 1;
+      const second = readItem();
+      if (!second) return null;
+      if (first.single !== undefined && second.single !== undefined) {
+        if (first.single > second.single) return null;
+        ranges.push([first.single, second.single]);
+      } else {
+        // Annex B: `[\d-z]` is the union of `\d`, `-` and `z`.
+        ranges.push(...first.set, [0x2d, 0x2d], ...second.set);
+      }
+      continue;
     }
-    if (i >= branch.length) return null;
-    return { atom: { source: branch.slice(0, i + 1) }, length: i + 1 };
+    ranges.push(...first.set);
   }
-  if (ch === ".") return { atom: { source: "." }, length: 1 };
-  if ("()^$|*+?{".includes(ch)) return null;
-  return { atom: { literal: ch }, length: 1 };
+  if (i >= text.length) return null;
+  const set = normalizeRanges(ranges);
+  return { set: negate ? complementRanges(set) : set, length: i + 1 };
 }
 
-function atomsMayOverlap(
-  a: { literal?: string; source?: string } | null,
-  b: { literal?: string; source?: string } | null
-): boolean {
-  if (!a || !b) return true;
-  if (a.literal !== undefined && b.literal !== undefined) return a.literal === b.literal;
-  const literal = a.literal ?? b.literal;
-  const source = a.literal !== undefined ? b.source : a.source;
-  if (literal === undefined || source === undefined) return true; // class vs class
-  try {
-    return new RegExp(`^(?:${source})$`, "s").test(literal);
-  } catch {
-    return true;
+/** Index of the `)` closing the group that opens at `text[0] === "("`, or -1. */
+function findGroupEnd(text: string): number {
+  let depth = 0;
+  let inClass = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const c = text[i]!;
+    if (c === "\\") {
+      i += 1;
+      continue;
+    }
+    if (inClass) {
+      if (c === "]") inClass = false;
+      continue;
+    }
+    if (c === "[") inClass = true;
+    else if (c === "(") depth += 1;
+    else if (c === ")") {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
   }
+  return -1;
 }
 
-/**
- * Splits group content at top-level `|` and reports whether two alternatives can
- * start with the same character. Under an unbounded quantifier such overlap
- * (`(a|a)*`, `(a|ab)+`, `(\w|\d)*`) causes exponential backtracking.
- */
-function hasOverlappingAlternation(content: string): boolean {
-  let body = content;
-  const prefix = /^\?(?:[:=!]|<[=!]|<[A-Za-z_$][\w$]*>)/.exec(body);
-  if (prefix) body = body.slice(prefix[0].length);
-
+/** Splits regex source at top-level `|` (outside groups and classes). */
+function splitTopLevelAlternatives(body: string): string[] {
   const branches: string[] = [];
   let depth = 0;
   let inClass = false;
@@ -331,12 +448,91 @@ function hasOverlappingAlternation(content: string): boolean {
     current += c;
   }
   branches.push(current);
-  if (branches.length < 2) return false;
+  return branches;
+}
 
-  const atoms = branches.map(firstAtomOfBranch);
-  for (let i = 0; i < atoms.length; i += 1) {
-    for (let j = i + 1; j < atoms.length; j += 1) {
-      if (atomsMayOverlap(atoms[i]!, atoms[j]!)) return true;
+const CAPTURE_PREFIX_RE = /^\?(?::|<[A-Za-z_$][\w$]*>)/;
+const ASSERTION_PREFIX_RE = /^\?(?:[=!]|<[=!])/;
+
+/**
+ * Set of characters a match of `branch` can start with at any position after
+ * the start of the input, or `null` when that cannot be determined (empty
+ * branch, optional first atom, lookaround, backreference, `\b`, `\p{...}`).
+ * A branch starting with `^` or `$` only matches at the start (no `m` flag) or
+ * consumes nothing, so it contributes the empty set: it can be ambiguous at most
+ * once and cannot cause exponential backtracking.
+ */
+function firstCharSet(branch: string, depth = 0): CharRanges | null {
+  if (branch.length === 0 || depth > 32) return null;
+  const ch = branch[0]!;
+  if (ch === "^" || ch === "$") return [];
+  let set: CharRanges | null;
+  let length: number;
+  if (ch === "\\") {
+    const esc = readEscapeSet(branch, false);
+    if (!esc) return null;
+    set = esc.set;
+    length = esc.length;
+  } else if (ch === "[") {
+    const cls = readClassSet(branch);
+    if (!cls) return null;
+    set = cls.set;
+    length = cls.length;
+  } else if (ch === ".") {
+    set = complementRanges(LINE_TERMINATOR_RANGES);
+    length = 1;
+  } else if (ch === "(") {
+    const end = findGroupEnd(branch);
+    if (end < 0) return null;
+    let inner = branch.slice(1, end);
+    if (ASSERTION_PREFIX_RE.test(inner)) return null;
+    const prefix = CAPTURE_PREFIX_RE.exec(inner);
+    if (prefix) inner = inner.slice(prefix[0].length);
+    else if (inner.startsWith("?")) return null; // modifiers or unknown syntax
+    const union: CharRanges = [];
+    for (const alt of splitTopLevelAlternatives(inner)) {
+      const altSet = firstCharSet(alt, depth + 1);
+      if (!altSet) return null;
+      union.push(...altSet);
+    }
+    set = normalizeRanges(union);
+    length = end + 1;
+  } else if ("|)*+?{".includes(ch)) {
+    return null;
+  } else {
+    const code = branch.codePointAt(0)!;
+    set = [[code, code]];
+    length = code > 0xffff ? 2 : 1;
+  }
+  // An optional first atom (`a?`, `a*`, `a{0,2}`) means the branch can start
+  // with whatever follows it, so the first character is unknown.
+  if (/^(?:[?*]|\{0[,}])/.test(branch.slice(length))) return null;
+  return set;
+}
+
+/** Inline modifier groups such as `(?i:...)` change matching; analysis bails out. */
+const MODIFIER_GROUP_RE = /\(\?(?:[A-Za-z]+(?:-[A-Za-z]*)?|-[A-Za-z]+):/;
+
+/**
+ * Splits group content at top-level `|` and reports whether two alternatives can
+ * start with the same character. Under an unbounded quantifier such overlap
+ * (`(a|a)*`, `(a|ab)+`, `(\w|\d)*`) causes exponential backtracking.
+ */
+function hasOverlappingAlternation(content: string, assumeOverlap = false): boolean {
+  let body = content;
+  const prefix = /^\?(?:[:=!]|<[=!]|<[A-Za-z_$][\w$]*>)/.exec(body);
+  if (prefix) body = body.slice(prefix[0].length);
+
+  const branches = splitTopLevelAlternatives(body);
+  if (branches.length < 2) return false;
+  if (assumeOverlap) return true;
+
+  const sets = branches.map((branch) => firstCharSet(branch));
+  for (let i = 0; i < sets.length; i += 1) {
+    for (let j = i + 1; j < sets.length; j += 1) {
+      const a = sets[i]!;
+      const b = sets[j]!;
+      if (!a || !b || rangesIntersect(a, b)) return true;
     }
   }
   return false;
@@ -346,13 +542,16 @@ function hasOverlappingAlternation(content: string): boolean {
  * Conservative ReDoS heuristic for developer-supplied JSON Schema `pattern`s that
  * are run against agent-controlled input: rejects nested unbounded quantifiers
  * (`(a+)+`) and unbounded-quantified groups whose alternatives can start with the
- * same character (`(a|a)*`, `(a|ab)+`, `(\w|\d)*`). Disjoint alternations such as
- * `(foo|bar)+` or `([a-z0-9]|-)+` are allowed.
+ * same character (`(a|a)*`, `(a|ab)+`, `(\w|\d)*`), judged by intersecting the
+ * first-character sets of the alternatives (see `firstCharSet`). Disjoint
+ * alternations such as `(foo|bar)+`, `([a-z]|[0-9])+` or `(\d|\s)+` are allowed.
  */
 function hasUnsafeNestedQuantifier(pattern: string): boolean {
   const stack: PatternGroupState[] = [];
   let inCharClass = false;
   let lastPopped: PatternGroupState | null = null;
+  // `(?i:...)` makes `a` and `A` overlap; treat every alternation as overlapping.
+  const assumeOverlap = MODIFIER_GROUP_RE.test(pattern);
 
   for (let i = 0; i < pattern.length; i += 1) {
     const ch = pattern[i]!;
@@ -379,7 +578,10 @@ function hasUnsafeNestedQuantifier(pattern: string): boolean {
       lastPopped = stack.pop() ?? null;
       if (lastPopped) {
         if (!lastPopped.overlap) {
-          lastPopped.overlap = hasOverlappingAlternation(pattern.slice(lastPopped.start + 1, i));
+          lastPopped.overlap = hasOverlappingAlternation(
+            pattern.slice(lastPopped.start + 1, i),
+            assumeOverlap
+          );
         }
         const parent = stack[stack.length - 1];
         if (parent) {

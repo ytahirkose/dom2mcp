@@ -50,6 +50,16 @@ const redos = await cjs.validateArgs(
   { v: `${"a".repeat(40)}!` }
 );
 if (redos.success || Date.now() - redosStarted > 500) fail("ReDoS-prone pattern was not rejected quickly");
+const redosF = await esm.validateArgs(
+  { type: "object", properties: { v: { type: "string", pattern: "^(\\f|\\s)*$" } } },
+  { v: `${"\f".repeat(40)}!` }
+);
+if (redosF.success || Date.now() - redosStarted > 500) fail("ReDoS-prone \\f pattern was not rejected quickly");
+const disjoint = await esm.validateArgs(
+  { type: "object", properties: { v: { type: "string", pattern: "^([a-z]|[0-9])+$" } } },
+  { v: "abc123" }
+);
+if (!disjoint.success) fail("disjoint class alternation was rejected");
 const scrubbed = cjs.sanitizeAgentOutput({ password: "p", html: "<scr\u200Bipt>x</script>[a](java&#115;cript:x)" });
 if (scrubbed.password !== "[REDACTED]" || /script|javascript/i.test(scrubbed.html)) fail("sanitizer regression");
 
