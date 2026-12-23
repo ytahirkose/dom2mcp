@@ -38,8 +38,8 @@ const DEFAULT_CDP_TIMEOUT_MS = 120_000;
  */
 const DEFAULT_BRIDGE_WAIT_MS = 5_000;
 /**
- * Largest stdio JSON-RPC message (one line, in UTF-16 code units) the MCP server
- * buffers. Longer lines are discarded and answered with `-32600`, so a client that
+ * Largest stdio JSON-RPC message (one line, in UTF-8 bytes, newline excluded)
+ * the MCP server buffers. Longer lines are discarded and answered with `-32600`, so a client that
  * never sends a newline cannot grow memory without bound. Override with
  * `DOM2MCP_MAX_MESSAGE_BYTES`.
  */
@@ -89,7 +89,7 @@ Environment:
   DOM2MCP_BROWSER_PATH / CHROME_PATH   Browser executable for the CDP fallback
   DOM2MCP_CDP_TIMEOUT_MS               Per-command CDP timeout (default 120000)
   DOM2MCP_BRIDGE_TIMEOUT_MS            Default for --wait
-  DOM2MCP_MAX_MESSAGE_BYTES            Max stdio JSON-RPC message size (default 16777216)
+  DOM2MCP_MAX_MESSAGE_BYTES            Max stdio JSON-RPC message size in bytes (default 16777216)
 
 Requirements:
   Node >= 18 with project-installed \`playwright\` / \`playwright-core\`, or
@@ -1026,11 +1026,34 @@ function isPlainJsonObject(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
+/** MCP tool-name rule (2025-11-25), also enforced by `registerTool` in the page. */
+const TOOL_NAME_RE = /^[a-zA-Z0-9._-]{1,128}$/;
+const MAX_TOOL_TITLE_LENGTH = 256;
+const MAX_TOOL_DESCRIPTION_LENGTH = 4096;
+/**
+ * Removed from page-supplied tool titles/descriptions before they reach the MCP
+ * client: C0/C1 controls (except tab and newline in descriptions), zero-width
+ * space, LRM/RLM, bidi embeddings/overrides/isolates, word joiner and invisible
+ * operators, BOM, and Unicode tag characters (used for "ASCII smuggling").
+ * ZWJ/ZWNJ and variation selectors stay: emoji and many scripts need them.
+ */
+const HIDDEN_TEXT_RE =
+  // eslint-disable-next-line no-control-regex -- stripping control characters is the point
+  /[\u0000-\u0008\u000B-\u001F\u007F-\u009F\u200B\u200E\u200F\u202A-\u202E\u2060-\u206F\uFEFF\u{E0000}-\u{E007F}]/gu;
+
+function cleanToolText(text: unknown, maxLength: number, keepLineBreaks: boolean): string {
+  let out = typeof text === "string" ? text.replace(HIDDEN_TEXT_RE, "") : "";
+  if (!keepLineBreaks) out = out.replace(/[\t\n]+/g, " ");
+  if (out.length > maxLength) out = `${out.slice(0, maxLength - 1)}\u2026`;
+  return out;
+}
+
 function toMcpToolDescriptor(tool: RegisteredToolInfo) {
+  const title = cleanToolText(tool.title, MAX_TOOL_TITLE_LENGTH, false);
   return {
     name: tool.name,
-    ...(tool.title ? { title: tool.title } : {}),
-    description: tool.description,
+    ...(title ? { title } : {}),
+    description: cleanToolText(tool.description, MAX_TOOL_DESCRIPTION_LENGTH, true),
     inputSchema:
       tool.inputSchema && typeof tool.inputSchema === "object"
         ? tool.inputSchema
@@ -1171,7 +1194,14 @@ async function processMcpRequestWithPage(
       const pageTools = await getPageTools(page);
       rememberAdvertisedOutputSchemas(page, pageTools);
       const exposed = pageTools
-        .filter((t) => t.name !== CONTEXT_TOOL_NAME)
+        .filter((t) => {
+          if (t.name === CONTEXT_TOOL_NAME) return false;
+          if (typeof t.name === "string" && TOOL_NAME_RE.test(t.name)) return true;
+          process.stderr.write(
+            `[dom2mcp] Skipping page tool with an invalid name: ${JSON.stringify(String(t.name)).slice(0, 80)}\n`,
+          );
+          return false;
+        })
         .map(toMcpToolDescriptor);
       // Deterministic order (by name) so clients can cache / diff tool lists.
       const tools = [...exposed, BUILTIN_GET_CONTEXT_TOOL].sort((a, b) =>
@@ -1404,8 +1434,9 @@ export function createDom2McpServer(
     outputStream: NodeJS.WritableStream = process.stdout,
   ) => {
     const maxMessageSize = resolveMaxMessageSize();
-    /** Unterminated input; never longer than `maxMessageSize`. */
+    /** Unterminated input; never longer than `maxMessageSize` UTF-8 bytes. */
     let buffer = "";
+    let bufferBytes = 0;
     /** Dropping the rest of an oversized line until its newline arrives. */
     let discarding = false;
     let ended = false;
@@ -1551,7 +1582,7 @@ export function createDom2McpServer(
         id: null,
         error: {
           code: -32600,
-          message: `Invalid Request: message exceeds ${maxMessageSize} characters (DOM2MCP_MAX_MESSAGE_BYTES)`,
+          message: `Invalid Request: message exceeds ${maxMessageSize} bytes (DOM2MCP_MAX_MESSAGE_BYTES)`,
         },
       });
     };
@@ -1566,12 +1597,14 @@ export function createDom2McpServer(
         const piece = text.slice(start, newlineIndex);
         if (discarding) {
           discarding = false;
-        } else if (buffer.length + piece.length > maxMessageSize) {
+        } else if (bufferBytes + Buffer.byteLength(piece, "utf8") > maxMessageSize) {
           buffer = "";
+          bufferBytes = 0;
           rejectOversized();
         } else {
           const line = buffer + piece;
           buffer = "";
+          bufferBytes = 0;
           processLine(line);
         }
         start = newlineIndex + 1;
@@ -1579,12 +1612,15 @@ export function createDom2McpServer(
       }
       if (discarding || start === text.length) return;
       const rest = text.slice(start);
-      if (buffer.length + rest.length > maxMessageSize) {
+      const restBytes = Buffer.byteLength(rest, "utf8");
+      if (bufferBytes + restBytes > maxMessageSize) {
         buffer = "";
+        bufferBytes = 0;
         discarding = true;
         rejectOversized();
       } else {
         buffer += rest;
+        bufferBytes += restBytes;
       }
     });
 
@@ -1592,6 +1628,7 @@ export function createDom2McpServer(
       if (!discarding && buffer.trim()) {
         const remaining = buffer;
         buffer = "";
+        bufferBytes = 0;
         processLine(remaining);
       }
       ended = true;

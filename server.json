@@ -48,7 +48,7 @@
         },
         {
           "name": "DOM2MCP_MAX_MESSAGE_BYTES",
-          "description": "Largest stdio JSON-RPC message accepted, in characters (default 16777216)",
+          "description": "Largest stdio JSON-RPC message accepted, in UTF-8 bytes (default 16777216)",
           "isRequired": false
         }
       ]

@@ -1,6 +1,6 @@
 import { PassThrough } from "node:stream";
-import { describe, expect, it } from "vitest";
-import { createDom2McpServer } from "../cli";
+import { describe, expect, it, vi } from "vitest";
+import { createDom2McpServer, handleMcpMessage } from "../cli";
 import { z } from "zod";
 import { patternRisk } from "../core/redos";
 import { toJsonSchema, validateArgs } from "../index";
@@ -263,6 +263,62 @@ describe("1.6.1 third review pass", () => {
         { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } },
         { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } }
       ]);
+    });
+
+    it("N1. measures DOM2MCP_MAX_MESSAGE_BYTES in UTF-8 bytes", async () => {
+      vi.stubEnv("DOM2MCP_MAX_MESSAGE_BYTES", "100");
+      try {
+        const { stdin, lines } = startServer();
+        const ping = (id: number, pad: string) =>
+          `${JSON.stringify({ jsonrpc: "2.0", id, method: "ping", params: { pad } })}\n`;
+        stdin.write(ping(1, "x".repeat(40))); // 89 bytes
+        stdin.write(ping(2, "\u00e9".repeat(40))); // 89 characters, 129 bytes
+        stdin.write(ping(3, "x"));
+        await flush();
+        // The oversized line is answered synchronously, pings asynchronously.
+        expect(lines.filter((l) => l.result).map((l) => l.id)).toEqual([1, 3]);
+        const errors = lines.filter((l) => l.error);
+        expect(errors).toHaveLength(1);
+        expect((errors[0]!.error as { message: string }).message).toContain("100 bytes");
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+  });
+
+  describe("CLI tool metadata", () => {
+    it("L4. drops invalid tool names, strips hidden characters and caps titles/descriptions", async () => {
+      const tools = [
+        {
+          name: "ok_tool",
+          title: "Title\nwith \u202Ebidi\u202C and \u{E0041}\u{E0042}tags",
+          description:
+            "Use\u200B me\u2066 \u{E0049}\u{E0047}\nsafely 👩\u200D💻 ❤\uFE0F\u0007" + "d".repeat(5000),
+          inputSchema: { type: "object" },
+          readOnlyHint: true,
+          destructive: false
+        },
+        { name: "bad name", description: "x", inputSchema: { type: "object" } },
+        { name: "x".repeat(129), description: "x", inputSchema: { type: "object" } }
+      ];
+      const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+      try {
+        const res = await handleMcpMessage(
+          { jsonrpc: "2.0", id: 1, method: "tools/list" },
+          { page: { evaluate: async () => tools } as unknown as PlaywrightPageLike }
+        );
+        const listed = (res?.result as { tools: Array<{ name: string; title?: string; description: string }> })
+          .tools;
+        expect(listed.map((t) => t.name)).toEqual(["dom2mcp_get_context", "ok_tool"]);
+        const tool = listed[1]!;
+        expect(tool.title).toBe("Title with bidi and tags");
+        expect(tool.description.startsWith("Use me \nsafely 👩\u200D💻 ❤\uFE0Fddd")).toBe(true);
+        expect(tool.description).toHaveLength(4096);
+        expect(tool.description.endsWith("\u2026")).toBe(true);
+        expect(stderr).toHaveBeenCalledTimes(2);
+      } finally {
+        stderr.mockRestore();
+      }
     });
   });
 });
