@@ -3,6 +3,16 @@ import { handleMcpMessage } from "../cli";
 import { createAgentBridge, scanDeclarativeTools, validateArgs } from "../index";
 import type { PlaywrightPageLike } from "../playwright";
 
+// `(?i:…)` modifiers need V8 ≥ 12.5 (Node 23+); on older engines such patterns are invalid and rejected as such.
+const SUPPORTS_REGEX_MODIFIERS = (() => {
+  try {
+    new RegExp("(?i:a)");
+    return true;
+  } catch {
+    return false;
+  }
+})();
+
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 function clearModelContext(): void {
@@ -131,7 +141,7 @@ describe("v1.6.0 independent review fixes", () => {
       ["^([\\d-z]|-)*$", evil("-")],
       ["^([^b]|a)*$", evil("a")],
       ["^((?:a)|a)*$", evil("a")],
-      ["^(?i:(a|A)*)$", evil("a")],
+      ...(SUPPORTS_REGEX_MODIFIERS ? [["^(?i:(a|A)*)$", evil("a")] as [string, string]] : []),
       ["^(a|a)*$", evil("a")],
       ["^(\\w|\\d)*$", evil("1")],
       ["^(x|.)+$", evil("x")],

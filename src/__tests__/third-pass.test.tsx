@@ -8,6 +8,16 @@ import realWorldPatterns from "./fixtures/real-world-patterns.json";
 import realWorldPatterns2 from "./fixtures/real-world-patterns-2.json";
 import type { PlaywrightPageLike } from "../playwright";
 
+// `(?i:…)` modifiers need V8 ≥ 12.5 (Node 23+); on older engines such patterns are invalid and rejected as such.
+const SUPPORTS_REGEX_MODIFIERS = (() => {
+  try {
+    new RegExp("(?i:a)");
+    return true;
+  } catch {
+    return false;
+  }
+})();
+
 const patternSchema = (pattern: string) => ({
   type: "object",
   properties: { v: { type: "string", pattern } }
@@ -87,7 +97,7 @@ describe("1.7.0 third review pass", () => {
         ["^(\\x61|a)+$", a(30, "b")],
         ["^(\\u0061|a)+$", a(30, "b")],
         ["^(\\141|a)+$", a(30, "b")],
-        ["^(?i:A|a)+$", a(30, "b")],
+        ...(SUPPORTS_REGEX_MODIFIERS ? [["^(?i:A|a)+$", a(30, "b")] as [string, string]] : []),
         ["^(\\cA|\\x01)+$", "\x01".repeat(30) + "b"],
         ["^(\\w|\\p{L})+$", a(30)],
         ["^([\\s\\S]|a)+$", a(30, "\n")],
