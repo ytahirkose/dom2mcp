@@ -75,6 +75,16 @@ const delimited = await cjs.validateArgs(
   { v: "192.168.0.1" }
 );
 if (!delimited.success) fail("delimited repeat (\\d+\\.){3}\\d+ was rejected");
+const tempered = await esm.validateArgs(
+  { type: "object", properties: { v: { type: "string", pattern: "^(?:(?!.*.*b).)*$" } } },
+  { v: "a".repeat(4000) }
+);
+if (tempered.success || Date.now() - redosStarted > 1500) fail("lookaround in a loop was not length-gated");
+const backref = await cjs.validateArgs(
+  { type: "object", properties: { v: { type: "string", pattern: "^(?:[0-9a-f]{2}([-:]))([0-9a-f]{2}\\1){6}[0-9a-f]{2}$" } } },
+  { v: "01:23:45:67:89:ab:cd:ef" }
+);
+if (!backref.success) fail("backreference MAC pattern was rejected");
 const scrubbed = cjs.sanitizeAgentOutput({ password: "p", html: "<scr\u200Bipt>x</script>[a](java&#115;cript:x)" });
 if (scrubbed.password !== "[REDACTED]" || /script|javascript/i.test(scrubbed.html)) fail("sanitizer regression");
 

@@ -980,7 +980,9 @@ export function warnRejectedSchemaPatterns(toolName: string, schema: unknown): v
         pattern.length > MAX_SCHEMA_PATTERN_LENGTH
           ? `is longer than ${MAX_SCHEMA_PATTERN_LENGTH} characters`
           : risk
-            ? `can backtrack catastrophically (ReDoS guard: ${risk})`
+            ? `can backtrack catastrophically (ReDoS guard: ${risk}${
+                risk.startsWith("polynomial") ? "; set a maxLength within that limit" : ""
+              })`
             : undefined;
       const key = `${toolName}\u0000${path}`;
       if (reason && !warnedPatternKeys.has(key)) {

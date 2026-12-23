@@ -12,28 +12,32 @@
  *    part, found as a strongly connected component of the pair automaton that
  *    holds both a diagonal and an off-diagonal pair.
  * 2. Large finite ambiguity from unrolled bounded repeats and sequences
- *    (`(a|a){10}(a|a){10}`, `a{0,3}a{0,3}...`, `(a{1,10}){1,10}`): the longest
- *    chain of diverge-and-merge diamonds in the pair automaton (each doubles the
- *    number of paths), plus a greedy simulation that counts the live paths for
- *    the worst next character (catches wide alternations such as `(a|a|a|a){9}`).
- * 3. Polynomial ambiguity degree (`a*a*a*a*b` is O(n^5)): the longest chain of
- *    loops `p1 => p2 => ...` where one word can loop on `pi`, move to `pi+1` and
- *    loop there, plus one when the pattern is not anchored with `^` (the engine
- *    retries from every position). Up to O(n^2) is accepted; higher degrees run
- *    only on strings short enough (`patternRisk(pattern, length)`).
+ *    (`(a|a){10}(a|a){10}`, `a{0,3}a{0,3}...`, `(a|a|a|a|a|a|a|a){10}`): the
+ *    heaviest chain of diverge-and-merge diamonds in the pair automaton, each
+ *    weighted by log2 of its number of overlapping branches, plus a greedy
+ *    simulation over the whole NFA that counts the live paths for the worst
+ *    next character. Above 1024 paths the pattern is rejected.
+ * 3. Polynomial work (`^a*a*a*b` is O(n^3)): the longest chain of loops
+ *    `p1 => p2 => ...` where one word can loop on `pi`, move to `pi+1` and loop
+ *    there, plus one when the pattern is not anchored with `^` and a run can
+ *    loop and then fail (the engine retries from every position). Lookarounds
+ *    are re-run wherever they are reached, so their cost is added to the work of
+ *    the enclosing part when they sit in a repeat or after a variable-length
+ *    part (`^(?:(?!.*a.*b).)*$` is O(n^3)). Every super-linear pattern runs only
+ *    on strings up to a safe length (`patternRisk(pattern, length)`).
  *
  * Unrolled bodies that end in a delimiter outside their character set, such as
  * `(\d+\.){3}\d+`, are unambiguous and accepted. Constructs that are not regular
- * are over-approximated: lookarounds are analysed as separate patterns,
- * backreferences as "any text", `\p{...}` as any character, `(?i:...)` as
- * case-insensitive for every letter. Anything the analysis cannot finish within
- * its budget is rejected.
+ * are over-approximated: backreferences as an optional copy of the group (or
+ * "any text" when the group is still open), `\p{...}` as any character,
+ * `(?i:...)` as case-insensitive for every letter. Anything the analysis cannot
+ * finish within its step budget is rejected.
  *
  * Not a proof of safety: the exponential check is exact only for the regular
- * part of a pattern, the finite-ambiguity check is a lower-bound estimate (the
- * greedy simulation can miss a worse input), backtracking engines are modelled
- * approximately, and quadratic patterns are accepted for any length. See
- * SECURITY.md.
+ * part of a pattern, the finite-ambiguity score is an estimate (the diamond
+ * chain follows one pair of runs, the greedy simulation one input), and
+ * backtracking engines are modelled approximately; the length gates are the
+ * defence in depth for what the analysis misjudges. See SECURITY.md.
  */
 
 /** Inclusive code-point ranges, sorted and non-overlapping. */
@@ -137,10 +141,12 @@ type RegexNode =
   | { k: "rep"; node: RegexNode; min: number; max: number }
   | { k: "eps" }
   /** `^`: matches like `eps`, but marks the pattern as anchored at the start. */
-  | { k: "bol" };
+  | { k: "bol" }
+  /** A lookaround (matches like `eps`); its body is `PatternParser.lookarounds[id]`. */
+  | { k: "look"; id: number };
 
 const EPS: RegexNode = { k: "eps" };
-/** Backreferences and other non-regular text: "any text" (`[\s\S]*`). */
+/** Forward/self backreferences and other non-regular text: "any text" (`[\s\S]*`). */
 const ANY_TEXT: RegexNode = { k: "rep", node: { k: "set", set: ALL }, min: 0, max: Infinity };
 /** Repeat counts above this are treated as unbounded. */
 const LARGE_COUNT = 100_000;
@@ -149,8 +155,14 @@ const QUANTIFIER_RE = /\{(\d+)(?:,(\d*))?\}/y;
 class PatternParser {
   private i = 0;
   private icase = false;
-  /** Lookaround bodies, analysed as separate patterns. */
+  /** Lookaround bodies, analysed as separate patterns (`look` nodes point here). */
   readonly lookarounds: RegexNode[] = [];
+  /** Set when the pattern has an assertion that can fail (`$`, `\b`, lookaround, inner `^`). */
+  assertions = false;
+  /** Capturing groups by number, set once the group is closed. */
+  private readonly groups: Array<RegexNode | undefined> = [];
+  private readonly groupNames = new Map<string, number>();
+  private groupCount = 0;
 
   constructor(
     private readonly src: string,
@@ -179,8 +191,8 @@ class PatternParser {
       const q = this.readQuantifier();
       if (q) {
         atom =
-          atom.k === "eps" || atom.k === "bol"
-            ? EPS
+          atom.k === "eps" || atom.k === "bol" || atom.k === "look"
+            ? atom
             : { k: "rep", node: atom, min: q.min, max: q.max };
       }
       items.push(atom);
@@ -241,6 +253,7 @@ class PatternParser {
     const ch = this.src[this.i]!;
     if (ch === "^" || ch === "$") {
       this.i += 1;
+      if (ch === "$") this.assertions = true;
       return ch === "^" ? { k: "bol" } : EPS;
     }
     if (ch === "(") return this.parseGroup();
@@ -257,6 +270,7 @@ class PatternParser {
     this.i += 1; // (
     const rest = this.src.slice(this.i, this.i + 3);
     let look = false;
+    let group = 0;
     const savedIcase = this.icase;
     if (rest.startsWith("?:")) {
       this.i += 2;
@@ -269,6 +283,8 @@ class PatternParser {
     } else if (rest.startsWith("?<")) {
       const end = this.src.indexOf(">", this.i);
       if (end < 0) throw new Error("bad group name");
+      group = ++this.groupCount;
+      this.groupNames.set(this.src.slice(this.i + 2, end), group);
       this.i = end + 1;
     } else if (rest.startsWith("?")) {
       const m = /\?([a-z]*)(?:-([a-z]*))?:/y;
@@ -278,15 +294,19 @@ class PatternParser {
       if (mod[1]!.includes("i")) this.icase = true;
       else if (mod[2]?.includes("i")) this.icase = false;
       this.i += mod[0].length;
+    } else {
+      group = ++this.groupCount;
     }
     const body = this.parseAlt();
     if (this.src[this.i] !== ")") throw new Error("missing )");
     this.i += 1;
     this.icase = savedIcase;
     if (look) {
+      this.assertions = true;
       this.lookarounds.push(body);
-      return EPS;
+      return { k: "look", id: this.lookarounds.length - 1 };
     }
+    if (group > 0) this.groups[group] = body;
     return body;
   }
 
@@ -295,21 +315,37 @@ class PatternParser {
     const next = this.src[this.i + 1];
     if (next === "b" || next === "B") {
       this.i += 2;
+      this.assertions = true;
       return EPS;
     }
     if (next !== undefined && /[1-9]/.test(next)) {
-      // Backreference (or a legacy octal escape): any text, conservatively.
+      // Backreference (or a legacy octal escape).
+      const start = this.i + 1;
       this.i += 2;
       while (/[0-9]/.test(this.src[this.i] ?? "")) this.i += 1;
-      return ANY_TEXT;
+      return this.backreference(Number(this.src.slice(start, this.i)));
     }
     if (next === "k" && this.src[this.i + 2] === "<") {
       const end = this.src.indexOf(">", this.i);
       if (end < 0) throw new Error("bad \\k");
+      const name = this.src.slice(this.i + 3, end);
       this.i = end + 1;
-      return ANY_TEXT;
+      return this.backreference(this.groupNames.get(name) ?? 0);
     }
     return this.setNode(this.readEscapeSet(false));
+  }
+
+  /**
+   * `\N` matches exactly the text group N captured, so it is modelled as an
+   * optional copy of the group (`(group)?`: every text it can match, or nothing
+   * when the group did not participate). References to a group that is not
+   * closed yet (forward or from inside itself) and legacy octal escapes are "any
+   * text".
+   */
+  private backreference(group: number): RegexNode {
+    const body = this.groups[group];
+    this.assertions = true;
+    return body ? { k: "rep", node: body, min: 0, max: 1 } : ANY_TEXT;
   }
 
   /** Reads `\x` at the cursor as a set of characters (inside or outside a class). */
@@ -509,6 +545,7 @@ function nodeSize(node: RegexNode): number {
       return 1;
     case "eps":
     case "bol":
+    case "look":
       return 0;
     case "seq":
       return node.items.reduce((sum, n) => sum + nodeSize(n), 0);
@@ -542,6 +579,7 @@ function build(nfa: Nfa, node: RegexNode): Fragment {
       }
     case "eps":
     case "bol":
+    case "look":
       return EMPTY_FRAGMENT;
     case "seq":
       return node.items.reduce((acc, item) => concat(nfa, acc, build(nfa, item)), EMPTY_FRAGMENT);
@@ -591,19 +629,24 @@ function build(nfa: Nfa, node: RegexNode): Fragment {
 
 /** Paths allowed for one input before the pattern is rejected (`(a|a){10}` = 2^10). */
 const MAX_FINITE_AMBIGUITY = 1024;
+const MAX_AMBIGUITY_BITS = Math.log2(MAX_FINITE_AMBIGUITY);
 /**
- * Backtracking work of polynomial patterns grows like n^exponent for n input
- * characters. Exponent 2 (quadratic, e.g. `^\S+@\S+$` or an unanchored `\w+x`) is
- * always accepted; higher exponents only for strings short enough to keep
- * n^exponent below `MAX_POLYNOMIAL_WORK` (cubic: 215 characters).
+ * Backtracking work allowed for one validation, in regex engine steps (V8 on a
+ * desktop: roughly 1-5 ns each). Patterns with work O(n^e) for n input
+ * characters run only on strings up to their safe length: 2^bits * n^2 <=
+ * `MAX_QUADRATIC_WORK` for quadratic patterns with finite ambiguity 2^bits
+ * (5,000 characters when unambiguous; measured 12-75 ms), and n^(e+1) <=
+ * `MAX_POLYNOMIAL_WORK` above that (cubic: 100, quartic: 39), which leaves one
+ * degree (a factor of n) of headroom if the exponent was underestimated.
+ * Linear patterns run on any length.
  */
-const MAX_FREE_EXPONENT = 2;
-const MAX_POLYNOMIAL_WORK = 1e7;
+const MAX_QUADRATIC_WORK = 2.5e7;
+const MAX_POLYNOMIAL_WORK = 1e8;
 /** Search budget (pair automaton states) before giving up and rejecting. */
 const MAX_PRODUCT_STATES = 200_000;
 /**
- * Work budget (inner-loop steps) for one pattern, roughly 30 ms. The analysis of
- * a pattern that needs more is abandoned and the pattern is rejected.
+ * Work budget (counted inner-loop steps, deterministic) for one pattern. The
+ * analysis of a pattern that needs more is abandoned and the pattern rejected.
  */
 const MAX_ANALYSIS_STEPS = 1_000_000;
 
@@ -622,6 +665,8 @@ interface Automaton {
   trans: number[][];
   /** `mult[p][i]`: number of parallel edges p -> trans[p][i]. */
   mult: number[][];
+  /** Accepting positions (`last` of the root fragment). */
+  finals: Set<number>;
 }
 
 function toAutomaton(nfa: Nfa, root: Fragment): Automaton {
@@ -632,7 +677,15 @@ function toAutomaton(nfa: Nfa, root: Fragment): Automaton {
   for (const p of root.first) start.set(p, (start.get(p) ?? 0) + 1);
   trans.push(Array.from(start.keys()));
   mult.push(Array.from(start.values()));
-  return { n, sets: nfa.sets, trans, mult };
+  return { n, sets: nfa.sets, trans, mult, finals: new Set(root.last) };
+}
+
+function inRanges(set: CharRanges, code: number): boolean {
+  for (const [lo, hi] of set) {
+    if (code < lo) return false;
+    if (code <= hi) return true;
+  }
+  return false;
 }
 
 /** Iterative Tarjan; returns component ids (components numbered sinks first). */
@@ -686,15 +739,22 @@ function stronglyConnected(count: number, edges: (v: number) => readonly number[
   return comp;
 }
 
-/** Exponential ambiguity and the longest chain of diamonds in the pair automaton. */
-function pairAnalysis(a: Automaton, overlaps: (p: number, q: number) => boolean): {
-  exponential: boolean;
-  diamonds: number;
-} {
+/**
+ * Exponential ambiguity, and the finite ambiguity along the worst chain of
+ * diverge-and-merge diamonds in the pair automaton, in bits: each diamond
+ * counts log2 of the number of overlapping branches it fans out to, so
+ * `(a|a|a|a){5}` scores 5 * 2 bits.
+ */
+function pairAnalysis(
+  a: Automaton,
+  overlaps: (p: number, q: number) => boolean,
+  intersect: (p: number, q: number) => CharRanges
+): { exponential: boolean; bits: number; pairReach?: (p: number, q: number, r: number, t: number) => boolean } {
   const width = a.n + 1;
   const ids = new Map<number, number>();
   const nodes: number[] = [];
   const edges: number[][] = [];
+  const weights: number[][] = [];
   const idOf = (key: number): number => {
     let id = ids.get(key);
     if (id === undefined) {
@@ -703,8 +763,34 @@ function pairAnalysis(a: Automaton, overlaps: (p: number, q: number) => boolean)
       ids.set(key, id);
       nodes.push(key);
       edges.push([]);
+      weights.push([]);
     }
     return id;
+  };
+  /** Most successors of `p` (with parallel edges) that one character in `chars` can enter. */
+  const fanOut = (p: number, chars: CharRanges): number => {
+    const ts = a.trans[p]!;
+    const ms = a.mult[p]!;
+    const cand: number[] = [];
+    spend(ts.length + 1);
+    for (let i = 0; i < ts.length; i += 1) if (rangesIntersect(a.sets[ts[i]!]!, chars)) cand.push(i);
+    const points = new Set<number>();
+    for (const [lo] of chars) points.add(lo);
+    for (const i of cand) {
+      for (const [lo, hi] of a.sets[ts[i]!]!) {
+        points.add(lo);
+        points.add(hi + 1);
+      }
+    }
+    spend(points.size * cand.length);
+    let best = 0;
+    for (const code of points) {
+      if (!inRanges(chars, code)) continue;
+      let sum = 0;
+      for (const i of cand) if (inRanges(a.sets[ts[i]!]!, code)) sum += ms[i]!;
+      best = Math.max(best, sum);
+    }
+    return Math.max(best, 2);
   };
   // Keys >= width * width are synthetic off-diagonal nodes: two runs that take
   // different parallel edges between the same two states.
@@ -716,6 +802,7 @@ function pairAnalysis(a: Automaton, overlaps: (p: number, q: number) => boolean)
     const p = Math.floor(key / width);
     const q = key % width;
     const out = edges[id]!;
+    const outW = weights[id]!;
     const tp = a.trans[p]!;
     const tq = a.trans[q]!;
     spend(tp.length * tq.length + 1);
@@ -730,9 +817,12 @@ function pairAnalysis(a: Automaton, overlaps: (p: number, q: number) => boolean)
         if (p === q && p2 === q2 && a.mult[p]![i]! > 1) {
           const split = idOf(splitBase + p * width + p2);
           edges[split]!.push(target);
+          weights[split]!.push(0);
           out.push(split);
+          outW.push(Math.log2(fanOut(p, a.sets[p2]!)));
         }
         out.push(target);
+        outW.push(p === q && p2 !== q2 ? Math.log2(fanOut(p, intersect(p2, q2))) : 0);
       }
     }
   }
@@ -751,33 +841,74 @@ function pairAnalysis(a: Automaton, overlaps: (p: number, q: number) => boolean)
   for (let c = 0; c < compCount; c += 1) {
     // Only an off-diagonal pair in a cycle through a diagonal pair is exponential;
     // a component of a single diagonal pair is just a loop.
-    if (hasDiag[c] && hasOff[c]) return { exponential: true, diamonds: Infinity };
+    if (hasDiag[c] && hasOff[c]) return { exponential: true, bits: Infinity };
   }
-  // Longest path counting merges (off-diagonal -> diagonal). Components are
-  // numbered sinks first, so successors are final when a component is visited.
-  const best = new Float64Array(compCount);
+  // Heaviest chain of diamonds. `settled[c]`: from a diagonal component, the
+  // weight of completed diamonds ahead; `pending[c]`: from an off-diagonal
+  // component, `settled` after the next merge (-Infinity if the runs never
+  // merge: then they are not ambiguous). Components are numbered sinks first.
+  const settled = new Float64Array(compCount);
+  const pending = new Float64Array(compCount).fill(-Infinity);
   const members: number[][] = Array.from({ length: compCount }, () => []);
   for (let id = 0; id < nodes.length; id += 1) members[comp[id]!]!.push(id);
   for (let c = 0; c < compCount; c += 1) {
-    let value = 0;
+    const diag = hasDiag[c] === 1;
+    let value = diag ? 0 : -Infinity;
     for (const id of members[c]!) {
-      for (const to of edges[id]!) {
-        if (comp[to] === c) continue;
-        const merge = !isDiag(id) && isDiag(to) ? 1 : 0;
-        value = Math.max(value, merge + best[comp[to]!]!);
+      const out = edges[id]!;
+      spend(out.length + 1);
+      for (let k = 0; k < out.length; k += 1) {
+        const to = out[k]!;
+        const tc = comp[to]!;
+        if (tc === c) continue;
+        const toDiag = hasDiag[tc] === 1;
+        let candidate: number;
+        if (diag) candidate = toDiag ? settled[tc]! : weights[id]![k]! + pending[tc]!;
+        else candidate = toDiag ? settled[tc]! : pending[tc]!;
+        if (candidate > value) value = candidate;
       }
     }
-    best[c] = value;
+    if (diag) settled[c] = value;
+    else pending[c] = value;
   }
-  return { exponential: false, diamonds: best[comp[0]!]! };
+  // Reachability between (unordered) pairs, for `polynomialDegree`'s prefilter.
+  const reachable = new Map<number, Uint8Array>();
+  const lookup = (x: number, y: number): number | undefined =>
+    ids.get(Math.min(x, y) * width + Math.max(x, y)) ?? ids.get(Math.max(x, y) * width + Math.min(x, y));
+  const pairReach = (p: number, q: number, r: number, t: number): boolean => {
+    const from = lookup(p, q);
+    const to = lookup(r, t);
+    if (from === undefined || to === undefined) return false;
+    let seen = reachable.get(from);
+    if (!seen) {
+      seen = new Uint8Array(nodes.length);
+      const stack = [from];
+      seen[from] = 1;
+      while (stack.length > 0) {
+        const v = stack.pop()!;
+        const out = edges[v]!;
+        spend(out.length + 1);
+        for (const w of out) {
+          if (seen[w]) continue;
+          seen[w] = 1;
+          stack.push(w);
+        }
+      }
+      reachable.set(from, seen);
+    }
+    return seen[to] === 1;
+  };
+  return { exponential: false, bits: settled[comp[0]!]!, pairReach };
 }
 
 /**
- * Counts live NFA paths while feeding, at every step, the character that keeps
- * the most paths alive. Returns the total number of path steps (an estimate of
- * the backtracking work for one start position).
+ * Follows the NFA for `steps` characters, choosing at every step the character
+ * that keeps the most paths alive, and reports whether the number of live paths
+ * ever exceeds `MAX_FINITE_AMBIGUITY * step^degree` (polynomially ambiguous
+ * patterns legitimately grow like step^degree). Backs up `pairAnalysis` for
+ * wide alternations that the diamond chain underestimates.
  */
-function greedyPathWork(a: Automaton, steps: number): number {
+function greedyAmbiguityExceeded(a: Automaton, steps: number, degree: number): boolean {
   const states = a.n + 1;
   const bounds = new Set<number>([0]);
   for (const set of a.sets) {
@@ -787,47 +918,70 @@ function greedyPathWork(a: Automaton, steps: number): number {
     }
   }
   const reps = Array.from(bounds).sort((x, y) => x - y);
-  spend(reps.length * a.n);
-  const member = reps.map((code) =>
-    a.sets.map((set) => set.some(([lo, hi]) => code >= lo && code <= hi))
-  );
+  const indexOf = (code: number): number => {
+    let lo = 0;
+    let hi = reps.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (reps[mid]! < code) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  };
+  // Each state's character set as half-open ranges of representative indices.
+  const spans = a.sets.map((set) => set.map(([lo, hi]) => [indexOf(lo), indexOf(hi + 1)] as const));
+  spend(reps.length + a.n);
   let counts = new Float64Array(states);
   counts[a.n] = 1;
-  let work = 0;
-  for (let step = 0; step < steps; step += 1) {
-    spend(states + reps.length * a.n);
+  for (let step = 1; step <= steps; step += 1) {
     const incoming = new Float64Array(a.n);
+    const active: number[] = [];
     for (let s = 0; s < states; s += 1) {
       const c = counts[s]!;
       if (c === 0) continue;
       const ts = a.trans[s]!;
       const ms = a.mult[s]!;
-      for (let i = 0; i < ts.length; i += 1) incoming[ts[i]!] = incoming[ts[i]!]! + c * ms[i]!;
-    }
-    let bestIdx = -1;
-    let bestSum = 0;
-    for (let r = 0; r < reps.length; r += 1) {
-      const inSet = member[r]!;
-      let sum = 0;
-      for (let t = 0; t < a.n; t += 1) if (inSet[t]) sum += incoming[t]!;
-      if (sum > bestSum) {
-        bestSum = sum;
-        bestIdx = r;
+      spend(ts.length + 1);
+      for (let i = 0; i < ts.length; i += 1) {
+        const t = ts[i]!;
+        if (incoming[t] === 0) active.push(t);
+        incoming[t] = incoming[t]! + c * ms[i]!;
       }
     }
-    if (bestIdx < 0) break;
+    if (active.length === 0) return false;
+    const diff = new Float64Array(reps.length + 1);
+    for (const t of active) {
+      spend(spans[t]!.length + 1);
+      for (const [from, to] of spans[t]!) {
+        diff[from] = diff[from]! + incoming[t]!;
+        diff[to] = diff[to]! - incoming[t]!;
+      }
+    }
+    spend(reps.length);
+    let best = -1;
+    let bestSum = 0;
+    let running = 0;
+    for (let r = 0; r < reps.length; r += 1) {
+      running += diff[r]!;
+      if (running > bestSum) {
+        bestSum = running;
+        best = r;
+      }
+    }
+    if (best < 0) return false;
+    if (bestSum > MAX_FINITE_AMBIGUITY * Math.pow(step, degree)) return true;
     const next = new Float64Array(states);
-    const inSet = member[bestIdx]!;
-    for (let t = 0; t < a.n; t += 1) if (inSet[t]) next[t] = incoming[t]!;
+    for (const t of active) {
+      if (spans[t]!.some(([from, to]) => best >= from && best < to)) next[t] = incoming[t]!;
+    }
     counts = next;
-    work += bestSum;
-    if (work > MAX_FINITE_AMBIGUITY * 64) break;
   }
-  return work;
+  return false;
 }
 
 /** Longest chain of loops p1 => p2 => ... (polynomial ambiguity degree). */
-function polynomialDegree(a: Automaton, overlaps3: (x: number, y: number, z: number) => boolean): number {
+/** Positions on a cycle of the NFA. */
+function loopingStates(a: Automaton): { looping: number[]; comp: Int32Array } {
   const comp = stronglyConnected(a.n + 1, (v) => a.trans[v]!);
   const looping: number[] = [];
   for (let p = 0; p < a.n; p += 1) {
@@ -835,6 +989,16 @@ function polynomialDegree(a: Automaton, overlaps3: (x: number, y: number, z: num
       a.trans[p]!.includes(p) || a.trans[p]!.some((q) => q !== p && comp[q] === comp[p]);
     if (cyclic) looping.push(p);
   }
+  return { looping, comp };
+}
+
+function polynomialDegree(
+  a: Automaton,
+  overlaps3: (x: number, y: number, z: number) => boolean,
+  looping: number[],
+  comp: Int32Array,
+  pairReach: (p: number, q: number, r: number, t: number) => boolean
+): number {
   if (looping.length < 2) return 0;
   const width = a.n + 1;
   // p => q when one word v loops on p, leads from p to q, and loops on q.
@@ -876,6 +1040,8 @@ function polynomialDegree(a: Automaton, overlaps3: (x: number, y: number, z: num
     for (const q of looping) {
       // Loops in the same component are covered by the exponential check.
       if (q === p || comp[q] === comp[p]) continue;
+      // Necessary: two runs on v go from (p,p) to (p,q), and from (p,q) to (q,q).
+      if (!pairReach(p, p, p, q) || !pairReach(p, q, q, q)) continue;
       if (reaches(p, q)) out.push(q);
     }
     succ.set(p, out);
@@ -903,13 +1069,29 @@ interface PatternRisk {
   unanalysable?: boolean;
   /** Polynomial work exponent (1 = linear). */
   exponent: number;
+  /** log2 of the finite ambiguity (constant factor of the work). */
+  bits?: number;
 }
 
-function analyseNode(node: RegexNode, unanchored: boolean): PatternRisk {
+interface BodyAnalysis {
+  exponential: boolean;
+  /** log2 of the finite ambiguity along the worst diamond chain. */
+  bits: number;
+  /** Polynomial ambiguity degree (0: finitely ambiguous). */
+  degree: number;
+  /** The NFA has a cycle (an unbounded repeat survived). */
+  loops: boolean;
+  /** Some cycle position is not accepting, so a run can loop and then fail. */
+  loopCanFail: boolean;
+}
+
+/** Ambiguity of one regex body (the pattern itself or a lookaround body). */
+function analyseNode(node: RegexNode): BodyAnalysis {
   const nfa = new Nfa();
   const root = build(nfa, node);
   const a = toAutomaton(nfa, root);
-  if (a.n === 0) return { exponential: false, exponent: 1 };
+  const linear: BodyAnalysis = { exponential: false, bits: 0, degree: 0, loops: false, loopCanFail: false };
+  if (a.n === 0) return linear;
   const width = a.n;
   const cache = new Int8Array(width * width);
   const overlaps = (p: number, q: number): boolean => {
@@ -923,35 +1105,34 @@ function analyseNode(node: RegexNode, unanchored: boolean): PatternRisk {
     return result;
   };
   const intersections = new Map<number, CharRanges>();
-  const overlaps3 = (x: number, y: number, z: number): boolean => {
-    if (!overlaps(x, y) || !overlaps(y, z) || !overlaps(x, z)) return false;
-    if (x === y || y === z || x === z) return true;
+  const intersect = (x: number, y: number): CharRanges => {
     const key = Math.min(x, y) * width + Math.max(x, y);
     let xy = intersections.get(key);
     if (!xy) {
-      xy = intersectRanges(a.sets[x]!, a.sets[y]!);
+      xy = x === y ? a.sets[x]! : intersectRanges(a.sets[x]!, a.sets[y]!);
       intersections.set(key, xy);
     }
-    return rangesIntersect(xy, a.sets[z]!);
+    return xy;
+  };
+  const overlaps3 = (x: number, y: number, z: number): boolean => {
+    if (!overlaps(x, y) || !overlaps(y, z) || !overlaps(x, z)) return false;
+    if (x === y || y === z || x === z) return true;
+    return rangesIntersect(intersect(x, y), a.sets[z]!);
   };
 
-  const exponential = { exponential: true, exponent: Infinity };
-  const pairs = pairAnalysis(a, overlaps);
-  if (pairs.exponential) return exponential;
-  if (Math.pow(2, pairs.diamonds) > MAX_FINITE_AMBIGUITY) return exponential;
-  const loops = a.trans.some((out, p) => p < a.n && out.some((q) => q <= p));
-  const degree = polynomialDegree(a, overlaps3);
-  // Without `^` the engine retries from every start position: one more factor n
-  // whenever the pattern can loop.
-  const exponent = degree + 1 + (unanchored && loops ? 1 : 0);
-  if (
-    exponent <= MAX_FREE_EXPONENT &&
-    pairs.diamonds > 0 &&
-    greedyPathWork(a, Math.min(a.n + 1, 64)) > MAX_FINITE_AMBIGUITY * 64
-  ) {
-    return exponential;
-  }
-  return { exponential: false, exponent };
+  const exponential: BodyAnalysis = { ...linear, exponential: true };
+  const pairs = pairAnalysis(a, overlaps, intersect);
+  if (pairs.exponential || pairs.bits > MAX_AMBIGUITY_BITS) return exponential;
+  const { looping, comp } = loopingStates(a);
+  const degree = polynomialDegree(a, overlaps3, looping, comp, pairs.pairReach!);
+  if (pairs.bits > 0 && greedyAmbiguityExceeded(a, a.n + 1, degree)) return exponential;
+  return {
+    exponential: false,
+    bits: pairs.bits,
+    degree,
+    loops: looping.length > 0,
+    loopCanFail: looping.some((p) => !a.finals.has(p))
+  };
 }
 
 /** Whether every alternative of `node` starts with `^`. */
@@ -968,9 +1149,89 @@ function isAnchored(node: RegexNode): boolean {
   }
 }
 
+function containsBol(node: RegexNode): boolean {
+  switch (node.k) {
+    case "bol":
+      return true;
+    case "seq":
+      return node.items.some(containsBol);
+    case "alt":
+      return node.alts.some(containsBol);
+    case "rep":
+      return containsBol(node.node);
+    default:
+      return false;
+  }
+}
+
+/** Whether `node` can match texts of different lengths (so what follows is reached repeatedly). */
+function variableLength(node: RegexNode): boolean {
+  switch (node.k) {
+    case "seq":
+      return node.items.some(variableLength);
+    case "alt":
+      return node.alts.some(variableLength) || new Set(node.alts.map(fixedLength)).size > 1;
+    case "rep":
+      return node.min !== node.max || variableLength(node.node);
+    default:
+      return false;
+  }
+}
+
+function fixedLength(node: RegexNode): number {
+  switch (node.k) {
+    case "set":
+      return 1;
+    case "seq":
+      return node.items.reduce((sum, n) => sum + fixedLength(n), 0);
+    case "alt":
+      return node.alts.length > 0 ? fixedLength(node.alts[0]!) : 0;
+    case "rep":
+      return node.min * fixedLength(node.node);
+    default:
+      return 0;
+  }
+}
+
 /**
- * Analyses `pattern` as compiled by `compilePattern` (`u` flag when valid).
- * Patterns that cannot be parsed or analysed within budget count as exponential.
+ * Lookarounds directly in `node` (not inside other lookarounds), with whether
+ * each can be evaluated many times per run of `node`: inside a repeat, or
+ * after a part of variable length.
+ */
+function lookaroundsIn(node: RegexNode, repeated: boolean, out: Array<{ id: number; repeated: boolean }>): void {
+  switch (node.k) {
+    case "look":
+      out.push({ id: node.id, repeated });
+      return;
+    case "seq": {
+      let after = repeated;
+      for (const item of node.items) {
+        lookaroundsIn(item, after, out);
+        if (variableLength(item)) after = true;
+      }
+      return;
+    }
+    case "alt":
+      for (const alt of node.alts) lookaroundsIn(alt, repeated, out);
+      return;
+    case "rep":
+      lookaroundsIn(node.node, repeated || node.max > 1, out);
+      return;
+    default:
+      return;
+  }
+}
+
+/**
+ * Analyses `pattern` as compiled by `compilePattern`. Patterns that cannot be
+ * parsed or analysed within budget count as exponential.
+ *
+ * Work exponent: the pattern's own ambiguity degree + 1, plus 1 without `^`
+ * when a run can loop and then fail (the engine retries from every start
+ * position). A lookaround body is re-run wherever its context is reached: its
+ * cost (degree + 1, or 0 without loops) is added to the work exponent of the
+ * enclosing body when it sits in a repeat or after a variable-length part, and
+ * to the number of times that body itself runs otherwise.
  */
 function analysePattern(pattern: string): PatternRisk {
   const unicode = compilePattern(pattern)?.unicode ?? false;
@@ -979,16 +1240,62 @@ function analysePattern(pattern: string): PatternRisk {
     const parser = new PatternParser(pattern, unicode);
     const root = parser.parse();
     const unanchored = !isAnchored(root);
+    const assertions = parser.assertions || (unanchored && containsBol(root));
+    const bodies = [root, ...parser.lookarounds];
+    const info = bodies.map((body) => analyseNode(body));
+    if (info.some((x) => x.exponential)) return { exponential: true, exponent: Infinity };
+    // Body index: 0 = pattern, i + 1 = lookaround i.
+    const parent = new Int32Array(bodies.length).fill(-1);
+    const repeated = new Uint8Array(bodies.length);
+    bodies.forEach((body, index) => {
+      const found: Array<{ id: number; repeated: boolean }> = [];
+      lookaroundsIn(body, false, found);
+      for (const look of found) {
+        parent[look.id + 1] = index;
+        repeated[look.id + 1] = look.repeated ? 1 : 0;
+      }
+    });
+    const runs = new Float64Array(bodies.length).fill(NaN);
+    const work = new Float64Array(bodies.length).fill(NaN);
+    const own = (index: number): number => {
+      const x = info[index]!;
+      if (index === 0) {
+        const retries = unanchored && x.loops && (assertions || x.loopCanFail) ? 1 : 0;
+        return x.degree + 1 + retries;
+      }
+      return x.loops ? x.degree + 1 : 0;
+    };
+    const workOf = (index: number): number => {
+      if (!Number.isNaN(work[index]!)) return work[index]!;
+      let r = 0;
+      if (index > 0) {
+        const up = parent[index]!;
+        if (up < 0) throw new Error("orphan lookaround");
+        if (repeated[index]) r = workOf(up);
+        else r = runsOf(up) + (up === 0 && unanchored ? 1 : 0);
+      }
+      runs[index] = r;
+      work[index] = r + own(index);
+      return work[index]!;
+    };
+    const runsOf = (index: number): number => {
+      workOf(index);
+      return runs[index]!;
+    };
     let exponent = 1;
-    for (const node of [root, ...parser.lookarounds]) {
-      const risk = analyseNode(node, unanchored);
-      if (risk.exponential) return risk;
-      exponent = Math.max(exponent, risk.exponent);
-    }
-    return { exponential: false, exponent };
+    for (let index = 0; index < bodies.length; index += 1) exponent = Math.max(exponent, workOf(index));
+    const bits = info.reduce((sum, x) => sum + x.bits, 0);
+    return { exponential: false, exponent, bits };
   } catch {
     return { exponential: true, unanalysable: true, exponent: Infinity };
   }
+}
+
+/** Longest string a pattern with work O(2^bits * n^exponent) may run on. */
+function safeLength(exponent: number, bits: number): number {
+  if (exponent <= 1) return Infinity;
+  if (exponent === 2) return Math.floor(Math.sqrt(MAX_QUADRATIC_WORK / Math.pow(2, bits)));
+  return Math.floor(Math.pow(MAX_POLYNOMIAL_WORK, 1 / (exponent + 1)));
 }
 
 const verdicts = new Map<string, PatternRisk>();
@@ -1005,38 +1312,46 @@ function remember<T>(cache: Map<string, T>, key: string, value: T): T {
  * Why `pattern` must not run against an agent-supplied string of `length`
  * characters (any length when omitted), or `null` when it is safe to run.
  * Exponential patterns are refused for every length; polynomial patterns
- * above O(n^2) only for strings longer than their safe length. Verdicts are
- * cached per pattern.
+ * (quadratic and above) only for strings longer than their safe length.
+ * Verdicts are cached per pattern.
  */
 export function patternRisk(pattern: string, length?: number): string | null {
   let risk = verdicts.get(pattern);
   if (risk === undefined) risk = remember(verdicts, pattern, analysePattern(pattern));
   if (risk.unanalysable) return "too complex to analyse";
   if (risk.exponential) return "exponential backtracking: nested quantifier or overlapping alternatives";
-  if (risk.exponent <= MAX_FREE_EXPONENT) return null;
-  const safeLength = Math.floor(Math.pow(MAX_POLYNOMIAL_WORK, 1 / risk.exponent));
-  if (typeof length === "number" && length <= safeLength) return null;
-  return `polynomial backtracking (O(n^${risk.exponent})), so strings longer than ${safeLength} characters are refused`;
+  const limit = safeLength(risk.exponent, risk.bits ?? 0);
+  if (limit === Infinity || (typeof length === "number" && length <= limit)) return null;
+  return `polynomial backtracking (O(n^${risk.exponent})), so strings longer than ${limit} characters are refused`;
+}
+
+/** Whether `pattern` uses syntax that only exists with the `u` flag (`\p{...}`, `\P{...}`, `\u{...}`). */
+function needsUnicode(pattern: string): boolean {
+  for (let i = 0; i < pattern.length; i += 1) {
+    if (pattern[i] !== "\\") continue;
+    const next = pattern[i + 1];
+    if ((next === "p" || next === "P" || next === "u") && pattern[i + 2] === "{") return true;
+    i += 1; // skip the escaped character
+  }
+  return false;
 }
 
 /**
- * Compiles a JSON Schema `pattern` with Unicode semantics (`u` flag), as JSON
- * Schema 2020-12 specifies. Patterns that are only valid without flags (Annex B
- * syntax such as `[\w-.]` or `\-` outside a class) keep the 1.6.0 behaviour.
- * Returns `null` for invalid patterns.
+ * Compiles a JSON Schema `pattern`. Patterns are compiled without flags, as in
+ * 1.6.0, unless they use `\p{...}`, `\P{...}` or `\u{...}` (which need the `u`
+ * flag, and are invalid when the `u` compile fails rather than silently read as
+ * literal text) or are only valid with `u`. Returns `null` for invalid patterns.
  */
 export function compilePattern(pattern: string): RegExp | null {
   const hit = compiled.get(pattern);
   if (hit !== undefined) return hit;
-  let re: RegExp | null;
-  try {
-    re = new RegExp(pattern, "u");
-  } catch {
+  const attempt = (flags: string): RegExp | null => {
     try {
-      re = new RegExp(pattern);
+      return new RegExp(pattern, flags);
     } catch {
-      re = null;
+      return null;
     }
-  }
+  };
+  const re = needsUnicode(pattern) ? attempt("u") : (attempt("") ?? attempt("u"));
   return remember(compiled, pattern, re);
 }

@@ -2,9 +2,10 @@ import { PassThrough } from "node:stream";
 import { describe, expect, it, vi } from "vitest";
 import { createDom2McpServer, handleMcpMessage } from "../cli";
 import { z } from "zod";
-import { patternRisk } from "../core/redos";
+import { compilePattern, patternRisk } from "../core/redos";
 import { toJsonSchema, validateArgs } from "../index";
 import realWorldPatterns from "./fixtures/real-world-patterns.json";
+import realWorldPatterns2 from "./fixtures/real-world-patterns-2.json";
 import type { PlaywrightPageLike } from "../playwright";
 
 const patternSchema = (pattern: string) => ({
@@ -94,18 +95,38 @@ describe("1.6.1 third review pass", () => {
         ["^(a|[^\\]])+$", a(30, "]")],
         ["^((a|a)\\2){12}$", a(24, "b")],
         ["^(?=(a|a)*)", a(30, "b")],
-        ["^(.*a){12}$", a(40, "")]
+        ["^(.*a){12}$", a(40, "")],
+        // wide overlapping alternations: k^n paths, not 2^n (round-3 review 2, M1)
+        ["^x{70}(?:a|a|a|a|a|a|a|a){10}$", "x".repeat(70) + a(10, "c")],
+        ["^.{64}(?:a|a|a|a|a|a|a|a|a|a|a|a|a|a|a|a){10}$", a(74, "c")],
+        ["^.{64}(?:a|a|a|a|a|a){10}$", a(74, "c")],
+        ["^(?:a|a|a|a|a|a){10}.*.*.*b", a(10, "c")],
+        ["^(?:a|a|a|a){6}(?:a|a|a){4}$", a(10, "c")],
+        // round-3 review 1 probes
+        ["^" + "(a|a)".repeat(30) + "$", a(30, "b")],
+        ["^(a?){1,30}a{30}$", a(30, "b")],
+        ["^" + "a{0,3}".repeat(25) + "$", a(60, "b")],
+        ["^(?:a?){28}a{28}$", a(28)]
       ];
       for (const [pattern, value] of attacks) {
         expect(await rejected(pattern, value), pattern).toBe(true);
       }
     });
 
-    it("C1b. accepts the real-world corpus (HTML/Zod email, hostname, IPv4/IPv6, BCP 47, rgb(), ...)", async () => {
-      for (const [name, pattern] of Object.entries(realWorldPatterns)) {
-        // 200 characters: also inside the safe length of cubic patterns (215).
-        expect(patternRisk(pattern, 200), name).toBeNull();
+    it("C1b. accepts the real-world corpora (HTML/Zod email, hostname, IPv4/IPv6, BCP 47, rgb(), validator.js, ajv-formats, ...)", async () => {
+      // 100 characters: inside the safe length of cubic patterns. Only
+      // super-linear patterns are refused above it (listed below).
+      const gated: Record<string, number> = {};
+      for (const corpus of [realWorldPatterns, realWorldPatterns2] as Array<Record<string, string>>) {
+        for (const [name, pattern] of Object.entries(corpus)) {
+          if (pattern.length > 256) continue; // refused by the length cap
+          expect(patternRisk(pattern, 100), name).toBeNull();
+          if (patternRisk(pattern) !== null) gated[name] = pattern.length;
+        }
       }
+      // Truly super-linear: "a@" + "."*n + " " (O(n^2) / O(n^3)), and the slug
+      // lookahead `.*[-_]{2,}` (over-approximated: real cost is linear).
+      expect(Object.keys(gated).sort()).toEqual(["email2", "simple-email", "validator:isSlug#0"]);
       const samples: Array<[string, string]> = [
         ["^(\\d+\\.){3}\\d+$", "192.168.0.1"],
         ["^([0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}$", "2001:db8:0:0:0:0:2:1"],
@@ -128,24 +149,56 @@ describe("1.6.1 third review pass", () => {
       await expect(validateArgs(email, { e: "a@b.co" })).resolves.toMatchObject({ success: true });
     });
 
-    it("C1c. runs polynomial patterns above O(n^2) only on strings short enough", async () => {
+    it("C1c. runs polynomial patterns only on strings short enough (quadratic: 5,000 / ambiguity; cubic: 100)", async () => {
       const cubic: Array<[string, string]> = [
         ["^(a+){3}b$", "a"],
         ["^a*a*a*b$", "a"],
         ["^\\S+@\\S+\\.\\S+$", "@"],
         ["\\w+\\d+x", "1"],
         ["^\\d+\\d+\\d+\\d+$", "1"],
-        ["^.*.*.*.*.*=$", "x"]
+        ["^.*.*.*.*.*=$", "x"],
+        // lookarounds re-run inside a loop multiply the work (round-3 review 2, H1)
+        ["^(?:(?!.*password.*=).)*$", "password "],
+        ["^(?:(?!.*token.*:).)*$", "token"],
+        ["^(?:(?!.*.*b).)*$", "a"],
+        ["^(?:(?!(?:(?!.*.*b).)*c).)*$", "a"],
+        [
+          "a*a*?(?!(?:(?:[a-c]\\d{2,}|a?)+(?:\\s)+a*?(?:\\s|\\d*?a)*?|[ab]? ?(?:\\wb)*[a-c]))\\s?$",
+          "a"
+        ]
       ];
-      for (const [pattern, ch] of cubic) {
-        expect(await rejected(pattern, ch.repeat(3000)), pattern).toBe(true);
-        expect(await rejected(pattern, ch.repeat(12)), pattern).toBe(false);
+      for (const [pattern, unit] of cubic) {
+        expect(await rejected(pattern, unit.repeat(Math.ceil(215 / unit.length))), pattern).toBe(true);
+        expect(await rejected(pattern, unit.repeat(3000)), pattern).toBe(true);
+        expect(await rejected(pattern, "a".repeat(12)), pattern).toBe(false);
       }
       await expect(
         validateArgs(patternSchema("^\\S+@\\S+\\.\\S+$"), { v: "someone@example.com" })
       ).resolves.toMatchObject({ success: true });
-      // Quadratic patterns are accepted for any length (documented residual risk).
-      expect(patternRisk("^(a+){2}b$", 100_000)).toBeNull();
+      // Quadratic patterns run on up to 5,000 characters (fewer when ambiguous).
+      expect(patternRisk("\\w+x", 5_000)).toBeNull();
+      expect(patternRisk("\\w+x", 5_001)).toContain("O(n^2)");
+      expect(patternRisk("^(a+){2}b$", 3_535)).toBeNull();
+      expect(patternRisk("^(a+){2}b$", 3_536)).toContain("3535 characters");
+      // Lookarounds that are not re-run, or have no loop, stay linear.
+      for (const linear of ["^(?:(?!foo).)*$", "^(?=.*[A-Z])(?=.*\\d).{8,}$", "[a-z]+", "^\\d+$"]) {
+        expect(patternRisk(linear, 1_000_000), linear).toBeNull();
+      }
+    });
+
+    it("C1f. models backreferences as a copy of the group (validator.js taxID / MAC / postal code)", async () => {
+      const mac = "^(?:[0-9a-fA-F]{2}([-:\\s]))([0-9a-fA-F]{2}\\1){6}([0-9a-fA-F]{2})$";
+      await expect(validateArgs(patternSchema(mac), { v: "01:23:45:67:89:ab:cd:ef" })).resolves.toMatchObject({
+        success: true
+      });
+      await expect(validateArgs(patternSchema(mac), { v: "01:23-45:67:89:ab:cd:ef" })).resolves.toMatchObject({
+        success: false
+      });
+      await expect(validateArgs(patternSchema("^(.)\\1+$"), { v: "aaaa" })).resolves.toMatchObject({ success: true });
+      expect(patternRisk("^(.)\\1+$", 1_000_000)).toBeNull();
+      expect(patternRisk("^(?!(\\d)\\1{3})[13-9]{4}[1346-9][013-9]{5}$", 1_000_000)).toBeNull();
+      // A backreference to a group that is still open stays "any text".
+      expect(patternRisk("^(a\\1)+$")).not.toBeNull();
     });
 
     it("C1d. property: every accepted generated pattern runs in under 50 ms on 30-40 character adversarial inputs", () => {
@@ -161,6 +214,11 @@ describe("1.6.1 third review pass", () => {
         const n = 1 + rnd(4);
         for (let i = 0; i < n; i += 1) {
           let atom: string;
+          if (depth < 2 && rnd(8) === 0) {
+            // lookarounds, which re-run wherever they are reached
+            parts.push(["(?=", "(?!", "(?<!"][rnd(3)]! + gen(depth + 1) + ")");
+            continue;
+          }
           if (depth < 2 && rnd(3) === 0) {
             const alts: string[] = [];
             const k = 1 + rnd(3);
@@ -185,12 +243,8 @@ describe("1.6.1 third review pass", () => {
       for (let t = 0; t < 250; t += 1) {
         const pattern = (rnd(4) ? "^" : "") + gen(0) + (rnd(2) ? "$" : "");
         const len = 30 + rnd(11);
-        let re: RegExp;
-        try {
-          re = new RegExp(pattern, "u");
-        } catch {
-          continue; // e.g. `a?{0,4}`
-        }
+        const re = compilePattern(pattern);
+        if (!re) continue; // e.g. `a?{0,4}`
         if (patternRisk(pattern, len + 1) !== null) continue;
         accepted += 1;
         for (const input of inputs(len)) {
@@ -209,12 +263,20 @@ describe("1.6.1 third review pass", () => {
       expect(performance.now() - started).toBeLessThan(500);
     });
 
-    it("L2. compiles patterns with Unicode semantics, falling back to no flags for Annex B syntax", async () => {
+    it("L2/L3. compiles `\\p{...}` patterns with the u flag, everything else as in 1.6.0", async () => {
       const letters = patternSchema("^(?:\\p{L}+)$");
       await expect(validateArgs(letters, { v: "José" })).resolves.toMatchObject({ success: true });
       await expect(validateArgs(letters, { v: "p{L}" })).resolves.toMatchObject({ success: false });
-      // Astral characters are one character under `u`.
-      await expect(validateArgs(patternSchema("^.$"), { v: "😀" })).resolves.toMatchObject({ success: true });
+      // `\p{...}` never silently becomes literal text: invalid with `u` means invalid.
+      await expect(validateArgs(patternSchema("^[^\\p{Cc}]+[\\w-.]*$"), { v: "a\u0007b" })).resolves.toEqual({
+        success: false,
+        error: "args.v: invalid schema regex pattern"
+      });
+      // Without `\p{`/`\u{`, no flag (1.6.0 semantics): surrogate classes keep their meaning.
+      await expect(validateArgs(patternSchema("^[^\\uD800-\\uDFFF]+$"), { v: "😀" })).resolves.toMatchObject({
+        success: false
+      });
+      await expect(validateArgs(patternSchema("^.$"), { v: "😀" })).resolves.toMatchObject({ success: false });
       // `[\w-.]` is a SyntaxError with `u`; it keeps the 1.6.0 (no-flag) meaning.
       const annexB = patternSchema("^[\\w-.]+$");
       await expect(validateArgs(annexB, { v: "a-b.c" })).resolves.toMatchObject({ success: true });
