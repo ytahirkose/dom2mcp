@@ -1,5 +1,6 @@
 import { detectWebMcpSupport, getDefaultBridge, type AgentBridge } from "./bridge";
 import type { ConfirmPolicy, JsonSchemaObject } from "../types";
+import { markHtmlPattern } from "./schema";
 
 const TOOL_NAME_RE = /^[a-zA-Z0-9._-]{1,128}$/;
 const MAX_PATTERN_LENGTH = 256;
@@ -320,6 +321,8 @@ function buildFieldSchema(
   const pattern = toJsonSchemaPattern(first.getAttribute("pattern"));
   if (pattern !== undefined) {
     schema.pattern = pattern;
+    // validateArgs then matches it per code point, as the browser does.
+    markHtmlPattern(schema);
   }
 
   return { schema: applyMeta(schema), required: isRequired };
@@ -342,6 +345,11 @@ function toJsonSchemaPattern(raw: string | null): string | undefined {
     // (e.g. Node 18) fall back to `u`. A pattern invalid under `v` is ignored
     // by the browser, so it is dropped here too.
     new RegExp(anchored, supportsUnicodeSetsFlag() ? "v" : "u");
+    // validateArgs runs it with `u`. Syntax that only exists with `v` (set
+    // operations, nested classes, `\q{}`, string properties) would make every
+    // call fail, so such patterns are not advertised; the browser still checks
+    // them when the form is submitted.
+    new RegExp(anchored, "u");
     return anchored;
   } catch {
     return undefined;

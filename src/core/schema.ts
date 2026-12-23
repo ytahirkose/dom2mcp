@@ -17,6 +17,18 @@ export type ValidationResult<T = unknown> =
 
 const MAX_SCHEMA_PATTERN_LENGTH = 256;
 
+/**
+ * Schema nodes whose `pattern` came from an HTML `pattern` attribute
+ * (`scanDeclarativeTools`). Browsers match those per code point (`v` flag), so
+ * `validateArgs` compiles them with `u` instead of without flags.
+ */
+const htmlPatternNodes = new WeakSet<object>();
+
+/** Marks `node.pattern` as an HTML `pattern` attribute (see `htmlPatternNodes`). @internal */
+export function markHtmlPattern(node: object): void {
+  htmlPatternNodes.add(node);
+}
+
 const EMPTY_OBJECT_SCHEMA: JsonSchemaObject = {
   type: "object",
   properties: {},
@@ -783,11 +795,12 @@ function validateAgainstJsonSchema(
       if (schema.pattern.length > MAX_SCHEMA_PATTERN_LENGTH) {
         return `${path}: schema pattern exceeds maximum length (${MAX_SCHEMA_PATTERN_LENGTH})`;
       }
-      const regex = compilePattern(schema.pattern);
+      const unicode = htmlPatternNodes.has(schema);
+      const regex = compilePattern(schema.pattern, unicode);
       if (!regex) {
         return `${path}: invalid schema regex pattern`;
       }
-      const risk = patternRisk(schema.pattern, value.length);
+      const risk = patternRisk(schema.pattern, value.length, unicode);
       if (risk) {
         return `${path}: schema pattern rejected (ReDoS guard: ${risk})`;
       }
@@ -972,9 +985,14 @@ export function warnRejectedSchemaPatterns(toolName: string, schema: unknown): v
     seen.add(node);
     const pattern = node.pattern;
     if (typeof pattern === "string") {
+      const unicode = htmlPatternNodes.has(node);
       const risk =
-        pattern.length <= MAX_SCHEMA_PATTERN_LENGTH && compilePattern(pattern)
-          ? patternRisk(pattern, typeof node.maxLength === "number" ? node.maxLength : undefined)
+        pattern.length <= MAX_SCHEMA_PATTERN_LENGTH && compilePattern(pattern, unicode)
+          ? patternRisk(
+              pattern,
+              typeof node.maxLength === "number" ? node.maxLength : undefined,
+              unicode
+            )
           : null;
       const reason =
         pattern.length > MAX_SCHEMA_PATTERN_LENGTH

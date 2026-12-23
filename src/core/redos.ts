@@ -1251,8 +1251,8 @@ function lookaroundsIn(node: RegexNode, repeated: boolean, out: Array<{ id: numb
  * enclosing body when it sits in a repeat or after a variable-length part, and
  * to the number of times that body itself runs otherwise.
  */
-function analysePattern(pattern: string): PatternRisk {
-  const unicode = compilePattern(pattern)?.unicode ?? false;
+function analysePattern(pattern: string, forceUnicode: boolean): PatternRisk {
+  const unicode = forceUnicode || (compilePattern(pattern)?.unicode ?? false);
   stepsLeft = MAX_ANALYSIS_STEPS;
   try {
     const parser = new PatternParser(pattern, unicode);
@@ -1318,6 +1318,9 @@ function safeLength(exponent: number, bits: number): number {
 
 const verdicts = new Map<string, PatternRisk>();
 const compiled = new Map<string, RegExp | null>();
+/** Same caches for patterns compiled with the `u` flag (HTML `pattern` attributes). */
+const unicodeVerdicts = new Map<string, PatternRisk>();
+const unicodeCompiled = new Map<string, RegExp | null>();
 const MAX_CACHE = 256;
 
 function remember<T>(cache: Map<string, T>, key: string, value: T): T {
@@ -1331,11 +1334,13 @@ function remember<T>(cache: Map<string, T>, key: string, value: T): T {
  * characters (any length when omitted), or `null` when it is safe to run.
  * Exponential patterns are refused for every length; polynomial patterns
  * (quadratic and above) only for strings longer than their safe length.
- * Verdicts are cached per pattern.
+ * Verdicts are cached per pattern. `unicode` analyses the pattern as compiled by
+ * `compilePattern(pattern, true)`.
  */
-export function patternRisk(pattern: string, length?: number): string | null {
-  let risk = verdicts.get(pattern);
-  if (risk === undefined) risk = remember(verdicts, pattern, analysePattern(pattern));
+export function patternRisk(pattern: string, length?: number, unicode = false): string | null {
+  const cache = unicode ? unicodeVerdicts : verdicts;
+  let risk = cache.get(pattern);
+  if (risk === undefined) risk = remember(cache, pattern, analysePattern(pattern, unicode));
   if (risk.unanalysable) return "too complex to analyse";
   if (risk.exponential) return "exponential backtracking: nested quantifier or overlapping alternatives";
   const limit = safeLength(risk.exponent, risk.bits ?? 0);
@@ -1359,9 +1364,13 @@ function needsUnicode(pattern: string): boolean {
  * 1.6.0, unless they use `\p{...}`, `\P{...}` or `\u{...}` (which need the `u`
  * flag, and are invalid when the `u` compile fails rather than silently read as
  * literal text) or are only valid with `u`. Returns `null` for invalid patterns.
+ *
+ * `unicode` always compiles with `u`: used for patterns that came from an HTML
+ * `pattern` attribute, which browsers match per code point (`v` flag).
  */
-export function compilePattern(pattern: string): RegExp | null {
-  const hit = compiled.get(pattern);
+export function compilePattern(pattern: string, unicode = false): RegExp | null {
+  const cache = unicode ? unicodeCompiled : compiled;
+  const hit = cache.get(pattern);
   if (hit !== undefined) return hit;
   const attempt = (flags: string): RegExp | null => {
     try {
@@ -1370,6 +1379,7 @@ export function compilePattern(pattern: string): RegExp | null {
       return null;
     }
   };
-  const re = needsUnicode(pattern) ? attempt("u") : (attempt("") ?? attempt("u"));
-  return remember(compiled, pattern, re);
+  const re =
+    unicode || needsUnicode(pattern) ? attempt("u") : (attempt("") ?? attempt("u"));
+  return remember(cache, pattern, re);
 }
