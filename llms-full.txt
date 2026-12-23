@@ -1,4 +1,4 @@
-# dom2mcp v1.7.0 — Complete Reference
+# dom2mcp v1.7.1 — Complete Reference
 
 Zero-dependency TypeScript bridge connecting any React 18/19 or web application to Chrome WebMCP (`document.modelContext`, legacy `navigator.modelContext` fallback, + declarative `<form toolname="..." tooldescription="...">`), a zero-dependency local stdio MCP CLI (`npx dom2mcp mcp <url>`), and non-Chrome browser AI agents (`window.__DOM2MCP__` + `dom2mcp/playwright`).
 
@@ -130,7 +130,7 @@ const unregister = scanDeclarativeTools({
 });
 ```
 
-- Derives strict JSON Schemas (`additionalProperties: false`) from `<input>`, `<textarea>`, `<select>`, radio groups, checkbox groups, `required`, `min`/`max`, `minlength`/`maxlength`, `pattern` (exported anchored as `^(?:pattern)$`, the way browsers apply HTML patterns; dropped when invalid), `<label>`, legacy `[toolparamtitle]` (removed from Chrome in 148; copied into the schema `title`), and `[toolparamdescription]`.
+- Derives strict JSON Schemas (`additionalProperties: false`) from `<input>`, `<textarea>`, `<select>`, radio groups, checkbox groups, `required`, `min`/`max`, `minlength`/`maxlength`, `pattern` (exported anchored as `^(?:pattern)$`, the way browsers apply HTML patterns, and validated per code point like the browser's `v` flag; dropped when invalid or when it needs `v`-only syntax such as `[\p{L}--[a-z]]`), `<label>`, legacy `[toolparamtitle]` (removed from Chrome in 148; copied into the schema `title`), and `[toolparamdescription]`.
 - `agentInvoked` / `respondWith` are attached by a `window` capture listener, so document/ancestor capture handlers (and React) see them, and a handler that stops propagation does not hide the submit from the result.
 - `observe: true`: a `MutationObserver` on `root` registers forms added later, unregisters removed/renamed forms, and re-registers a form whose controls changed; cleanup disconnects it.
 - `emitActivityEvents: true` (only when native WebMCP is absent): sets `data-tool-form-active` on the form and `data-tool-submit-active` on its submit button while the agent fills it (stand-ins for Chrome's `:tool-form-active` / `:tool-submit-active`), dispatches `toolactivated` on `window` (event has `toolName`), clears on submit/reset, and dispatches `toolcancel` on reset.

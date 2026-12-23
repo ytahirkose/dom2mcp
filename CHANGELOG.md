@@ -7,6 +7,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.7.1] - 2026-12-23
+
+### Security
+- **ReDoS guard and regex modifiers**: inside `(?s:...)`, `.` also matches line terminators, but the guard analysed it as "any character except a line terminator". `^(?s:(.|\n)*)y$` was accepted and backtracked exponentially on engines that support modifiers (Chrome 125+, Node 23+; 24 newlines took 115 ms, doubling with each one). The guard now follows `(?s:...)` and `(?m:...)` (where `^` is a line start, not an anchor) exactly.
+- **`sanitizeAgentOutput` CPU use on page-supplied output**: several steps were quadratic or worse in the input size:
+  - sensitive-key matching was cubic in the number of words in a key (an 8,000-character key took 34 s);
+  - the JWT detector restarted at every `-` (`"eyJ-"` repeated over 200 KB took 17 s);
+  - unterminated `<!--` (400 KB: 14 s), unclosed `<script>` blocks and nested `<scr<script>ipt>` were also slow;
+  - typed arrays and Buffers were fully expanded before the output budget applied (20 MB: 5 s).
+  All of these are now linear (milliseconds on the same inputs). HTML removal gives the same result as 1.7.0 (200,000-input differential fuzz). Text that still reassembles tags after 16 removal passes has every remaining `<` escaped.
+- **`sanitizeAgentOutput` HTML scrubbing** now scans start tags the way the HTML tokenizer does. Handlers previously survived in browser-parsed output in these cases:
+  - bogus comments (`<?x <a title="?><img src=x onerror=...>">`);
+  - raw-text elements (`<xmp>`, `<textarea>`, `<noembed>`) whose closing tag sat inside a quoted value;
+  - `<` in unquoted values (`<a onclick=... title=x<y>`);
+  - stray quotes in attribute names (`<a onclick=... x">`);
+  - tag names such as `<my_el onclick=...>`.
+  `<` and `>` inside quoted attribute values are now written as `&lt;` / `&gt;`, which the browser reads as the same value. Also blocked:
+  - SVG `<set>`/`<animate>` `to`/`from`/`by`/`values` script URLs;
+  - Markdown autolinks (`<javascript:...>`);
+  - backslash-escaped schemes (`[x](javascript\:...)`);
+  - reference definitions inside block quotes and list items (`> [x]: javascript:...`).
+- **`redactedPlaceholder`**: a custom placeholder containing `$&` or `$'` re-inserted the secret it replaced (it was used as a replacement pattern). It is now inserted literally.
+
+### Fixed
+- **Declarative HTML `pattern`s were checked with different flags than the browser.** Browsers compile them with `v` (per code point), but `validateArgs` compiled them without flags. Values the form accepts were refused with `VALIDATION_ERROR`, for example `.{1,3}` on two emoji or `[^a]` on one emoji. Patterns that need `v`-only syntax (`[\p{L}--[a-z]]`) were advertised but made every call fail. Patterns derived from HTML are now compiled and analysed with `u`. Patterns that only work with `v` are no longer advertised; the browser still checks them on submit. Plain JSON Schema patterns keep the 1.6.0 flag policy.
+- **`useAgentAction` `formProps`**: when only one checkbox of a group was checked, or one option of a `<select multiple>` was selected, an array property received a string. The tool's own schema then rejected the submit. Array items were also never coerced (`z.array(z.number())` received strings). Properties whose schema type is `array` now always get an array, and each entry is coerced with the `items` schema.
+- **`sanitizeAgentOutput` truncation**: a `maxOutputChars` below 15 returned the 15-character `... [TRUNCATED]` marker, which is longer than the limit. Cuts could also split a surrogate pair. Both are fixed for `maxOutputChars` and `maxTotalChars`.
+
+### Behaviour changes
+- `sanitizeAgentOutput` no longer redacts a JWT glued directly to a preceding `-` (`x-eyJ...`). Detection starts only at the beginning of a run of base64url characters, which keeps it linear.
+- `sanitizeAgentOutput` writes `<` / `>` inside quoted HTML attribute values as `&lt;` / `&gt;`. It no longer removes text that only looked like a handler inside an unquoted value (`<img/src=x/onerror=...>`, where `onerror=...` is part of `src` for the browser).
+- Declarative forms: see Fixed. Values with characters outside the BMP now validate the way the browser does, and `v`-only patterns are no longer advertised.
+
+### Changed
+- Dev dependencies: `typescript-eslint` 8.76.0 (supersedes Dependabot PR #4). No runtime dependency changes (there are none).
+- Docs: regex modifiers need engine support (Chrome 125+, Node 23+); on Node 22 a `(?i:...)` pattern is invalid and fails every call with `VALIDATION_ERROR`.
+
 ## [1.7.0] - 2026-12-23
 
 ### Security
