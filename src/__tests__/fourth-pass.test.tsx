@@ -147,5 +147,55 @@ describe("1.7.1 fourth review pass", () => {
         t: "😀".repeat(3) + "... [TRUNCATED]"
       });
     });
+
+    it("D6. HTML scrubbing follows the browser's tag parsing", () => {
+      // Parse the scrubbed output like a browser and look for live handlers / script URLs.
+      const live = (html: string): string[] => {
+        const doc = new DOMParser().parseFromString(`<body>${html}</body>`, "text/html");
+        const found: string[] = [];
+        for (const el of Array.from(doc.querySelectorAll("*"))) {
+          for (const attr of Array.from(el.attributes)) {
+            if (/^on/i.test(attr.name) || /^\s*javascript:/i.test(attr.value)) {
+              found.push(`${el.localName}[${attr.name}]`);
+            }
+          }
+        }
+        return found;
+      };
+      for (const payload of [
+        '<?x <a title="?><img src=x onerror=alert(1)>">',
+        '<!x <a title="><img src=x onerror=alert(1)>">',
+        '</ <a title="><img src=x onerror=alert(1)>">',
+        '<xmp><img title="</xmp><img src=x onerror=alert(1)>">',
+        '<textarea><img title="</textarea><img src=x onerror=alert(1)>">',
+        '<noembed><img title="</noembed><img src=x onerror=alert(1)>">',
+        "<a onclick=alert(1) title=x<y>click</a>",
+        '<a onclick=alert(1) x">click</a>',
+        "<img src=x onerror=alert(1) '>",
+        "<my_el onclick=alert(1)>click</my_el>",
+        "<x.y onclick=alert(1)>click</x.y>",
+        '<svg><a><set attributeName="href" to="javascript:alert(1)"/></a></svg>',
+        '<svg><a><animate attributeName="href" values="#a;javascript:alert(1)"/></a></svg>'
+      ]) {
+        const out = sanitizeAgentOutput(payload) as string;
+        expect(live(out), `${payload} -> ${out}`).toEqual([]);
+      }
+      // Unchanged where there was nothing to scrub; quoted `<`/`>` become entities.
+      expect(sanitizeAgentOutput('<a href="/x" title="a > b">ok</a>')).toBe('<a href="/x" title="a &gt; b">ok</a>');
+      expect(sanitizeAgentOutput("<svg/onload=alert(1)>")).toBe("<svg>");
+      // An unquoted value runs to whitespace or `>`: here `onerror=...` is part of src.
+      expect(sanitizeAgentOutput("<img/src=x/onerror=alert(1)>")).toBe("<img/src=x/onerror=alert(1)>");
+      expect(sanitizeAgentOutput("if a <b and c> d")).toBe("if a <b and c> d");
+    });
+
+    it("D7. Markdown autolinks, escaped schemes and nested reference definitions are blocked", () => {
+      expect(sanitizeAgentOutput("see <javascript:alert(1)> or <https://example.com>")).toBe(
+        "see <#blocked> or <https://example.com>"
+      );
+      expect(sanitizeAgentOutput("[x](javascript\\:alert(1))")).toBe("[x](#blocked)");
+      expect(sanitizeAgentOutput("> [x]: javascript:alert(1)\n\n[x]")).toBe("> [x]: #blocked\n\n[x]");
+      expect(sanitizeAgentOutput("- [x]: javascript:alert(1)")).toBe("- [x]: #blocked");
+      expect(sanitizeAgentOutput("> [x]: https://example.com")).toBe("> [x]: https://example.com");
+    });
   });
 });

@@ -66,7 +66,6 @@ const DANGEROUS_TAG_START_RE =
   /<(\/?)(script|style|noscript|template|iframe|frame|frameset|object|embed|applet|link|meta|base)\b/gi;
 
 // Matches any remaining start tag so its attributes can be scrubbed (including slash-separated `<svg/onload=...>` and quoted `<`/`>` inside attribute values).
-const START_TAG_RE = /<([a-zA-Z][a-zA-Z0-9:-]*)((?:[\s/](?:"[^"]*"|'[^']*'|[^<>"'])*)?)(\/?)>/g;
 const EVENT_HANDLER_NAME_RE = /^on[a-z0-9_-]*$/i;
 const URL_ATTR_NAMES = new Set([
   "href",
@@ -77,7 +76,12 @@ const URL_ATTR_NAMES = new Set([
   "data",
   "poster",
   "background",
-  "srcdoc"
+  "srcdoc",
+  // SVG <animate>/<set attributeName="href"> can set the link target from these.
+  "to",
+  "from",
+  "by",
+  "values"
 ]);
 // Markdown links/images whose target uses a script-capable scheme (including angle-bracketed URLs).
 const MARKDOWN_SCRIPT_SCHEME =
@@ -90,8 +94,13 @@ const MARKDOWN_SCRIPT_LINK_RE = new RegExp(
 // balanced parentheses. CommonMark decodes HTML entities inside destinations, so the
 // destination is re-checked with `isScriptUrl()` (which decodes entities) below.
 const MARKDOWN_INLINE_DEST_RE = /(\]\(\s*)(<[^>\n]*>|(?:[^()\s]|\([^()\s]*\))+)/g;
-// Markdown link reference definitions: `[label]: destination`.
-const MARKDOWN_REF_DEF_RE = /^( {0,3}\[[^\]\n]+\]:[ \t]*(?:\n[ \t]*)?)(<[^>\n]*>|\S+)/gm;
+// Markdown link reference definitions: `[label]: destination`, also inside block
+// quotes and list items (`> [x]: ...`, `- [x]: ...`). Markers and whitespace
+// alternate, so the prefix is unambiguous (no backtracking blow-up).
+const MARKDOWN_REF_DEF_RE =
+  /^((?:[ \t]*(?:>|[-+*]|\d{1,9}[.)]))*[ \t]*\[[^\]\n]+\]:[ \t]*(?:\n[ \t]*)?)(<[^>\n]*>|\S+)/gm;
+// CommonMark autolinks: `<scheme:...>`.
+const MARKDOWN_AUTOLINK_RE = /<([A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*)>/g;
 const SCRIPT_URL_SCHEME_RE =
   /^(?:javascript:|vbscript:|data:(?:text\/html|image\/svg\+xml|application\/xhtml\+xml))/i;
 const UNSAFE_URL_PLACEHOLDER = "#blocked";
@@ -223,98 +232,116 @@ function decodeNumericEntitiesForCheck(text: string): string {
 
 function isScriptUrl(rawValue: string): boolean {
   const unquoted = rawValue.replace(/^["']|["']$/g, "");
-  const decoded = decodeNumericEntitiesForCheck(unquoted);
+  // Markdown removes backslash escapes before ASCII punctuation (`javascript\:`).
+  const decoded = decodeNumericEntitiesForCheck(unquoted).replace(
+    /\\([!-/:-@[-`{-~])/g,
+    "$1"
+  );
   // Browsers ignore ASCII whitespace / control chars inside the scheme.
   // eslint-disable-next-line no-control-regex
   const compact = decoded.replace(/[\u0000-\u0020]+/g, "");
   return SCRIPT_URL_SCHEME_RE.test(compact);
 }
 
+const HTML_SPACE_RE = /[\t\n\f\r ]/;
+
+/**
+ * Scrubs the attributes of every start tag, following the HTML tokenizer's tag
+ * states (so the browser sees the same attributes): a tag starts with `<` and an
+ * ASCII letter, its name runs to whitespace, `/` or `>`, attribute names run to
+ * whitespace, `/`, `>` or `=`, quotes only delimit a value right after `=`, and
+ * `<` inside names or unquoted values is ordinary text. Event-handler attributes
+ * are dropped, script URLs in URL attributes are replaced, and `<` / `>` inside
+ * quoted values are re-emitted as `&lt;` / `&gt;` (the same attribute value for
+ * the browser), so a value cannot end a bogus comment or a raw-text element
+ * such as `<xmp>` / `<textarea>` early and smuggle in a tag. A tag that is not
+ * closed before the end of the text is left as is (browsers drop it).
+ */
 function scrubTagAttributes(text: string): string {
-  return text.replace(
-    START_TAG_RE,
-    (match, tagName: string, attrs: string | undefined, selfClose: string) => {
-      if (!attrs) return match;
-      let cleaned = "";
-      let i = 0;
-      const len = attrs.length;
-
-      while (i < len) {
-        const sepStart = i;
-        while (i < len && /[\s/]/.test(attrs[i]!)) {
-          i += 1;
-        }
-        const sep = attrs.slice(sepStart, i);
-        if (i >= len) {
-          cleaned += sep;
-          break;
-        }
-
-        const nameStart = i;
-        while (i < len && !/[\s=/>]/.test(attrs[i]!)) {
-          i += 1;
-        }
-        const attrName = attrs.slice(nameStart, i);
-        if (!attrName) {
-          cleaned += sep + attrs[i]!;
-          i += 1;
-          continue;
-        }
-
-        const wsAfterNameStart = i;
-        while (i < len && /\s/.test(attrs[i]!)) {
-          i += 1;
-        }
-        const wsAfterName = attrs.slice(wsAfterNameStart, i);
-
-        let eqAndValue = "";
-        let rawValue: string | undefined;
-        if (i < len && attrs[i] === "=") {
-          const eqStart = i;
-          i += 1;
-          while (i < len && /\s/.test(attrs[i]!)) {
-            i += 1;
-          }
-          const eqPrefix = attrs.slice(eqStart, i);
-          if (i < len && (attrs[i] === '"' || attrs[i] === "'")) {
-            const quote = attrs[i]!;
-            const valStart = i;
-            i += 1;
-            while (i < len && attrs[i] !== quote) {
-              i += 1;
-            }
-            if (i < len) {
-              i += 1;
-            }
-            rawValue = attrs.slice(valStart, i);
-          } else {
-            const valStart = i;
-            while (i < len && !/\s/.test(attrs[i]!)) {
-              i += 1;
-            }
-            rawValue = attrs.slice(valStart, i);
-          }
-          eqAndValue = eqPrefix + rawValue;
-        }
-
-        if (EVENT_HANDLER_NAME_RE.test(attrName)) {
-          continue;
-        }
-
-        if (
-          rawValue !== undefined &&
-          URL_ATTR_NAMES.has(attrName.toLowerCase()) &&
-          isScriptUrl(rawValue)
-        ) {
-          cleaned += `${sep}${attrName}${wsAfterName}="${UNSAFE_URL_PLACEHOLDER}"`;
-        } else {
-          cleaned += `${sep}${attrName}${wsAfterName}${eqAndValue}`;
-        }
-      }
-
-      return `<${tagName}${cleaned}${selfClose}>`;
+  let out = "";
+  let from = 0;
+  const n = text.length;
+  let lt = text.indexOf("<");
+  while (lt !== -1) {
+    const first = text.charCodeAt(lt + 1);
+    const isLetter = (first >= 0x41 && first <= 0x5a) || (first >= 0x61 && first <= 0x7a);
+    if (!isLetter) {
+      lt = text.indexOf("<", lt + 1);
+      continue;
     }
-  );
+    let i = lt + 1;
+    while (i < n && !HTML_SPACE_RE.test(text[i]!) && text[i] !== "/" && text[i] !== ">") i += 1;
+    let tag = text.slice(lt, i);
+    let closed = false;
+    while (i < n) {
+      const sepStart = i;
+      while (i < n && (HTML_SPACE_RE.test(text[i]!) || text[i] === "/")) i += 1;
+      const sep = text.slice(sepStart, i);
+      if (i >= n) break;
+      if (text[i] === ">") {
+        tag += sep + ">";
+        i += 1;
+        closed = true;
+        break;
+      }
+      // Attribute name (a leading `=` belongs to the name).
+      const nameStart = i;
+      i += 1;
+      while (i < n && !HTML_SPACE_RE.test(text[i]!) && !"/>=".includes(text[i]!)) i += 1;
+      const attrName = text.slice(nameStart, i);
+      const wsStart = i;
+      while (i < n && HTML_SPACE_RE.test(text[i]!)) i += 1;
+      const wsAfterName = text.slice(wsStart, i);
+      let eqAndValue = "";
+      let value: string | undefined;
+      if (text[i] === "=") {
+        const eqStart = i;
+        i += 1;
+        while (i < n && HTML_SPACE_RE.test(text[i]!)) i += 1;
+        const eq = text.slice(eqStart, i);
+        const quote = text[i];
+        if (quote === '"' || quote === "'") {
+          const close = text.indexOf(quote, i + 1);
+          if (close < 0) {
+            i = n;
+            break;
+          }
+          value = text.slice(i + 1, close);
+          eqAndValue = eq + quote + value.replace(/</g, "&lt;").replace(/>/g, "&gt;") + quote;
+          i = close + 1;
+        } else {
+          const valueStart = i;
+          while (i < n && !HTML_SPACE_RE.test(text[i]!) && text[i] !== ">") i += 1;
+          value = text.slice(valueStart, i);
+          eqAndValue = eq + value;
+        }
+      } else {
+        // No value: the whitespace after the name is the next separator.
+        i = wsStart;
+      }
+      if (EVENT_HANDLER_NAME_RE.test(attrName)) continue;
+      if (
+        value !== undefined &&
+        URL_ATTR_NAMES.has(attrName.toLowerCase()) &&
+        isScriptUrlList(attrName, value)
+      ) {
+        tag += `${sep}${attrName}${wsAfterName}="${UNSAFE_URL_PLACEHOLDER}"`;
+        continue;
+      }
+      tag += sep + attrName + (value === undefined ? "" : wsAfterName + eqAndValue);
+    }
+    if (!closed) break; // unterminated tag: leave the rest unchanged
+    out += text.slice(from, lt) + tag;
+    from = i;
+    lt = text.indexOf("<", i);
+  }
+  return from === 0 ? text : out + text.slice(from);
+}
+
+/** SVG animation `values` is a `;`-separated list; every entry can become the href. */
+function isScriptUrlList(attrName: string, value: string): boolean {
+  if (attrName.toLowerCase() === "values") return value.split(";").some((part) => isScriptUrl(part));
+  return isScriptUrl(value);
 }
 
 function setOwnProperty(target: Record<string, unknown>, key: string, value: unknown): void {
@@ -408,7 +435,10 @@ function stripHtml(raw: string): string {
     return isScriptUrl(inner) ? `${prefix}${UNSAFE_URL_PLACEHOLDER}` : match;
   };
   text = text.replace(MARKDOWN_INLINE_DEST_RE, blockScriptDestination);
-  return text.replace(MARKDOWN_REF_DEF_RE, blockScriptDestination);
+  text = text.replace(MARKDOWN_REF_DEF_RE, blockScriptDestination);
+  return text.replace(MARKDOWN_AUTOLINK_RE, (match: string, url: string) =>
+    isScriptUrl(url) ? `<${UNSAFE_URL_PLACEHOLDER}>` : match
+  );
 }
 
 function sanitizeString(raw: string, opts: SanitizeStringOptions): string {
