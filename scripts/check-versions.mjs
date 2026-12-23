@@ -3,7 +3,8 @@
 import { readFileSync } from "node:fs";
 
 const root = new URL("../", import.meta.url);
-const { version } = JSON.parse(readFileSync(new URL("package.json", root), "utf8"));
+const pkg = JSON.parse(readFileSync(new URL("package.json", root), "utf8"));
+const { version } = pkg;
 const [major, minor] = version.split(".");
 
 /** [file, required substrings] */
@@ -36,6 +37,14 @@ for (const [file, required] of checks) {
     const server = JSON.parse(text);
     if (server.version !== version || server.packages?.[0]?.version !== version) {
       problems.push(`server.json: version must be ${version}`);
+    }
+    // MCP Registry schema (2025-12-11): description is 1-100 characters, and the
+    // npm package's mcpName must equal the server name.
+    if (typeof server.description !== "string" || server.description.length > 100) {
+      problems.push("server.json: description must be at most 100 characters");
+    }
+    if (server.name !== pkg.mcpName) {
+      problems.push(`server.json: name "${server.name}" must equal package.json mcpName "${pkg.mcpName}"`);
     }
     continue;
   }
