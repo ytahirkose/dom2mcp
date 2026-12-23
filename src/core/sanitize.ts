@@ -42,14 +42,28 @@ const DEFAULT_MAX_TOTAL_CHARS = 32_000;
 const DEFAULT_REDACTED_PLACEHOLDER = "[REDACTED]";
 const TRUNCATION_SUFFIX = "... [TRUNCATED]";
 
-// Matches HTML comments <!--...-->
-const HTML_COMMENT_RE = /<!--[\s\S]*?-->/g;
+/** Most passes of the repeat-until-stable tag removal (nested `<scr<script>ipt>`). */
+const MAX_TAG_REMOVAL_PASSES = 16;
 
 // Matches active-content blocks (<script>, <style>, <noscript>, <template>, <iframe>,
 // <frame>, <frameset>, <object>, <embed>, <applet>) plus stray opening/closing tags and
 // void tags that can load resources or alter navigation (<link>, <meta>, <base>).
-const DANGEROUS_TAG_BLOCK_RE =
-  /<(script|style|noscript|template|iframe|frame|frameset|object|embed|applet)\b[^>]*>[\s\S]*?<\/\1\s*>|<\/?(script|style|noscript|template|iframe|frame|frameset|object|embed|applet|link|meta|base)\b[^>]*>/gi;
+// Removed by removeDangerousTags() with a linear scan (the equivalent regex
+// `<(name)\b[^>]*>[\s\S]*?<\/\1\s*>|<\/?(name)\b[^>]*>` is quadratic on unclosed tags).
+const DANGEROUS_BLOCK_TAGS = new Set([
+  "script",
+  "style",
+  "noscript",
+  "template",
+  "iframe",
+  "frame",
+  "frameset",
+  "object",
+  "embed",
+  "applet"
+]);
+const DANGEROUS_TAG_START_RE =
+  /<(\/?)(script|style|noscript|template|iframe|frame|frameset|object|embed|applet|link|meta|base)\b/gi;
 
 // Matches any remaining start tag so its attributes can be scrubbed (including slash-separated `<svg/onload=...>` and quoted `<`/`>` inside attribute values).
 const START_TAG_RE = /<([a-zA-Z][a-zA-Z0-9:-]*)((?:[\s/](?:"[^"]*"|'[^']*'|[^<>"'])*)?)(\/?)>/g;
@@ -89,7 +103,10 @@ const INVISIBLE_UNICODE_RE =
 // Value-level secret detectors applied before truncation.
 const PEM_PRIVATE_KEY_RE =
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g;
-const JWT_TOKEN_RE = /\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{2,}\b/g;
+// Starts only at the beginning of a run of base64url characters (a `\b` start
+// retried at every `-` made "eyJ-eyJ-..." quadratic).
+const JWT_TOKEN_RE =
+  /(^|[^A-Za-z0-9_-])(eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{2,})\b/g;
 const BEARER_TOKEN_RE = /\bBearer\s+[A-Za-z0-9._~+/=-]{6,}/gi;
 const OPENAI_KEY_RE = /\bsk-[A-Za-z0-9_-]{10,}\b/g;
 const GITHUB_CLASSIC_TOKEN_RE = /\bgh[pousr]_[A-Za-z0-9]{12,}\b/g;
@@ -128,6 +145,8 @@ function normalizeKey(key: string): { compact: string; words: string[] } {
   };
 }
 
+const longestPattern = new WeakMap<Set<string>, number>();
+
 function isSensitiveKey(key: string, sensitiveSet: Set<string>): boolean {
   const { compact, words } = normalizeKey(key);
   if (sensitiveSet.has(key.toLowerCase()) || sensitiveSet.has(compact)) {
@@ -140,10 +159,18 @@ function isSensitiveKey(key: string, sensitiveSet: Set<string>): boolean {
     }
   }
 
-  // Match multi-word combinations (e.g. "user_api_key" -> "apikey", "userCreditCard" -> "creditcard")
+  // Match multi-word combinations (e.g. "user_api_key" -> "apikey", "userCreditCard" -> "creditcard").
+  // A combination longer than the longest pattern cannot match, which keeps this
+  // linear in the key length (keys can come from page data).
+  let maxLength = longestPattern.get(sensitiveSet);
+  if (maxLength === undefined) {
+    maxLength = 0;
+    for (const pattern of sensitiveSet) maxLength = Math.max(maxLength, pattern.length);
+    longestPattern.set(sensitiveSet, maxLength);
+  }
   for (let start = 0; start < words.length; start += 1) {
     let joined = words[start]!;
-    for (let end = start + 1; end < words.length; end += 1) {
+    for (let end = start + 1; end < words.length && joined.length < maxLength; end += 1) {
       joined += words[end]!;
       if (sensitiveSet.has(joined)) {
         return true;
@@ -155,18 +182,21 @@ function isSensitiveKey(key: string, sensitiveSet: Set<string>): boolean {
 }
 
 function redactStringSecrets(text: string, placeholder: string): string {
+  // Replacement functions, not strings: a custom placeholder such as "<$&>" must
+  // not be read as a replacement pattern (which would re-insert the secret).
+  const literal = (): string => placeholder;
   return text
     .replace(URL_BASIC_AUTH_RE, (_match, protocol: string) => `${protocol}${placeholder}@`)
-    .replace(PEM_PRIVATE_KEY_RE, placeholder)
-    .replace(JWT_TOKEN_RE, placeholder)
-    .replace(BEARER_TOKEN_RE, placeholder)
-    .replace(STRIPE_KEY_RE, placeholder)
-    .replace(OPENAI_KEY_RE, placeholder)
-    .replace(SLACK_TOKEN_RE, placeholder)
-    .replace(GOOGLE_API_KEY_RE, placeholder)
-    .replace(GITHUB_PAT_RE, placeholder)
-    .replace(GITHUB_CLASSIC_TOKEN_RE, placeholder)
-    .replace(AWS_ACCESS_KEY_RE, placeholder);
+    .replace(PEM_PRIVATE_KEY_RE, literal)
+    .replace(JWT_TOKEN_RE, (_match, before: string) => `${before}${placeholder}`)
+    .replace(BEARER_TOKEN_RE, literal)
+    .replace(STRIPE_KEY_RE, literal)
+    .replace(OPENAI_KEY_RE, literal)
+    .replace(SLACK_TOKEN_RE, literal)
+    .replace(GOOGLE_API_KEY_RE, literal)
+    .replace(GITHUB_PAT_RE, literal)
+    .replace(GITHUB_CLASSIC_TOKEN_RE, literal)
+    .replace(AWS_ACCESS_KEY_RE, literal);
 }
 
 function decodeNumericEntitiesForCheck(text: string): string {
@@ -296,14 +326,81 @@ function setOwnProperty(target: Record<string, unknown>, key: string, value: unk
   });
 }
 
+/** Removes `<!--...-->` comments (an unterminated `<!--` is left as is). Linear. */
+function removeHtmlComments(text: string): string {
+  let out = "";
+  let from = 0;
+  for (;;) {
+    const open = text.indexOf("<!--", from);
+    if (open < 0) break;
+    const close = text.indexOf("-->", open + 4);
+    if (close < 0) break;
+    out += text.slice(from, open);
+    from = close + 3;
+  }
+  return from === 0 ? text : out + text.slice(from);
+}
+
+/**
+ * One pass of active-content removal: `<name ...>...</name>` blocks for the block
+ * tags (closing tag matched case-insensitively), otherwise single opening or
+ * closing tags (`<link>`, `<meta>`, `<base>`, stray `<script>` / `</iframe>`).
+ * Same result as the regex it replaces, but linear: the next `>` and each
+ * block's next closing tag are looked up at most once per position.
+ */
+function removeDangerousTags(text: string): string {
+  let out = "";
+  let from = 0;
+  let gtAt = -2; // cached text.indexOf(">", p) for p <= gtAt; -1 = none left
+  const nextGt = (p: number): number => {
+    if (gtAt === -1 || (gtAt >= p && gtAt !== -2)) return gtAt;
+    gtAt = text.indexOf(">", p);
+    return gtAt;
+  };
+  const closeAt = new Map<string, { at: number; end: number }>();
+  const nextClose = (name: string, p: number): { at: number; end: number } => {
+    const cached = closeAt.get(name);
+    if (cached && (cached.at === -1 || cached.at >= p)) return cached;
+    const re = new RegExp(`<\\/${name}\\s*>`, "gi");
+    re.lastIndex = p;
+    const m = re.exec(text);
+    const found = m ? { at: m.index, end: m.index + m[0].length } : { at: -1, end: -1 };
+    closeAt.set(name, found);
+    return found;
+  };
+  DANGEROUS_TAG_START_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = DANGEROUS_TAG_START_RE.exec(text)) !== null) {
+    const start = m.index;
+    const gt = nextGt(start + m[0].length);
+    if (gt < 0) break; // every remaining tag needs a `>`
+    const name = m[2]!.toLowerCase();
+    let end = gt + 1;
+    if (!m[1] && DANGEROUS_BLOCK_TAGS.has(name)) {
+      const close = nextClose(name, end);
+      if (close.at >= 0) end = close.end;
+    }
+    out += text.slice(from, start);
+    from = end;
+    DANGEROUS_TAG_START_RE.lastIndex = end;
+  }
+  return from === 0 ? text : out + text.slice(from);
+}
+
 function stripHtml(raw: string): string {
-  let text = raw.replace(HTML_COMMENT_RE, "");
+  let text = removeHtmlComments(raw);
   let previous: string;
+  let passes = 0;
   // Repeat until stable so nested/obfuscated constructs (e.g. "<scr<script>ipt>") cannot reassemble.
   do {
     previous = text;
-    text = text.replace(DANGEROUS_TAG_BLOCK_RE, "");
-  } while (text !== previous);
+    text = removeDangerousTags(text);
+    passes += 1;
+  } while (text !== previous && passes < MAX_TAG_REMOVAL_PASSES);
+  if (text !== previous) {
+    // Still reassembling after many passes (adversarial nesting): neutralise every tag.
+    text = text.replace(/</g, "&lt;");
+  }
   text = scrubTagAttributes(text);
   text = text.replace(MARKDOWN_SCRIPT_LINK_RE, `$1${UNSAFE_URL_PLACEHOLDER}`);
   const blockScriptDestination = (match: string, prefix: string, dest: string): string => {
@@ -329,10 +426,21 @@ function sanitizeString(raw: string, opts: SanitizeStringOptions): string {
     text = redactStringSecrets(text, opts.placeholder);
   }
   if (opts.maxOutputChars > 0 && text.length > opts.maxOutputChars) {
-    const sliceLimit = Math.max(0, opts.maxOutputChars - TRUNCATION_SUFFIX.length);
-    text = text.slice(0, sliceLimit) + TRUNCATION_SUFFIX;
+    text = truncate(text, opts.maxOutputChars);
   }
   return text;
+}
+
+/** Cuts `text` before index `end`, never between the two halves of a surrogate pair. */
+function sliceWhole(text: string, end: number): string {
+  const code = text.charCodeAt(end - 1);
+  return text.slice(0, code >= 0xd800 && code <= 0xdbff ? end - 1 : end);
+}
+
+/** Shortens `text` to at most `limit` characters, with the truncation marker when it fits. */
+function truncate(text: string, limit: number): string {
+  if (limit < TRUNCATION_SUFFIX.length) return sliceWhole(text, limit);
+  return sliceWhole(text, limit - TRUNCATION_SUFFIX.length) + TRUNCATION_SUFFIX;
 }
 
 function consumeStringBudget(text: string, budget: TreeBudget): string {
@@ -350,16 +458,22 @@ function consumeStringBudget(text: string, budget: TreeBudget): string {
   if (available === 0) {
     return "";
   }
-  if (available >= TRUNCATION_SUFFIX.length) {
-    return text.slice(0, available - TRUNCATION_SUFFIX.length) + TRUNCATION_SUFFIX;
-  }
-  return text.slice(0, available);
+  return truncate(text, available);
 }
 
 function consumeScalarBudget(serializedLength: number, budget: TreeBudget): void {
   if (budget.limit > 0 && Number.isFinite(budget.limit)) {
     budget.used += serializedLength;
   }
+}
+
+/**
+ * Index entries of a typed array (or Buffer), produced lazily: the same entries
+ * as `Object.entries`, but the output budget stops the loop before a large
+ * array is materialised.
+ */
+function* typedArrayEntries(view: ArrayLike<unknown>): Generator<[string, unknown]> {
+  for (let i = 0; i < view.length; i += 1) yield [String(i), view[i]];
 }
 
 function sanitizeValue(
@@ -447,8 +561,10 @@ function sanitizeValue(
       return out;
     }
 
-    const entries: Array<[string, unknown]> =
-      value instanceof Map
+    const entries: Iterable<[string, unknown]> =
+      ArrayBuffer.isView(value) && !(value instanceof DataView)
+        ? typedArrayEntries(value as unknown as ArrayLike<unknown>)
+        : value instanceof Map
         ? Array.from(value.entries()).map(([k, v]) => [String(k), v])
         : value instanceof Error
           ? [

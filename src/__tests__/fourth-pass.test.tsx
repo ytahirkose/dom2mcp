@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { patternRisk } from "../core/redos";
-import { createAgentBridge, scanDeclarativeTools, validateArgs } from "../index";
+import { createAgentBridge, sanitizeAgentOutput, scanDeclarativeTools, validateArgs } from "../index";
 
 // Regex modifiers (`(?s:…)`, `(?i:…)`) need V8 >= 12.5 (Node 23+, Chrome 125+). On
 // older engines such patterns are invalid and rejected as invalid instead.
@@ -90,6 +90,62 @@ describe("1.7.1 fourth review pass", () => {
       expect(props.b!.pattern).toBe("^(?:[a-z]+)$");
       stop();
       bridge.destroy();
+    });
+  });
+
+  describe("sanitizeAgentOutput", () => {
+    const timed = (fn: () => unknown): number => {
+      const started = performance.now();
+      fn();
+      return performance.now() - started;
+    };
+
+    it("D3. stays linear on adversarial keys and strings", () => {
+      // Sensitive-key matching was cubic in the number of words in a key.
+      const key = "a_".repeat(2000);
+      expect(timed(() => sanitizeAgentOutput({ [key]: 1 }, { maxTotalChars: 0 }))).toBeLessThan(250);
+      for (const text of [
+        "eyJ-".repeat(20_000), // JWT detector restarted at every `-`
+        "<!--".repeat(20_000), // unterminated comments
+        "<script>".repeat(15_000), // unclosed blocks
+        "<scr".repeat(6_000) + "<script>" + "ipt>".repeat(6_000) // one reassembly per pass
+      ]) {
+        expect(timed(() => sanitizeAgentOutput(text, { maxTotalChars: 0 })), text.slice(0, 8)).toBeLessThan(250);
+      }
+      const big = new Uint8Array(5_000_000);
+      expect(timed(() => sanitizeAgentOutput({ big }))).toBeLessThan(250);
+    });
+
+    it("D3b. same redaction and HTML results as before", () => {
+      const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl";
+      expect(sanitizeAgentOutput(`token ${jwt}.`)).toBe("token [REDACTED].");
+      expect(sanitizeAgentOutput(`(${jwt})`)).toBe("([REDACTED])");
+      expect(sanitizeAgentOutput({ user_api_key: "x", userCreditCardNo: "y", secretary: "z" })).toEqual({
+        user_api_key: "[REDACTED]",
+        userCreditCardNo: "[REDACTED]",
+        secretary: "z"
+      });
+      expect(sanitizeAgentOutput("a<!-- c -->b<SCRIPT x>bad()</script >c<scr<script>ipt>d<link rel=x><!-- open")).toBe(
+        "abcd<!-- open"
+      );
+      expect(sanitizeAgentOutput(new Uint8Array([1, 2]))).toEqual({ 0: 1, 1: 2 });
+    });
+
+    it("D4. a custom placeholder is inserted literally", () => {
+      const out = sanitizeAgentOutput("key sk-abcdefghijklmnop and Bearer abcdefghijk end", {
+        redactedPlaceholder: "<$&$'>"
+      });
+      expect(out).toBe("key <$&$'> and <$&$'> end");
+    });
+
+    it("D5. truncation respects the limit and never splits a surrogate pair", () => {
+      expect(sanitizeAgentOutput("hello world", { maxOutputChars: 5 })).toBe("hello");
+      const cut = sanitizeAgentOutput("ab" + "😀".repeat(20), { maxOutputChars: 18 }) as string;
+      expect(cut.length).toBeLessThanOrEqual(18);
+      expect(cut).toBe("ab... [TRUNCATED]");
+      expect(sanitizeAgentOutput({ t: "😀".repeat(40) }, { maxTotalChars: 30 })).toEqual({
+        t: "😀".repeat(3) + "... [TRUNCATED]"
+      });
     });
   });
 });
