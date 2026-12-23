@@ -34,7 +34,7 @@ function startServer(page: unknown = { evaluate: async () => [] }) {
 
 const flush = () => new Promise((resolve) => setTimeout(resolve, 20));
 
-describe("1.6.1 third review pass", () => {
+describe("1.7.0 third review pass", () => {
   describe("ReDoS guard", () => {
     const a = (n: number, tail = "!") => "a".repeat(n) + tail;
     const rejected = async (pattern: string, value: string) => {

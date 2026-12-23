@@ -1,6 +1,6 @@
 {
   "name": "dom2mcp",
-  "version": "1.6.1",
+  "version": "1.7.0",
   "mcpName": "io.github.ytahirkose/dom2mcp",
   "description": "Make any React or web app controllable by Chrome WebMCP (document.modelContext) and browser AI agents in 1 line — with schema validation, human approval guards, output sanitization, a local MCP server CLI, Vercel AI SDK tools, Playwright helpers, and a non-Chrome fallback.",
   "type": "module",

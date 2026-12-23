@@ -88,7 +88,7 @@ describe("v1.6.0 second review pass", () => {
         ["^(\\d|x)+$", "12x3"],
         ["^(a|b)*c$", "ababc"],
         ["^\\d{5}$", "12345"],
-        // Unambiguous (1.6.1 guard): rejected by the 1.6.0 heuristic, safe to run.
+        // Unambiguous (1.7.0 guard): rejected by the 1.6.0 heuristic, safe to run.
         ["^(a|ab)+$", "aab"],
         ["^(|a)*$", "aa"]
       ];

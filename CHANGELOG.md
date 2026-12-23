@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [1.6.1] - 2026-12-23
+## [1.7.0] - 2026-12-23
 
 ### Security
 - **ReDoS guard rewritten** (`src/core/redos.ts`). The 1.6.0 guard was a heuristic over the pattern text and missed several exponential forms: bounded repeats of an ambiguous group (`^(a+){2,100}b$`, `^(a|a){1,100}$`, `^(a{1,30}){1,10}$`, `^(a{1,2})+$`), sequences of individually small ambiguities (`^(a|a){10}(a|a){10}(a|a){8}$`: 14 s on 29 characters; `a{0,3}` repeated 14 times; `a?` x30 then `a{30}`), wide overlapping alternations (`^x{70}(?:a|a|a|a|a|a|a|a){10}$`: 19 s on 81 characters), quantifiers with zero-padded counts (`{0000000000000000000002,}`), and lookarounds re-run inside a loop (`^(?:(?!.*password.*=).)*$`: 8 s on 7 KB). The guard now parses the pattern, builds a position automaton (bounded repeats unrolled, `(a*)*`-style parallel loops kept) and measures its ambiguity:
