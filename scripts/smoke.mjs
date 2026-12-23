@@ -55,6 +55,11 @@ const redosF = await esm.validateArgs(
   { v: `${"\f".repeat(40)}!` }
 );
 if (redosF.success || Date.now() - redosStarted > 500) fail("ReDoS-prone \\f pattern was not rejected quickly");
+const redosBounded = await cjs.validateArgs(
+  { type: "object", properties: { v: { type: "string", pattern: "^(a+){2,100}b$" } } },
+  { v: "a".repeat(40) }
+);
+if (redosBounded.success || Date.now() - redosStarted > 500) fail("ReDoS-prone bounded repeat was not rejected quickly");
 const disjoint = await esm.validateArgs(
   { type: "object", properties: { v: { type: "string", pattern: "^([a-z]|[0-9])+$" } } },
   { v: "abc123" }
