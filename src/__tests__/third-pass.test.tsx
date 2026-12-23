@@ -349,6 +349,76 @@ describe("1.6.1 third review pass", () => {
   });
 
   describe("CLI tool metadata", () => {
+    it("L4b. cleans input/output schema strings and property names, strips more invisible characters, caps schema size", async () => {
+      const hidden = "\u00AD\u061C\u115F\u1160\u180E\u3164\uFFA0\uFFF9\uFFFB\u{E0100}\u{E01EF}\u{E0041}\u202E";
+      const tools = [
+        {
+          name: "a_tool",
+          title: "a".repeat(254) + "😀b",
+          description: `one\u2028two${hidden} 👩\u200D💻 ❤\uFE0F`,
+          inputSchema: {
+            type: "object",
+            properties: {
+              [`q${hidden}`]: {
+                type: "string",
+                title: `Query\u2029${hidden}`,
+                description: `hidden${hidden}` + "Z".repeat(10_000),
+                enum: [`x${hidden}`],
+                pattern: "^[^\u00AD]+$"
+              }
+            },
+            required: [`q${hidden}`]
+          },
+          outputSchema: { type: "object", description: `out${hidden}` }
+        },
+        {
+          name: "big_tool",
+          description: "x",
+          inputSchema: {
+            type: "object",
+            properties: Object.fromEntries(
+              Array.from({ length: 40 }, (_, i) => [`p${i}`, { type: "string", description: "d".repeat(4000) }])
+            )
+          }
+        },
+        {
+          name: "deep_tool",
+          description: "x",
+          inputSchema: JSON.parse("{\"items\":".repeat(40) + "{}" + "}".repeat(40))
+        }
+      ];
+      const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+      try {
+        const res = await handleMcpMessage(
+          { jsonrpc: "2.0", id: 1, method: "tools/list" },
+          { page: { evaluate: async () => tools } as unknown as PlaywrightPageLike }
+        );
+        const listed = (res?.result as { tools: Array<Record<string, unknown>> }).tools;
+        expect(listed.map((t) => t.name)).toEqual(["a_tool", "dom2mcp_get_context"]);
+        const tool = listed[0]! as {
+          title: string;
+          description: string;
+          inputSchema: { properties: Record<string, Record<string, unknown>>; required: string[] };
+          outputSchema: { description: string };
+        };
+        expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(tool.title)).toBe(false);
+        expect(tool.title).toBe("a".repeat(254) + "\u2026");
+        expect(tool.description).toBe("one\ntwo 👩\u200D💻 ❤\uFE0F");
+        expect(Object.keys(tool.inputSchema.properties)).toEqual(["q"]);
+        expect(tool.inputSchema.required).toEqual(["q"]);
+        const q = tool.inputSchema.properties.q!;
+        expect(q.title).toBe("Query\n");
+        expect((q.description as string).startsWith("hiddenZZZ")).toBe(true);
+        expect(q.description).toHaveLength(4096);
+        expect(q.enum).toEqual(["x"]);
+        expect(q.pattern).toBe("^[^\u00AD]+$");
+        expect(tool.outputSchema.description).toBe("out");
+        expect(stderr).toHaveBeenCalledTimes(2);
+      } finally {
+        stderr.mockRestore();
+      }
+    });
+
     it("L4. drops invalid tool names, strips hidden characters and caps titles/descriptions", async () => {
       const tools = [
         {

@@ -1030,36 +1030,82 @@ function isPlainJsonObject(value: unknown): value is Record<string, unknown> {
 const TOOL_NAME_RE = /^[a-zA-Z0-9._-]{1,128}$/;
 const MAX_TOOL_TITLE_LENGTH = 256;
 const MAX_TOOL_DESCRIPTION_LENGTH = 4096;
+/** Longest string kept inside an input/output schema (descriptions, enum values, ...). */
+const MAX_SCHEMA_STRING_LENGTH = 4096;
+/** Largest input/output schema (serialized JSON, UTF-16 code units) forwarded to the client. */
+const MAX_TOOL_SCHEMA_SIZE = 64 * 1024;
+const MAX_TOOL_SCHEMA_DEPTH = 32;
 /**
- * Removed from page-supplied tool titles/descriptions before they reach the MCP
- * client: C0/C1 controls (except tab and newline in descriptions), zero-width
- * space, LRM/RLM, bidi embeddings/overrides/isolates, word joiner and invisible
- * operators, BOM, and Unicode tag characters (used for "ASCII smuggling").
- * ZWJ/ZWNJ and variation selectors stay: emoji and many scripts need them.
+ * Removed from page-supplied tool text (titles, descriptions, and the strings
+ * and property names of input/output schemas) before it reaches the MCP client:
+ * C0/C1 controls (except tab and newline in descriptions), soft hyphen, Arabic
+ * letter mark, Hangul fillers, Mongolian vowel separator, zero-width space,
+ * LRM/RLM, bidi embeddings/overrides/isolates, word joiner and invisible
+ * operators, BOM, interlinear annotation characters, Unicode tag characters
+ * (used for "ASCII smuggling") and the supplementary variation selectors
+ * VS17-VS256 (used for "variation-selector smuggling"). ZWJ/ZWNJ and VS1-VS16
+ * stay: emoji and many scripts need them.
  */
 const HIDDEN_TEXT_RE =
-  // eslint-disable-next-line no-control-regex -- stripping control characters is the point
-  /[\u0000-\u0008\u000B-\u001F\u007F-\u009F\u200B\u200E\u200F\u202A-\u202E\u2060-\u206F\uFEFF\u{E0000}-\u{E007F}]/gu;
+  // eslint-disable-next-line no-control-regex, no-misleading-character-class -- stripping these characters (one at a time) is the point
+  /[\u0000-\u0008\u000B-\u001F\u007F-\u009F\u00AD\u061C\u115F\u1160\u180E\u200B\u200E\u200F\u202A-\u202E\u2060-\u206F\u3164\uFEFF\uFFA0\uFFF9-\uFFFB\u{E0000}-\u{E007F}\u{E0100}-\u{E01EF}]/gu;
 
 function cleanToolText(text: unknown, maxLength: number, keepLineBreaks: boolean): string {
   let out = typeof text === "string" ? text.replace(HIDDEN_TEXT_RE, "") : "";
-  if (!keepLineBreaks) out = out.replace(/[\t\n]+/g, " ");
-  if (out.length > maxLength) out = `${out.slice(0, maxLength - 1)}\u2026`;
+  out = keepLineBreaks ? out.replace(/[\u2028\u2029]/g, "\n") : out.replace(/[\t\n\u2028\u2029]+/g, " ");
+  if (out.length > maxLength) {
+    let cut = maxLength - 1;
+    // Never split a surrogate pair.
+    const last = out.charCodeAt(cut - 1);
+    if (last >= 0xd800 && last <= 0xdbff) cut -= 1;
+    out = `${out.slice(0, cut)}\u2026`;
+  }
   return out;
+}
+
+class ToolSchemaRejected extends Error {}
+
+/**
+ * Cleans every string value and property name of a page-supplied schema like
+ * tool descriptions (`pattern` values are kept: changing them would change
+ * validation). Throws `ToolSchemaRejected` for schemas that are too deep or too
+ * large.
+ */
+function cleanToolSchema(value: unknown, depth = 0): unknown {
+  if (depth > MAX_TOOL_SCHEMA_DEPTH) throw new ToolSchemaRejected("too deep");
+  if (typeof value === "string") return cleanToolText(value, MAX_SCHEMA_STRING_LENGTH, true);
+  if (Array.isArray(value)) return value.map((item) => cleanToolSchema(item, depth + 1));
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(value)) {
+      const name = cleanToolText(key, MAX_TOOL_TITLE_LENGTH, false);
+      out[name] = key === "pattern" && typeof item === "string" ? item : cleanToolSchema(item, depth + 1);
+    }
+    return out;
+  }
+  return value;
 }
 
 function toMcpToolDescriptor(tool: RegisteredToolInfo) {
   const title = cleanToolText(tool.title, MAX_TOOL_TITLE_LENGTH, false);
+  const inputSchema = cleanToolSchema(
+    tool.inputSchema && typeof tool.inputSchema === "object"
+      ? tool.inputSchema
+      : { type: "object", properties: {} },
+  );
+  // MCP requires `outputSchema` to describe an object; other shapes are omitted.
+  const outputSchema = isObjectOutputSchema(tool.outputSchema)
+    ? cleanToolSchema(tool.outputSchema)
+    : undefined;
+  if (JSON.stringify([inputSchema, outputSchema ?? null]).length > MAX_TOOL_SCHEMA_SIZE) {
+    throw new ToolSchemaRejected("too large");
+  }
   return {
     name: tool.name,
     ...(title ? { title } : {}),
     description: cleanToolText(tool.description, MAX_TOOL_DESCRIPTION_LENGTH, true),
-    inputSchema:
-      tool.inputSchema && typeof tool.inputSchema === "object"
-        ? tool.inputSchema
-        : { type: "object", properties: {} },
-    // MCP requires `outputSchema` to describe an object; other shapes are omitted.
-    ...(isObjectOutputSchema(tool.outputSchema) ? { outputSchema: tool.outputSchema } : {}),
+    inputSchema,
+    ...(outputSchema !== undefined ? { outputSchema } : {}),
     annotations: {
       readOnlyHint: Boolean(tool.readOnlyHint),
       destructiveHint: Boolean(tool.destructive),
@@ -1193,16 +1239,24 @@ async function processMcpRequestWithPage(
       const page = await resolvePage();
       const pageTools = await getPageTools(page);
       rememberAdvertisedOutputSchemas(page, pageTools);
-      const exposed = pageTools
-        .filter((t) => {
-          if (t.name === CONTEXT_TOOL_NAME) return false;
-          if (typeof t.name === "string" && TOOL_NAME_RE.test(t.name)) return true;
+      const exposed = pageTools.flatMap((t) => {
+        if (t.name === CONTEXT_TOOL_NAME) return [];
+        if (typeof t.name !== "string" || !TOOL_NAME_RE.test(t.name)) {
           process.stderr.write(
             `[dom2mcp] Skipping page tool with an invalid name: ${JSON.stringify(String(t.name)).slice(0, 80)}\n`,
           );
-          return false;
-        })
-        .map(toMcpToolDescriptor);
+          return [];
+        }
+        try {
+          return [toMcpToolDescriptor(t)];
+        } catch (err) {
+          if (!(err instanceof ToolSchemaRejected)) throw err;
+          process.stderr.write(
+            `[dom2mcp] Skipping page tool ${t.name}: input/output schema ${err.message} (limit ${MAX_TOOL_SCHEMA_SIZE} characters, depth ${MAX_TOOL_SCHEMA_DEPTH})\n`,
+          );
+          return [];
+        }
+      });
       // Deterministic order (by name) so clients can cache / diff tool lists.
       const tools = [...exposed, BUILTIN_GET_CONTEXT_TOOL].sort((a, b) =>
         a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
