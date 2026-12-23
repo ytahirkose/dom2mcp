@@ -65,6 +65,16 @@ const disjoint = await esm.validateArgs(
   { v: "abc123" }
 );
 if (!disjoint.success) fail("disjoint class alternation was rejected");
+const redosSequence = await esm.validateArgs(
+  { type: "object", properties: { v: { type: "string", pattern: "^(a|a){10}(a|a){10}(a|a){8}$" } } },
+  { v: "a".repeat(28) + "!" }
+);
+if (redosSequence.success || Date.now() - redosStarted > 1000) fail("ReDoS-prone sequence was not rejected quickly");
+const delimited = await cjs.validateArgs(
+  { type: "object", properties: { v: { type: "string", pattern: "^(\\d+\\.){3}\\d+$" } } },
+  { v: "192.168.0.1" }
+);
+if (!delimited.success) fail("delimited repeat (\\d+\\.){3}\\d+ was rejected");
 const scrubbed = cjs.sanitizeAgentOutput({ password: "p", html: "<scr\u200Bipt>x</script>[a](java&#115;cript:x)" });
 if (scrubbed.password !== "[REDACTED]" || /script|javascript/i.test(scrubbed.html)) fail("sanitizer regression");
 
