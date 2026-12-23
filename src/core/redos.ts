@@ -30,7 +30,8 @@
  * `(\d+\.){3}\d+`, are unambiguous and accepted. Constructs that are not regular
  * are over-approximated: backreferences as an optional copy of the group (or
  * "any text" when the group is still open), `\p{...}` as any character,
- * `(?i:...)` as case-insensitive for every letter. Anything the analysis cannot
+ * `(?i:...)` as case-insensitive for every letter (`(?s:...)` and `(?m:...)` are
+ * followed exactly). Anything the analysis cannot
  * finish within its step budget is rejected.
  *
  * Not a proof of safety: the exponential check is exact only for the regular
@@ -155,6 +156,10 @@ const QUANTIFIER_RE = /\{(\d+)(?:,(\d*))?\}/y;
 class PatternParser {
   private i = 0;
   private icase = false;
+  /** Inside `(?s:...)`: `.` also matches line terminators. */
+  private dotAll = false;
+  /** Inside `(?m:...)`: `^` matches after every line terminator, so it does not anchor. */
+  private multiline = false;
   /** Lookaround bodies, analysed as separate patterns (`look` nodes point here). */
   readonly lookarounds: RegexNode[] = [];
   /** Set when the pattern has an assertion that can fail (`$`, `\b`, lookaround, inner `^`). */
@@ -253,14 +258,15 @@ class PatternParser {
     const ch = this.src[this.i]!;
     if (ch === "^" || ch === "$") {
       this.i += 1;
-      if (ch === "$") this.assertions = true;
-      return ch === "^" ? { k: "bol" } : EPS;
+      if (ch === "^" && !this.multiline) return { k: "bol" };
+      this.assertions = true;
+      return EPS;
     }
     if (ch === "(") return this.parseGroup();
     if (ch === "[") return this.setNode(this.parseClass());
     if (ch === ".") {
       this.i += 1;
-      return { k: "set", set: complementRanges(LINE_TERMINATOR_RANGES) };
+      return { k: "set", set: this.dotAll ? ALL : complementRanges(LINE_TERMINATOR_RANGES) };
     }
     if (ch === "\\") return this.parseEscape();
     return this.literal(this.readCodePoint());
@@ -272,6 +278,8 @@ class PatternParser {
     let look = false;
     let group = 0;
     const savedIcase = this.icase;
+    const savedDotAll = this.dotAll;
+    const savedMultiline = this.multiline;
     if (rest.startsWith("?:")) {
       this.i += 2;
     } else if (rest.startsWith("?=") || rest.startsWith("?!")) {
@@ -291,8 +299,16 @@ class PatternParser {
       m.lastIndex = this.i;
       const mod = m.exec(this.src);
       if (!mod) throw new Error("unknown group");
-      if (mod[1]!.includes("i")) this.icase = true;
-      else if (mod[2]?.includes("i")) this.icase = false;
+      // Modifiers (`(?ims-ims:...)`): `i` folds case, `s` lets `.` match line
+      // terminators, `m` turns `^` into a line-start assertion.
+      const on = mod[1]!;
+      const off = mod[2] ?? "";
+      if (on.includes("i")) this.icase = true;
+      else if (off.includes("i")) this.icase = false;
+      if (on.includes("s")) this.dotAll = true;
+      else if (off.includes("s")) this.dotAll = false;
+      if (on.includes("m")) this.multiline = true;
+      else if (off.includes("m")) this.multiline = false;
       this.i += mod[0].length;
     } else {
       group = ++this.groupCount;
@@ -301,6 +317,8 @@ class PatternParser {
     if (this.src[this.i] !== ")") throw new Error("missing )");
     this.i += 1;
     this.icase = savedIcase;
+    this.dotAll = savedDotAll;
+    this.multiline = savedMultiline;
     if (look) {
       this.assertions = true;
       this.lookarounds.push(body);
