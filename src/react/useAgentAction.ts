@@ -176,6 +176,10 @@ function coerceFieldValue(
   return rawVal;
 }
 
+function isPlainSchema(value: unknown): value is JsonSchemaObject {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 function extractFormArgs(
   form: HTMLFormElement | null | undefined,
   schemaProps?: Record<string, JsonSchemaObject>
@@ -191,9 +195,14 @@ function extractFormArgs(
     return {};
   }
 
+  const isArrayProp = (prop: JsonSchemaObject | undefined): boolean =>
+    prop?.type === "array" || (Array.isArray(prop?.type) && prop.type.includes("array"));
   const grouped = new Map<string, unknown[]>();
   for (const [key, rawVal] of formData.entries()) {
-    const coerced = coerceFieldValue(form, key, rawVal, schemaProps?.[key]);
+    const prop = schemaProps?.[key];
+    // For an array property each entry is one item: coerce it with the item schema.
+    const items = isArrayProp(prop) && isPlainSchema(prop!.items) ? prop!.items : undefined;
+    const coerced = coerceFieldValue(form, key, rawVal, isArrayProp(prop) ? items : prop);
     const list = grouped.get(key);
     if (list) {
       list.push(coerced);
@@ -207,7 +216,9 @@ function extractFormArgs(
     // defineProperty (not `args[key] = ...`) so a control named `__proto__`
     // becomes an own property instead of replacing the object's prototype.
     Object.defineProperty(args, key, {
-      value: values.length === 1 ? values[0] : values,
+      // An array property stays an array with a single entry (one checked box,
+      // one selected option).
+      value: values.length === 1 && !isArrayProp(schemaProps?.[key]) ? values[0] : values,
       enumerable: true,
       writable: true,
       configurable: true

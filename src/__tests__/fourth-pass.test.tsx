@@ -1,4 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { fireEvent, render, waitFor } from "@testing-library/react";
+import { z } from "zod";
+import { AgentProvider, useAgentAction } from "../react";
 import { patternRisk } from "../core/redos";
 import { createAgentBridge, sanitizeAgentOutput, scanDeclarativeTools, validateArgs } from "../index";
 
@@ -196,6 +199,43 @@ describe("1.7.1 fourth review pass", () => {
       expect(sanitizeAgentOutput("> [x]: javascript:alert(1)\n\n[x]")).toBe("> [x]: #blocked\n\n[x]");
       expect(sanitizeAgentOutput("- [x]: javascript:alert(1)")).toBe("- [x]: #blocked");
       expect(sanitizeAgentOutput("> [x]: https://example.com")).toBe("> [x]: https://example.com");
+    });
+  });
+
+  describe("React", () => {
+    it("D8. formProps keep array fields as arrays and coerce their items", async () => {
+      const bridge = createAgentBridge({ exposeGlobal: false, defaultConfirm: "never" });
+      const handler = vi.fn((args: unknown) => args);
+      function Form() {
+        const { formProps } = useAgentAction({
+          name: "pick",
+          description: "d",
+          declarative: false,
+          inputSchema: z.object({ tags: z.array(z.string()), qty: z.array(z.number()), note: z.string() }),
+          handler
+        });
+        return (
+          <form {...formProps} data-testid="f">
+            <input type="checkbox" name="tags" value="red" defaultChecked />
+            <input type="checkbox" name="tags" value="blue" />
+            <select name="qty" multiple defaultValue={["2"]}>
+              <option value="1">1</option>
+              <option value="2">2</option>
+            </select>
+            <input name="note" defaultValue="hi" />
+          </form>
+        );
+      }
+      const { getByTestId, unmount } = render(
+        <AgentProvider bridge={bridge}>
+          <Form />
+        </AgentProvider>
+      );
+      fireEvent.submit(getByTestId("f"));
+      await waitFor(() => expect(handler).toHaveBeenCalled());
+      expect(handler.mock.calls[0]![0]).toEqual({ tags: ["red"], qty: [2], note: "hi" });
+      unmount();
+      bridge.destroy();
     });
   });
 });
