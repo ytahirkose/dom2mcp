@@ -8,12 +8,12 @@
     "source": "github"
   },
   "websiteUrl": "https://ytahirkose.github.io/dom2mcp/",
-  "version": "1.6.0",
+  "version": "1.6.1",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "dom2mcp",
-      "version": "1.6.0",
+      "version": "1.6.1",
       "runtimeHint": "npx",
       "transport": {
         "type": "stdio"
@@ -44,6 +44,11 @@
         {
           "name": "DOM2MCP_CDP_TIMEOUT_MS",
           "description": "Per-command CDP timeout in milliseconds (default 120000)",
+          "isRequired": false
+        },
+        {
+          "name": "DOM2MCP_MAX_MESSAGE_BYTES",
+          "description": "Largest stdio JSON-RPC message accepted, in characters (default 16777216)",
           "isRequired": false
         }
       ]

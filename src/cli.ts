@@ -89,6 +89,7 @@ Environment:
   DOM2MCP_BROWSER_PATH / CHROME_PATH   Browser executable for the CDP fallback
   DOM2MCP_CDP_TIMEOUT_MS               Per-command CDP timeout (default 120000)
   DOM2MCP_BRIDGE_TIMEOUT_MS            Default for --wait
+  DOM2MCP_MAX_MESSAGE_BYTES            Max stdio JSON-RPC message size (default 16777216)
 
 Requirements:
   Node >= 18 with project-installed \`playwright\` / \`playwright-core\`, or

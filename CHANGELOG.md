@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.1] - 2026-12-23
+
+### Security
+- **ReDoS guard bypass with bounded quantifiers**: the 1.6.0 guard only looked at unbounded quantifiers (`*`, `+`, `{n,}`), so `^(a+){2,100}b$`, `^(a|a){1,100}$`, `^(a{1,30}){1,10}$` or `^(a{1,2})+$` passed it and blocked the page's main thread for seconds to minutes on about 40 characters of agent input. A repeated group is now rejected when its body is ambiguous (contains a variable-length quantifier or overlapping alternatives) and ambiguity ^ max-repeats exceeds 1024.
+- **CLI (`dom2mcp mcp`) unbounded stdio buffering**: a line without a newline was buffered without limit and rescanned from the start on every chunk (64 MiB: 5.3 s and 670 MB RSS; now 30 ms, then rejected). Messages longer than 16 MiB are discarded and answered with `-32600` (`DOM2MCP_MAX_MESSAGE_BYTES` raises the limit).
+
+### Behaviour changes
+- **More schema patterns rejected** (security fix above): for example `(a+){2}`, `(\d+\.){3}`, `(a+){2,100}`, `(a|a){1,100}`, `(a{1,10}){1,10}`, `(a{1,2})+`, `([a-z0-9-]{1,63}\.){1,127}`. Still allowed: `(\d{1,3}\.){3}`, `(ab?)+`, `(ab){2,5}`, `(a|b){1,10}`, `(a|a){1,10}`. Workarounds: unroll the group (`\d+\.\d+\.\d+\.\d+`), use small bounds (`(\d{1,9}\.){3}`) or a character class with a length bound (`[a-z0-9.-]{1,253}`).
+- **CLI**: requests whose `id` is an object, array or boolean get `-32600 Invalid Request` (with `id: null`) instead of a response echoing that id; a `tools/call` with such an id no longer bypasses the one-at-a-time call queue. `id: null` is still treated as a notification.
+
+### Fixed
+- `server.json` `description` was 124 characters; the MCP Registry schema (2025-12-11) allows 100, so publishing to the registry would fail. `check-versions` now checks the length and that `name` equals `package.json` `mcpName`.
+
+### Changed
+- CI: actions pinned by commit SHA to their current Node 24 majors (`checkout` v7, `setup-node` v7, `configure-pages` v6, `upload-pages-artifact` v5, `deploy-pages` v5; the Node 20 action runtime is gone from GitHub runners), `persist-credentials: false`, per-job permissions, timeouts, `npm ci --ignore-scripts`, `npm audit signatures`, and Node 22/24/26 for the full suite (Node 18/20 keep the smoke test of the built package).
+- Release: `.github/workflows/release.yml` publishes with npm trusted publishing (OIDC, provenance, no token; manual dispatch on the tag). `RELEASING.md` documents it and the Node support policy; Dependabot (npm + GitHub Actions, 7-day cooldown) added.
+- Docs: SECURITY.md lists GitHub private vulnerability reporting, the limits of the ReDoS heuristic (adjacent quantifiers such as `a*a*b` are not detected; use `maxLength`), declarative forms in user-generated HTML, and the CLI message limit.
+- Dev dependencies: `@types/node` 22.20.8, `@types/react` 19.3.4. No runtime dependency changes (there are none).
+
 ## [1.6.0] - 2026-12-22
 
 ### Security
