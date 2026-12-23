@@ -6,6 +6,7 @@ import type {
   ZodLikeSafeParseResult,
   ZodLikeSchema
 } from "../types";
+import { compilePattern, patternRisk } from "./redos";
 
 /**
  * Result of validating tool input arguments against an `AgentToolSchema`.
@@ -202,469 +203,6 @@ function isPlainRecordObject(value: unknown): value is Record<string, unknown> {
   if (!isPlainObject(value)) return false;
   const proto = Object.getPrototypeOf(value);
   return proto === Object.prototype || proto === null;
-}
-
-interface PatternQuantifier {
-  min: number;
-  /** `Infinity` for `*`, `+` and `{n,}`. */
-  max: number;
-  /** Source length, including a lazy `?` suffix. */
-  length: number;
-}
-
-/** Reads the quantifier (`*`, `+`, `?`, `{n}`, `{n,}`, `{n,m}`) at `idx`, if any. */
-function readQuantifierAt(pattern: string, idx: number): PatternQuantifier | null {
-  const ch = pattern[idx];
-  let q: PatternQuantifier | null = null;
-  if (ch === "*") q = { min: 0, max: Infinity, length: 1 };
-  else if (ch === "+") q = { min: 1, max: Infinity, length: 1 };
-  else if (ch === "?") q = { min: 0, max: 1, length: 1 };
-  else if (ch === "{") {
-    const match = /^\{(\d+)(,(\d*))?\}/.exec(pattern.slice(idx, idx + 24));
-    if (match) {
-      const min = Number(match[1]);
-      const max = match[2] === undefined ? min : match[3] === "" ? Infinity : Number(match[3]);
-      q = { min, max, length: match[0].length };
-    }
-  }
-  if (q && pattern[idx + q.length] === "?") q.length += 1; // lazy
-  return q;
-}
-
-/**
- * Upper bound on the number of ways a repeated group may be matched before
- * `hasUnsafeNestedQuantifier` rejects it (e.g. `(a|a){10}` = 2^10 is allowed,
- * `(a|a){11}` and `(a{1,10}){1,10}` are not).
- */
-const MAX_PATTERN_AMBIGUITY = 1024;
-
-interface PatternGroupState {
-  start: number;
-  hasUnboundedQuantifier: boolean;
-  /**
-   * Product of the repetition ranges of the quantified atoms inside the group
-   * (`a{1,3}` = 3, `a+` = Infinity, `a?` = 1): roughly how many ways the group
-   * body can split the same input. 1 means fixed-width.
-   */
-  variability: number;
-  /** This group or a nested group has an alternation whose branches can overlap. */
-  overlap: boolean;
-}
-
-/** Inclusive UTF-16 / code-point ranges, sorted and non-overlapping. */
-type CharRanges = Array<[number, number]>;
-
-const MAX_CODE_POINT = 0x10ffff;
-const DIGIT_RANGES: CharRanges = [[0x30, 0x39]];
-const WORD_RANGES: CharRanges = [
-  [0x30, 0x39],
-  [0x41, 0x5a],
-  [0x5f, 0x5f],
-  [0x61, 0x7a]
-];
-const SPACE_RANGES: CharRanges = [
-  [0x09, 0x0d],
-  [0x20, 0x20],
-  [0xa0, 0xa0],
-  [0x1680, 0x1680],
-  [0x2000, 0x200a],
-  [0x2028, 0x2029],
-  [0x202f, 0x202f],
-  [0x205f, 0x205f],
-  [0x3000, 0x3000],
-  [0xfeff, 0xfeff]
-];
-const LINE_TERMINATOR_RANGES: CharRanges = [
-  [0x0a, 0x0a],
-  [0x0d, 0x0d],
-  [0x2028, 0x2029]
-];
-
-function normalizeRanges(ranges: CharRanges): CharRanges {
-  const sorted = ranges.map((r) => [r[0], r[1]] as [number, number]).sort((a, b) => a[0] - b[0]);
-  const out: CharRanges = [];
-  for (const r of sorted) {
-    const last = out[out.length - 1];
-    if (last && r[0] <= last[1] + 1) {
-      if (r[1] > last[1]) last[1] = r[1];
-    } else {
-      out.push(r);
-    }
-  }
-  return out;
-}
-
-function complementRanges(ranges: CharRanges): CharRanges {
-  const out: CharRanges = [];
-  let next = 0;
-  for (const [lo, hi] of normalizeRanges(ranges)) {
-    if (lo > next) out.push([next, lo - 1]);
-    next = Math.max(next, hi + 1);
-  }
-  if (next <= MAX_CODE_POINT) out.push([next, MAX_CODE_POINT]);
-  return out;
-}
-
-function rangesIntersect(a: CharRanges, b: CharRanges): boolean {
-  for (const [alo, ahi] of a) {
-    for (const [blo, bhi] of b) {
-      if (alo <= bhi && blo <= ahi) return true;
-    }
-  }
-  return false;
-}
-
-/**
- * Reads one regex escape (`text[0] === "\\"`) as a set of characters, using the
- * no-flag (Annex B) semantics `validateArgs` compiles patterns with. Returns
- * `null` for escapes that are not a single character class (`\b` outside a
- * class, backreferences, `\k`, `\p`, unknown letter escapes) — callers treat
- * `null` as "unknown, may overlap".
- */
-function readEscapeSet(
-  text: string,
-  inClass: boolean
-): { set: CharRanges; length: number } | null {
-  const next = text[1];
-  if (next === undefined) return null;
-  const single = (code: number, length = 2) => ({ set: [[code, code]] as CharRanges, length });
-  switch (next) {
-    case "d":
-      return { set: DIGIT_RANGES, length: 2 };
-    case "D":
-      return { set: complementRanges(DIGIT_RANGES), length: 2 };
-    case "w":
-      return { set: WORD_RANGES, length: 2 };
-    case "W":
-      return { set: complementRanges(WORD_RANGES), length: 2 };
-    case "s":
-      return { set: SPACE_RANGES, length: 2 };
-    case "S":
-      return { set: complementRanges(SPACE_RANGES), length: 2 };
-    case "f":
-      return single(0x0c);
-    case "v":
-      return single(0x0b);
-    case "t":
-      return single(0x09);
-    case "n":
-      return single(0x0a);
-    case "r":
-      return single(0x0d);
-    case "b":
-      return inClass ? single(0x08) : null;
-    case "0":
-      return /[0-9]/.test(text[2] ?? "") ? null : single(0);
-    case "x": {
-      const hex = /^[0-9a-fA-F]{2}/.exec(text.slice(2));
-      return hex ? single(parseInt(hex[0], 16), 4) : null;
-    }
-    case "u": {
-      const hex = /^[0-9a-fA-F]{4}/.exec(text.slice(2));
-      return hex ? single(parseInt(hex[0], 16), 6) : null;
-    }
-    case "c": {
-      const letter = text[2];
-      return letter !== undefined && /[A-Za-z]/.test(letter)
-        ? single(letter.charCodeAt(0) % 32, 3)
-        : null;
-    }
-    default:
-      // Identity escapes are only unambiguous for non-alphanumeric characters
-      // (`\.`, `\-`, `\/`); letters and digits mean something else or nothing.
-      if (/[A-Za-z0-9]/.test(next)) return null;
-      return single(next.codePointAt(0)!, next.length + 1);
-  }
-}
-
-/** Reads a `[...]` class (`text[0] === "["`) as a character set. */
-function readClassSet(text: string): { set: CharRanges; length: number } | null {
-  let i = 1;
-  let negate = false;
-  if (text[i] === "^") {
-    negate = true;
-    i += 1;
-  }
-  const ranges: CharRanges = [];
-  const readItem = (): { set: CharRanges; single?: number } | null => {
-    if (text[i] === "\\") {
-      const esc = readEscapeSet(text.slice(i), true);
-      if (!esc) return null;
-      i += esc.length;
-      const only = esc.set.length === 1 && esc.set[0]![0] === esc.set[0]![1];
-      return only ? { set: esc.set, single: esc.set[0]![0] } : { set: esc.set };
-    }
-    const code = text.codePointAt(i)!;
-    i += code > 0xffff ? 2 : 1;
-    return { set: [[code, code]], single: code };
-  };
-  // In JavaScript `[]` matches nothing and `[^]` matches everything.
-  while (i < text.length && text[i] !== "]") {
-    const first = readItem();
-    if (!first) return null;
-    if (text[i] === "-" && i + 1 < text.length && text[i + 1] !== "]") {
-      i += 1;
-      const second = readItem();
-      if (!second) return null;
-      if (first.single !== undefined && second.single !== undefined) {
-        if (first.single > second.single) return null;
-        ranges.push([first.single, second.single]);
-      } else {
-        // Annex B: `[\d-z]` is the union of `\d`, `-` and `z`.
-        ranges.push(...first.set, [0x2d, 0x2d], ...second.set);
-      }
-      continue;
-    }
-    ranges.push(...first.set);
-  }
-  if (i >= text.length) return null;
-  const set = normalizeRanges(ranges);
-  return { set: negate ? complementRanges(set) : set, length: i + 1 };
-}
-
-/** Index of the `)` closing the group that opens at `text[0] === "("`, or -1. */
-function findGroupEnd(text: string): number {
-  let depth = 0;
-  let inClass = false;
-  for (let i = 0; i < text.length; i += 1) {
-    const c = text[i]!;
-    if (c === "\\") {
-      i += 1;
-      continue;
-    }
-    if (inClass) {
-      if (c === "]") inClass = false;
-      continue;
-    }
-    if (c === "[") inClass = true;
-    else if (c === "(") depth += 1;
-    else if (c === ")") {
-      depth -= 1;
-      if (depth === 0) return i;
-    }
-  }
-  return -1;
-}
-
-/** Splits regex source at top-level `|` (outside groups and classes). */
-function splitTopLevelAlternatives(body: string): string[] {
-  const branches: string[] = [];
-  let depth = 0;
-  let inClass = false;
-  let current = "";
-  for (let i = 0; i < body.length; i += 1) {
-    const c = body[i]!;
-    if (c === "\\") {
-      current += c + (body[i + 1] ?? "");
-      i += 1;
-      continue;
-    }
-    if (inClass) {
-      if (c === "]") inClass = false;
-      current += c;
-      continue;
-    }
-    if (c === "[") inClass = true;
-    else if (c === "(") depth += 1;
-    else if (c === ")") depth -= 1;
-    else if (c === "|" && depth === 0) {
-      branches.push(current);
-      current = "";
-      continue;
-    }
-    current += c;
-  }
-  branches.push(current);
-  return branches;
-}
-
-const CAPTURE_PREFIX_RE = /^\?(?::|<[A-Za-z_$][\w$]*>)/;
-const ASSERTION_PREFIX_RE = /^\?(?:[=!]|<[=!])/;
-
-/**
- * Set of characters a match of `branch` can start with at any position after
- * the start of the input, or `null` when that cannot be determined (empty
- * branch, optional first atom, lookaround, backreference, `\b`, `\p{...}`).
- * A branch starting with `^` or `$` only matches at the start (no `m` flag) or
- * consumes nothing, so it contributes the empty set: it can be ambiguous at most
- * once and cannot cause exponential backtracking.
- */
-function firstCharSet(branch: string, depth = 0): CharRanges | null {
-  if (branch.length === 0 || depth > 32) return null;
-  const ch = branch[0]!;
-  if (ch === "^" || ch === "$") return [];
-  let set: CharRanges | null;
-  let length: number;
-  if (ch === "\\") {
-    const esc = readEscapeSet(branch, false);
-    if (!esc) return null;
-    set = esc.set;
-    length = esc.length;
-  } else if (ch === "[") {
-    const cls = readClassSet(branch);
-    if (!cls) return null;
-    set = cls.set;
-    length = cls.length;
-  } else if (ch === ".") {
-    set = complementRanges(LINE_TERMINATOR_RANGES);
-    length = 1;
-  } else if (ch === "(") {
-    const end = findGroupEnd(branch);
-    if (end < 0) return null;
-    let inner = branch.slice(1, end);
-    if (ASSERTION_PREFIX_RE.test(inner)) return null;
-    const prefix = CAPTURE_PREFIX_RE.exec(inner);
-    if (prefix) inner = inner.slice(prefix[0].length);
-    else if (inner.startsWith("?")) return null; // modifiers or unknown syntax
-    const union: CharRanges = [];
-    for (const alt of splitTopLevelAlternatives(inner)) {
-      const altSet = firstCharSet(alt, depth + 1);
-      if (!altSet) return null;
-      union.push(...altSet);
-    }
-    set = normalizeRanges(union);
-    length = end + 1;
-  } else if ("|)*+?{".includes(ch)) {
-    return null;
-  } else {
-    const code = branch.codePointAt(0)!;
-    set = [[code, code]];
-    length = code > 0xffff ? 2 : 1;
-  }
-  // An optional first atom (`a?`, `a*`, `a{0,2}`) means the branch can start
-  // with whatever follows it, so the first character is unknown.
-  if (/^(?:[?*]|\{0[,}])/.test(branch.slice(length))) return null;
-  return set;
-}
-
-/** Inline modifier groups such as `(?i:...)` change matching; analysis bails out. */
-const MODIFIER_GROUP_RE = /\(\?(?:[A-Za-z]+(?:-[A-Za-z]*)?|-[A-Za-z]+):/;
-
-/**
- * Splits group content at top-level `|` and reports whether two alternatives can
- * start with the same character. Under an unbounded quantifier such overlap
- * (`(a|a)*`, `(a|ab)+`, `(\w|\d)*`) causes exponential backtracking.
- */
-function hasOverlappingAlternation(content: string, assumeOverlap = false): boolean {
-  let body = content;
-  const prefix = /^\?(?:[:=!]|<[=!]|<[A-Za-z_$][\w$]*>)/.exec(body);
-  if (prefix) body = body.slice(prefix[0].length);
-
-  const branches = splitTopLevelAlternatives(body);
-  if (branches.length < 2) return false;
-  if (assumeOverlap) return true;
-
-  const sets = branches.map((branch) => firstCharSet(branch));
-  for (let i = 0; i < sets.length; i += 1) {
-    for (let j = i + 1; j < sets.length; j += 1) {
-      const a = sets[i]!;
-      const b = sets[j]!;
-      if (!a || !b || rangesIntersect(a, b)) return true;
-    }
-  }
-  return false;
-}
-
-/**
- * Conservative ReDoS heuristic for developer-supplied JSON Schema `pattern`s that
- * are run against agent-controlled input: rejects nested unbounded quantifiers
- * (`(a+)+`) and unbounded-quantified groups whose alternatives can start with the
- * same character (`(a|a)*`, `(a|ab)+`, `(\w|\d)*`), judged by intersecting the
- * first-character sets of the alternatives (see `firstCharSet`). Disjoint
- * alternations such as `(foo|bar)+`, `([a-z]|[0-9])+` or `(\d|\s)+` are allowed.
- * Bounded repeats count too: a group whose body is ambiguous (contains a
- * variable-length quantifier or overlapping alternatives) is rejected when
- * ambiguity ^ max-repeats exceeds `MAX_PATTERN_AMBIGUITY` (`(a+){2}`,
- * `(a|a){1,100}`, `(a{1,10}){1,10}`, `(a{1,2})+`); `(\d{1,3}\.){3}` is allowed.
- * Adjacent quantifiers outside a repeated group (`a*a*b`, `.*.*=`) are not
- * detected: their cost is polynomial in the input length, so bound it with
- * `maxLength`.
- */
-function hasUnsafeNestedQuantifier(pattern: string): boolean {
-  const stack: PatternGroupState[] = [];
-  let inCharClass = false;
-  let lastPopped: PatternGroupState | null = null;
-  // `(?i:...)` makes `a` and `A` overlap; treat every alternation as overlapping.
-  const assumeOverlap = MODIFIER_GROUP_RE.test(pattern);
-
-  const multiplyInto = (factor: number): void => {
-    const top = stack[stack.length - 1];
-    if (top && factor > 1) top.variability = Math.min(Infinity, top.variability * factor);
-  };
-  // A group that is not followed by a quantifier contributes its own variability.
-  const flushPopped = (): void => {
-    if (lastPopped) multiplyInto(lastPopped.variability);
-    lastPopped = null;
-  };
-
-  for (let i = 0; i < pattern.length; i += 1) {
-    const ch = pattern[i]!;
-    if (inCharClass) {
-      if (ch === "\\") i += 1;
-      else if (ch === "]") inCharClass = false;
-      continue;
-    }
-    const quantifier = readQuantifierAt(pattern, i);
-    if (quantifier) {
-      const { min, max } = quantifier;
-      if (lastPopped) {
-        if (max === Infinity && (lastPopped.hasUnboundedQuantifier || lastPopped.overlap)) {
-          return true;
-        }
-        // Bounded repetition of an ambiguous body: `(a+){2,100}`, `(a|a){1,100}`,
-        // `(a{1,30}){1,10}`. The cost grows like body-ambiguity ^ max-repeats.
-        const body = Math.max(
-          lastPopped.hasUnboundedQuantifier ? Infinity : lastPopped.variability,
-          lastPopped.overlap ? 2 : 1
-        );
-        if (max >= 2 && body > 1 && Math.pow(body, max) > MAX_PATTERN_AMBIGUITY) {
-          return true;
-        }
-        multiplyInto(body > 1 ? Math.pow(body, max) : max - min + 1);
-      } else if (max !== 1 || min !== 0) {
-        // `x?` stays 1 so `(ab?)+` (the documented rewrite of `(a|ab)+`) is allowed.
-        multiplyInto(max - min + 1);
-      }
-      if (max === Infinity && stack.length > 0) {
-        stack[stack.length - 1]!.hasUnboundedQuantifier = true;
-      }
-      lastPopped = null;
-      i += quantifier.length - 1;
-      continue;
-    }
-    flushPopped();
-    if (ch === "\\") {
-      i += 1;
-      continue;
-    }
-    if (ch === "[") {
-      inCharClass = true;
-      continue;
-    }
-    if (ch === "(") {
-      stack.push({ start: i, hasUnboundedQuantifier: false, variability: 1, overlap: false });
-      continue;
-    }
-    if (ch === ")") {
-      lastPopped = stack.pop() ?? null;
-      if (lastPopped) {
-        if (!lastPopped.overlap) {
-          lastPopped.overlap = hasOverlappingAlternation(
-            pattern.slice(lastPopped.start + 1, i),
-            assumeOverlap
-          );
-        }
-        const parent = stack[stack.length - 1];
-        if (parent) {
-          if (lastPopped.hasUnboundedQuantifier) parent.hasUnboundedQuantifier = true;
-          if (lastPopped.overlap) parent.overlap = true;
-        }
-      }
-      continue;
-    }
-  }
-
-  return false;
 }
 
 function isOptionalZodField(
@@ -1245,16 +783,17 @@ function validateAgainstJsonSchema(
       if (schema.pattern.length > MAX_SCHEMA_PATTERN_LENGTH) {
         return `${path}: schema pattern exceeds maximum length (${MAX_SCHEMA_PATTERN_LENGTH})`;
       }
-      if (hasUnsafeNestedQuantifier(schema.pattern)) {
-        return `${path}: schema pattern rejected (unsafe nested quantifier or overlapping alternation)`;
-      }
-      try {
-        const regex = new RegExp(schema.pattern);
-        if (!regex.test(value)) {
-          return `${path}: string does not match pattern ${schema.pattern}`;
-        }
-      } catch {
+      const regex = compilePattern(schema.pattern);
+      if (!regex) {
         return `${path}: invalid schema regex pattern`;
+      }
+      const risk = patternRisk(schema.pattern, value.length);
+      if (risk) {
+        return `${path}: schema pattern rejected (ReDoS guard: ${risk})`;
+      }
+      regex.lastIndex = 0;
+      if (!regex.test(value)) {
+        return `${path}: string does not match pattern ${schema.pattern}`;
       }
     }
   }
@@ -1433,19 +972,24 @@ export function warnRejectedSchemaPatterns(toolName: string, schema: unknown): v
     seen.add(node);
     const pattern = node.pattern;
     if (typeof pattern === "string") {
+      const risk =
+        pattern.length <= MAX_SCHEMA_PATTERN_LENGTH && compilePattern(pattern)
+          ? patternRisk(pattern, typeof node.maxLength === "number" ? node.maxLength : undefined)
+          : null;
       const reason =
         pattern.length > MAX_SCHEMA_PATTERN_LENGTH
           ? `is longer than ${MAX_SCHEMA_PATTERN_LENGTH} characters`
-          : hasUnsafeNestedQuantifier(pattern)
-            ? "has a nested quantifier or alternatives that can start with the same character under * / + / a large {n,m} (ReDoS guard)"
+          : risk
+            ? `can backtrack catastrophically (ReDoS guard: ${risk})`
             : undefined;
       const key = `${toolName}\u0000${path}`;
       if (reason && !warnedPatternKeys.has(key)) {
         warnedPatternKeys.add(key);
         console.warn(
-          `[dom2mcp] Tool "${toolName}": schema pattern at ${path} ${reason}, so calls that set it fail with VALIDATION_ERROR. ` +
-            "Rewrite it so alternatives start with different characters or use a character class " +
-            "(e.g. (a|ab)+ -> (ab?)+, (\\w|\\d)+ -> \\w+, (foo|far)+ -> (f(?:oo|ar))+, (a+){2,9} -> a{2,})."
+          `[dom2mcp] Tool "${toolName}": schema pattern at ${path} ${reason}, so affected calls fail with VALIDATION_ERROR. ` +
+            "Make it unambiguous: alternatives that cannot match the same text, a delimiter after each " +
+            "repeated part, or a character class (e.g. (a|a)+ -> a+, (\\w|\\d)+ -> \\w+, (a+){2,9} -> a{2,}, " +
+            "a*a*b -> a*b), and give the string a maxLength."
         );
       }
     }

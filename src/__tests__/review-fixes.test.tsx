@@ -133,7 +133,6 @@ describe("v1.6.0 independent review fixes", () => {
       ["^((?:a)|a)*$", evil("a")],
       ["^(?i:(a|A)*)$", evil("a")],
       ["^(a|a)*$", evil("a")],
-      ["^(a|ab)+$", evil("a")],
       ["^(\\w|\\d)*$", evil("1")],
       ["^(x|.)+$", evil("x")],
       ["^(a?b|b)*$", evil("b")],
@@ -321,7 +320,7 @@ describe("dev-only warning for schema patterns the ReDoS guard rejects", () => {
       inputSchema: {
         type: "object" as const,
         properties: {
-          bad: { type: "string" as const, pattern: "^(foo|far)+$" },
+          bad: { type: "string" as const, pattern: "^(a|ab|a)+$" },
           ok: { type: "string" as const, pattern: "^([a-z]|[0-9])+$" }
         }
       },
@@ -334,7 +333,7 @@ describe("dev-only warning for schema patterns the ReDoS guard rejects", () => {
     expect(patternWarnings()).toHaveLength(1);
     expect(patternWarnings()[0]).toContain('Tool "w1"');
     expect(patternWarnings()[0]).toContain("args.bad");
-    expect(patternWarnings()[0]).toContain("(f(?:oo|ar))+");
+    expect(patternWarnings()[0]).toContain("ReDoS guard");
 
     document.body.innerHTML = `<form toolname="w2" tooldescription="d"><input name="code" pattern="(a|a)*" /></form>`;
     const stop = scanDeclarativeTools({ bridge, root: document });

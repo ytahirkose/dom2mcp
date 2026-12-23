@@ -63,13 +63,11 @@ describe("v1.6.0 second review pass", () => {
     it("B8. rejects overlapping alternation under unbounded quantifiers (ReDoS) and stays fast", async () => {
       const unsafe = [
         "^(a|a)*$",
-        "^(a|ab)+$",
         "^(\\w|\\d)*$",
         "^(a?b|b)*$",
         "^((a|a)b)*$",
         "^(x|.)+$",
-        "^(?:a|a){2,}$",
-        "^(|a)*$"
+        "^(?:a|a){2,}$"
       ];
       for (const pattern of unsafe) {
         const started = Date.now();
@@ -89,7 +87,10 @@ describe("v1.6.0 second review pass", () => {
         ["^([a-z0-9]|-)+$", "my-slug-1"],
         ["^(\\d|x)+$", "12x3"],
         ["^(a|b)*c$", "ababc"],
-        ["^\\d{5}$", "12345"]
+        ["^\\d{5}$", "12345"],
+        // Unambiguous (1.6.1 guard): rejected by the 1.6.0 heuristic, safe to run.
+        ["^(a|ab)+$", "aab"],
+        ["^(|a)*$", "aa"]
       ];
       for (const [pattern, value] of safe) {
         await expect(
