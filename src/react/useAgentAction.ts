@@ -202,37 +202,86 @@ function resolveLocalRef(node: JsonSchemaObject, root: JsonSchemaObject | undefi
 
 const SCALAR_TYPES = ["string", "number", "integer", "boolean", "object"];
 
+type ArrayShape =
+  | { kind: "array"; schema: JsonSchemaObject }
+  | { kind: "null" }
+  | { kind: "other" };
+
+const OTHER_SHAPE: ArrayShape = { kind: "other" };
+const NULL_SHAPE: ArrayShape = { kind: "null" };
+
+function typeList(type: unknown): unknown[] {
+  return Array.isArray(type) ? type : type === undefined ? [] : [type];
+}
+
 /**
  * The array schema of a property that only accepts arrays (or `null`):
- * `type: "array"`, `type: ["array", "null"]`, a `$ref` to one, or an
- * `anyOf`/`oneOf` whose non-null branches are all arrays (`.nullable()`).
+ * `type: "array"`, `type: ["array", "null"]`, a `$ref` to one, an `allOf` member
+ * that requires an array, or an `anyOf`/`oneOf` whose non-null branches all
+ * require arrays (`.nullable()`), also combined with `type: "array"`.
  * `undefined` when the property also accepts a scalar (`["string", "array"]`),
- * which keeps the 1.7.0 behaviour (one value stays a scalar).
+ * which keeps the 1.7.0 behaviour (one value stays a scalar). Each schema node is
+ * classified once (cycles and nesting deeper than 4 count as "accepts a scalar").
  */
 function arrayOnlySchema(
   prop: JsonSchemaObject | undefined,
   root: JsonSchemaObject | undefined
 ): JsonSchemaObject | undefined {
   if (!prop) return undefined;
-  const branches: JsonSchemaObject[] = [];
-  const collect = (node: JsonSchemaObject, depth: number): void => {
+  const done = new Map<JsonSchemaObject, ArrayShape>();
+  const visiting = new Set<JsonSchemaObject>();
+  const classify = (node: JsonSchemaObject, depth: number): ArrayShape => {
     const resolved = resolveLocalRef(node, root);
-    const union = resolved.anyOf ?? resolved.oneOf;
-    if (Array.isArray(union) && depth < 4) {
-      for (const branch of union) if (isPlainSchema(branch)) collect(branch, depth + 1);
-    } else {
-      branches.push(resolved);
-    }
+    const known = done.get(resolved);
+    if (known) return known;
+    if (depth > 4 || visiting.has(resolved)) return OTHER_SHAPE;
+    visiting.add(resolved);
+    const shape = classifyNode(resolved, depth);
+    visiting.delete(resolved);
+    done.set(resolved, shape);
+    return shape;
   };
-  collect(prop, 0);
-  let found: JsonSchemaObject | undefined;
-  for (const branch of branches) {
-    const types = Array.isArray(branch.type) ? branch.type : branch.type ? [branch.type] : [];
-    if (types.length === 1 && types[0] === "null") continue;
-    if (!types.includes("array") || types.some((t) => SCALAR_TYPES.includes(t))) return undefined;
-    if (!found) found = branch;
-  }
-  return found;
+  const classifyNode = (node: JsonSchemaObject, depth: number): ArrayShape => {
+    const types = typeList(node.type);
+    if (types.length === 1 && types[0] === "null") return NULL_SHAPE;
+    // Every constraint below applies to the same value, so any one of them that
+    // requires an array makes the property array-only.
+    const forcing: JsonSchemaObject[] = [];
+    if (types.includes("array") && !types.some((t) => SCALAR_TYPES.includes(t as string))) {
+      forcing.push(node);
+    }
+    if (Array.isArray(node.allOf)) {
+      for (const member of node.allOf) {
+        if (!isPlainSchema(member)) continue;
+        const shape = classify(member, depth + 1);
+        if (shape.kind === "array") forcing.push(shape.schema);
+      }
+    }
+    for (const union of [node.anyOf, node.oneOf]) {
+      if (!Array.isArray(union)) continue;
+      let first: JsonSchemaObject | undefined;
+      let arraysOnly = true;
+      for (const branch of union) {
+        const shape = isPlainSchema(branch) ? classify(branch, depth + 1) : OTHER_SHAPE;
+        if (shape.kind === "null") continue;
+        if (shape.kind !== "array") {
+          arraysOnly = false;
+          break;
+        }
+        if (!first) first = shape.schema;
+      }
+      if (arraysOnly && first) forcing.push(first);
+    }
+    if (forcing.length === 0) return OTHER_SHAPE;
+    // Item schema: from the node itself when it has `items`, else the first
+    // constraint that has them.
+    const withItems = isPlainSchema(node.items)
+      ? node
+      : forcing.find((candidate) => isPlainSchema(candidate.items));
+    return { kind: "array", schema: withItems ?? forcing[0]! };
+  };
+  const shape = classify(prop, 0);
+  return shape.kind === "array" ? shape.schema : undefined;
 }
 
 function extractFormArgs(

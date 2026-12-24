@@ -6,7 +6,7 @@ import { createAgentBridge } from "../index";
 
 describe("1.7.1 fourth review pass: follow-up (React)", () => {
   describe("React form arrays", () => {
-    function submit(schema: z.ZodTypeAny, children: React.ReactNode): Promise<unknown> {
+    function submit(schema: z.ZodTypeAny | Record<string, unknown>, children: React.ReactNode): Promise<unknown> {
       const bridge = createAgentBridge({ exposeGlobal: false, defaultConfirm: "never" });
       const handler = vi.fn((args: unknown) => args);
       function Form() {
@@ -57,6 +57,42 @@ describe("1.7.1 fourth review pass: follow-up (React)", () => {
       await expect(
         submit(z.object({ v: z.union([z.string(), z.array(z.string())]) }), [box("v", "x"), box("v", "y")])
       ).resolves.toEqual({ v: ["x", "y"] });
+    });
+    it("S9. allOf and type:array combined with anyOf keep a single entry as an array", async () => {
+      const arr = { type: "array", items: { type: "number" } };
+      await expect(
+        submit(
+          {
+            type: "object",
+            properties: {
+              a: { allOf: [arr] },
+              b: { type: "array", items: { type: "number" }, anyOf: [{ minItems: 1 }, { maxItems: 3 }] },
+              c: { anyOf: [{ allOf: [{ $ref: "#/$defs/A" }] }, { type: "null" }] },
+              d: { allOf: [{ type: ["string", "array"] }] }
+            },
+            $defs: { A: arr }
+          },
+          [box("a", "1"), box("b", "2"), box("c", "3"), box("d", "x")]
+        )
+      ).resolves.toEqual({ a: [1], b: [2], c: [3], d: "x" });
+    });
+
+    it("S5. many shared or cyclic branches are classified once (no blow-up)", async () => {
+      const branches = Array.from({ length: 60 }, () => ({ $ref: "#/$defs/U" }));
+      const schema = {
+        type: "object",
+        properties: { v: { anyOf: branches }, w: { $ref: "#/$defs/Loop" } },
+        $defs: {
+          U: { anyOf: branches.concat([{ $ref: "#/$defs/A" }]) },
+          A: { type: "array", items: { type: "string" } },
+          Loop: { anyOf: [{ $ref: "#/$defs/Loop" }, { type: "array" }] }
+        }
+      };
+      const start = performance.now();
+      const args = await submit(schema, [box("v", "x"), box("w", "y")]);
+      expect(performance.now() - start).toBeLessThan(1000);
+      // U refers to itself, so it is not known to be array-only: 1.7.0 behaviour.
+      expect(args).toEqual({ v: "x", w: "y" });
     });
   });
 });
