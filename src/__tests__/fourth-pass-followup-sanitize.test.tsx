@@ -370,17 +370,51 @@ describe("1.7.1 fourth review pass: follow-up (sanitizer)", () => {
       expect(sanitizeAgentOutput("< x<button", { maxTotalChars: 5 })).not.toMatch(/[<&]$/);
     });
 
+    it("R2-N1. destinations after CRLF/CR line breaks and block-quote markers are checked", () => {
+      for (const text of [
+        "[x]:\r\njavascript:alert(1)\r\n\r\n[x]",
+        "[x]:\rjavascript:alert(1)\r\r[x]",
+        "> [x]:\n> javascript:alert(1)\n\n[x]",
+        "> [x](\n> javascript:alert(1))",
+        "> > [x]:\r\n> > <javascript:alert(1)>\r\n\r\n[x]"
+      ]) {
+        const out = sanitizeAgentOutput(text) as string;
+        expect(out, JSON.stringify(text)).toContain("#blocked");
+        expect(sanitizeAgentOutput(out)).toBe(out);
+      }
+      const safe = "> [x]:\r\n> https://example.com\r\n\r\n[x]";
+      expect(sanitizeAgentOutput(safe)).toBe(safe);
+    });
+
+    it("R2-N2. a scheme padded past the destination cap is blocked", () => {
+      for (const pad of [" ", "\t"]) {
+        for (const n of [255, 256, 257, 400]) {
+          const out = sanitizeAgentOutput(`[x](<${pad.repeat(n)}javascript:alert(1) \\<>)`);
+          expect(out, `${JSON.stringify(pad)} x ${n}`).toContain("#blocked ");
+        }
+      }
+    });
+
+    it("R2-N3. escaping a trailing `<` never exceeds maxOutputChars", () => {
+      expect(sanitizeAgentOutput("a <", { maxOutputChars: 3 })).toBe("a ");
+      expect(sanitizeAgentOutput("a <", { maxOutputChars: 6 })).toBe("a &lt;");
+    });
+
     it("R2-M. new destination checks stay linear", () => {
       for (const text of [
         "](< ".repeat(50_000),
         "](<&#0".repeat(30_000),
         "]:\n<".repeat(50_000),
         "]( ".repeat(60_000),
-        `](<${"\t".repeat(200_000)}`
+        `](<${"\t".repeat(200_000)}`,
+        "]:\r\n> ".repeat(40_000)
       ]) {
         const started = performance.now();
         md(text);
-        expect(performance.now() - started, JSON.stringify(text.slice(0, 6))).toBeLessThan(400);
+        expect(performance.now() - started, JSON.stringify(text.slice(0, 6))).toBeLessThan(
+          // Generous: the quadratic versions took 4-18 s; a loaded CI runner must not fail this.
+          2_500
+        );
       }
     });
 

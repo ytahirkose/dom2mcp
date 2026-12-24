@@ -17,7 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - unterminated `<!--` (400 KB: 14 s), unclosed `<script>` blocks and nested `<scr<script>ipt>` were also slow;
   - Markdown destinations rescanned to the end of the text from every `](<` (200 KB: 4 s);
   - typed arrays and Buffers were fully expanded before the output budget applied (20 MB: 5 s).
-  All of these are now linear. Every regex and loop in the sanitizer was measured at 50/100/200/400 KB: at most 77 ms at 400 KB, roughly doubling with the size. JWT matches are the same as in 1.7.0, including tokens right after `-`.
+  All of these are now linear. Every regex and loop in the sanitizer was measured at 50/100/200/400 KB: under 1 s at 400 KB even with the output limits off, roughly doubling with the size. JWT matches are the same as in 1.7.0, including tokens right after `-`.
 - **`sanitizeAgentOutput` HTML scrubbing** now follows how the browser tokenizes HTML:
   - Start tags are read with the browser's rules: tag names such as `<my_el>`, `<` in unquoted values, and quotes in attribute names.
   - `<` and `>` inside a tag, apart from the opening `<`, are written as `&lt;` / `&gt;`. The browser reads the same values, so a quoted value cannot end a bogus comment (`<?x ...`) or a raw-text element (`<xmp>`, `<textarea>`, `<title>`) early.
@@ -28,7 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Object keys and `RegExp` sources are scrubbed like string values.
   - SVG `<set>`/`<animate>` `to`/`from`/`by`/`values` are checked for script URLs. `values` is decoded before it is split, so `&#59;` counts as `;`.
   - Also checked: Markdown autolinks (`<javascript:...>`), backslash-escaped schemes (`[x](javascript\:...)`), and reference definitions inside block quotes or list items (`> [x]: javascript:...`).
-  - Markdown destinations: the start of the destination after every `](` and `]:` is checked on its own, so it no longer depends on how the rest of the link parses. This covers an escaped `\<` inside `<...>`, nested or overlapping links (`a]([x](javascript&colon;...)`) and escaped brackets in labels (`[a\]b]: ...`); the last two were already exploitable in 1.7.0. A blocked destination becomes `#blocked ` followed by the old text, which is no longer a link.
+  - Markdown destinations: the start of the destination after every `](` and `]:` is checked on its own, so it no longer depends on how the rest of the link parses. This covers an escaped `\<` inside `<...>`, nested or overlapping links (`a]([x](javascript&colon;...)`) and escaped brackets in labels (`[a\]b]: ...`); the last two were already exploitable in 1.7.0. So was a destination after a CRLF or CR line break, or behind a block-quote marker on the next line (`> [x]:` then `> javascript:...`). A blocked destination becomes `#blocked ` followed by the old text, which is no longer a link.
   - Redaction, Markdown blocking and scrubbing repeat until the text stops changing (at most 4 rounds). If it is still changing after the last round, every `<` is escaped and every `](` / `]:` is broken (`]\(`), instead of returning text that no round has checked.
   - A bare `<` at the end of the output is escaped, and truncation neither ends on `<` nor cuts an `&lt;` in half, so two outputs written one after the other cannot form a tag.
 
@@ -71,7 +71,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - A bare `on` attribute is kept (`Record<K, on>`).
   - Object keys containing markup are scrubbed.
   - A `<` at the very end is escaped: `a <` becomes `a &lt;`.
-  - A key-like `]:` followed by a real script URL is blocked like a reference definition: `urls[0]: javascript:alert(1)` becomes `urls[0]: #blocked javascript:alert(1)`.
+  - A key-like `]:` followed by a real script URL is blocked like a reference definition: `urls[0]: javascript:alert(1)` becomes `urls[0]: #blocked javascript:alert(1)`, also when the URL is on the next line.
   - The new redacted keys and the `Authorization: Basic` header (see Security).
 - Declarative forms and `useAgentAction` arrays: see Fixed.
 

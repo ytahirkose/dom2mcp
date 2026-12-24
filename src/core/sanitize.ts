@@ -117,15 +117,19 @@ const MARKDOWN_AUTOLINK_RE = /<([A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*)>/g;
 // its own, without consuming the text after it, so a destination cannot hide
 // another one, and the result does not depend on how the rest of the link parses
 // (escaped `\<` or `\]`, overlapping links, nested brackets).
-const MARKDOWN_DEST_START_RE = /\](?:\(\s*|:[ \t]*(?:\n[ \t]*)?)(<?)/g;
+// Between the start and the destination any line break (LF, CRLF, CR) and block-quote
+// marker may stand (`> [x]:\n> javascript:...`).
+const MARKDOWN_DEST_START_RE = /\][(:][\s>]*(<?)/g;
 // Destination text: up to whitespace or a delimiter, or for `<dest>` up to `>` or
 // a line break. At most MARKDOWN_DEST_CHECK_CHARS are read per start (so
 // overlapping `](<` starts stay linear); a longer one is judged fail-closed.
 const MARKDOWN_DEST_CHECK_CHARS = 256;
 const MARKDOWN_DEST_TOKEN_RE = /[^\s<>()[\]]{0,257}/y;
 const MARKDOWN_ANGLE_DEST_TOKEN_RE = /[^\n>]{0,257}/y;
+// Fast path: anything else cannot become a script scheme. A token that is only
+// padding stays a candidate, since its scheme may follow past the cap.
 // eslint-disable-next-line no-control-regex
-const SCRIPT_URL_FIRST_CHAR_RE = /^[\u0000-\u0020]*[jvd&\\]/i;
+const SCRIPT_URL_FIRST_CHAR_RE = /^[\u0000-\u0020]*(?:[jvd&\\]|$)/i;
 const SCRIPT_URL_SCHEMES = [
   "javascript:",
   "vbscript:",
@@ -608,7 +612,12 @@ function sanitizeString(raw: string, opts: SanitizeStringOptions): string {
   }
   // A bare `<` at the end could start a tag together with whatever text the
   // caller appends next (another sanitized output, for example).
-  if (opts.stripHtmlTags && text.endsWith("<")) text = `${text.slice(0, -1)}&lt;`;
+  // It is dropped instead when the escape would exceed the limit.
+  if (opts.stripHtmlTags && text.endsWith("<")) {
+    const escaped = `${text.slice(0, -1)}&lt;`;
+    text =
+      opts.maxOutputChars > 0 && escaped.length > opts.maxOutputChars ? text.slice(0, -1) : escaped;
+  }
   return text;
 }
 
