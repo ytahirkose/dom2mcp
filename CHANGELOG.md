@@ -71,7 +71,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - A bare `on` attribute is kept (`Record<K, on>`).
   - Object keys containing markup are scrubbed.
   - A `<` at the very end is escaped: `a <` becomes `a &lt;`.
-  - A key-like `]:` followed by a real script URL is blocked like a reference definition: `urls[0]: javascript:alert(1)` becomes `urls[0]: #blocked javascript:alert(1)`, also when the URL is on the next line.
+  - A key-like `]:` followed by a real script URL is blocked like a reference definition: `urls[0]: javascript:alert(1)` becomes `urls[0]: #blocked javascript:alert(1)`, also when the URL is on a later line with only blank lines between.
   - The new redacted keys and the `Authorization: Basic` header (see Security).
 - Declarative forms and `useAgentAction` arrays: see Fixed.
 

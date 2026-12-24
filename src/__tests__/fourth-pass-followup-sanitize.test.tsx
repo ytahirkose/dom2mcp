@@ -398,6 +398,15 @@ describe("1.7.1 fourth review pass: follow-up (sanitizer)", () => {
     it("R2-N3. escaping a trailing `<` never exceeds maxOutputChars", () => {
       expect(sanitizeAgentOutput("a <", { maxOutputChars: 3 })).toBe("a ");
       expect(sanitizeAgentOutput("a <", { maxOutputChars: 6 })).toBe("a &lt;");
+      for (const [text, max] of [["a<<", 3], ["xx<<<yyyy", 5], ["<<<<", 4], ["a <<<<", 30]] as const) {
+        const out = sanitizeAgentOutput(text, { maxOutputChars: max }) as string;
+        expect(out.length, text).toBeLessThanOrEqual(max);
+        expect(out, text).not.toMatch(/<$/);
+        expect(liveAnywhere(`${out}img src=x onerror=alert(1)>`), text).toEqual([]);
+        for (let total = 3; total < 24; total += 1) {
+          expect(String(sanitizeAgentOutput(text, { maxTotalChars: total })), `${text} total ${total}`).not.toMatch(/<$/);
+        }
+      }
     });
 
     it("R2-M. new destination checks stay linear", () => {

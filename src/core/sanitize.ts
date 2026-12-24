@@ -592,6 +592,13 @@ function blockScriptDestinationStarts(text: string): string {
   });
 }
 
+/** Removes every trailing `<` (a loop, because `/<+$/` is quadratic). */
+function dropTrailingLt(text: string): string {
+  let end = text.length;
+  while (end > 0 && text[end - 1] === "<") end -= 1;
+  return end === text.length ? text : text.slice(0, end);
+}
+
 function sanitizeString(raw: string, opts: SanitizeStringOptions): string {
   let text = raw;
   // Strip invisible Unicode BEFORE HTML/URL scrubbing. Stripping it afterwards would
@@ -615,8 +622,11 @@ function sanitizeString(raw: string, opts: SanitizeStringOptions): string {
   // It is dropped instead when the escape would exceed the limit.
   if (opts.stripHtmlTags && text.endsWith("<")) {
     const escaped = `${text.slice(0, -1)}&lt;`;
-    text =
-      opts.maxOutputChars > 0 && escaped.length > opts.maxOutputChars ? text.slice(0, -1) : escaped;
+    if (opts.maxOutputChars > 0 && escaped.length > opts.maxOutputChars) {
+      text = dropTrailingLt(text);
+    } else {
+      text = escaped;
+    }
   }
   return text;
 }
@@ -689,11 +699,11 @@ function truncate(text: string, limit: number, html: boolean): string {
   let kept = sliceWhole(text, fits ? limit - TRUNCATION_SUFFIX.length : limit);
   if (html) {
     kept = cutHalfTag(kept);
-    // Never end on a bare `<` (it could start a tag with the next output), and
-    // never cut an `&lt;` that the scrubber wrote in half.
-    if (kept.endsWith("<")) kept = kept.slice(0, -1);
+    // Never cut an `&lt;` that the scrubber wrote in half, and then never end on a
+    // bare `<` (it could start a tag with the next output).
     const amp = kept.lastIndexOf("&");
     if (amp >= 0 && amp > kept.length - 4 && text.startsWith("&lt;", amp)) kept = kept.slice(0, amp);
+    kept = dropTrailingLt(kept);
   }
   return fits ? kept + TRUNCATION_SUFFIX : kept;
 }
