@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.7.2] - 2026-12-24
+
+### Security
+- **`sanitizeAgentOutput`: a block-quote marker inside an HTML tag hid event handlers and script URLs.** In `> <img src=x` followed by a line `> onerror=alert(1) >`, the scrubber read the `>` of the second line as the end of the tag, as a browser does. A Markdown renderer with HTML enabled removes that `>` first, so the handler (or `href=javascript:`) became live. A tag whose closing `>` starts a line is now closed on the line before (`<img src=x\n>` becomes `<img src=x>`, the same HTML), so what follows stays text. Output rendered as plain HTML was not affected.
+
 ## [1.7.1] - 2026-12-24
 
 ### Security

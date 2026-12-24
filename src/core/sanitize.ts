@@ -386,7 +386,10 @@ function scrubTagAttributes(text: string): string {
       const sep = text.slice(sepStart, i);
       if (i >= n) break;
       if (text[i] === ">") {
-        tag += sep + ">";
+        // A `>` that starts a line is a block-quote marker for Markdown, which removes
+        // it: the tag would go on with the text behind it (`<img src=x\n> onerror=…`).
+        // Whitespace before the `>` means nothing in HTML, so close on the same line.
+        tag = closeOnSameLine(tag + sep) + ">";
         i += 1;
         closed = true;
         break;
@@ -454,6 +457,17 @@ function scrubTagAttributes(text: string): string {
     lt = text.indexOf("<", i);
   }
   return from === 0 ? text : out + text.slice(from);
+}
+
+/** Drops trailing whitespace when it contains a line break. Linear. */
+function closeOnSameLine(tag: string): string {
+  let end = tag.length;
+  let lineBreak = false;
+  while (end > 0 && HTML_SPACE_RE.test(tag[end - 1]!)) {
+    end -= 1;
+    if (tag[end] === "\n" || tag[end] === "\r") lineBreak = true;
+  }
+  return lineBreak ? tag.slice(0, end) : tag;
 }
 
 /** SVG animation `values` is a `;`-separated list; every entry can become the href. */

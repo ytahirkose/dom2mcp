@@ -1,6 +1,6 @@
 # dom2mcp Guide & Reference
 
-Complete guide for **`dom2mcp` v1.7.1** — Chrome WebMCP (`document.modelContext`, legacy `navigator.modelContext` fallback), `waitForToolsUntil()`, declarative form auto-discovery, Vercel AI SDK adapter, local stdio MCP CLI bridge (`npx dom2mcp mcp`) with MCP Resources, and universal browser AI agent bridge with schema validation, human-in-the-loop approval guards, output sanitization, and Playwright helpers.
+Complete guide for **`dom2mcp` v1.7.2** — Chrome WebMCP (`document.modelContext`, legacy `navigator.modelContext` fallback), `waitForToolsUntil()`, declarative form auto-discovery, Vercel AI SDK adapter, local stdio MCP CLI bridge (`npx dom2mcp mcp`) with MCP Resources, and universal browser AI agent bridge with schema validation, human-in-the-loop approval guards, output sanitization, and Playwright helpers.
 
 - **[Live Interactive Playground →](https://ytahirkose.github.io/dom2mcp/)**
 - **[Changelog →](https://github.com/ytahirkose/dom2mcp/blob/main/CHANGELOG.md)**

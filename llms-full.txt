@@ -1,4 +1,4 @@
-# dom2mcp v1.7.1 — Complete Reference
+# dom2mcp v1.7.2 — Complete Reference
 
 Zero-dependency TypeScript bridge connecting any React 18/19 or web application to Chrome WebMCP (`document.modelContext`, legacy `navigator.modelContext` fallback, + declarative `<form toolname="..." tooldescription="...">`), a zero-dependency local stdio MCP CLI (`npx dom2mcp mcp <url>`), and non-Chrome browser AI agents (`window.__DOM2MCP__` + `dom2mcp/playwright`).
 
