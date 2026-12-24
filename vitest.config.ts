@@ -11,6 +11,8 @@ export default defineConfig({
     __DOM2MCP_VERSION__: JSON.stringify(pkg.version)
   },
   test: {
-    environment: "jsdom"
+    environment: "jsdom",
+    // The seeded fuzz tests take several seconds on shared CI runners.
+    testTimeout: 60_000
   }
 });
