@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.1] - 2026-12-25
+
+### Security
+- **`<AgentGuard />` cut off long arguments at the right edge**, so a user could approve text without seeing the end of it (it was only reachable by scrolling sideways). Long lines now wrap.
+
+### Fixed
+- The Approve and Reject buttons are 44 px high, a comfortable touch target.
+
 ## [2.0.0] - 2026-12-24
 
 A full audit of the package. Most apps upgrade without code changes; see "Changed" for what can break.

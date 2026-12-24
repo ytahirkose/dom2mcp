@@ -772,6 +772,27 @@ describe("regressions", () => {
     vi.useRealTimers();
   });
 
+  it("<AgentGuard /> wraps long arguments instead of cutting them off", async () => {
+    const bridge = createAgentBridge({ exposeGlobal: false });
+    bridge.registerTool({ name: "send", description: "d", confirm: "always", handler: () => 1 });
+    render(
+      <AgentProvider bridge={bridge}>
+        <AgentGuard />
+      </AgentProvider>
+    );
+    act(() => {
+      void bridge.callTool("send", { text: "word ".repeat(40) });
+    });
+    const args = await waitFor(() => {
+      const pre = document.querySelector<HTMLElement>("dialog pre");
+      expect(pre).not.toBeNull();
+      return pre!;
+    });
+    expect(args.style.whiteSpace).toBe("pre-wrap");
+    expect(args.style.overflowWrap).toBe("anywhere");
+    act(() => bridge.destroy());
+  });
+
   it("<AgentGuard /> Escape only rejects when focus is inside the built-in dialog, never in renderPrompt mode", async () => {
     const bridge = createAgentBridge({ exposeGlobal: false });
     bridge.registerTool({

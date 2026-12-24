@@ -76,7 +76,10 @@ const PRE_STYLE: CSSProperties = {
   color: "#e2e8f0",
   fontSize: "12px",
   lineHeight: 1.5,
-  overflowX: "auto",
+  // Wrapped: text past the right edge could be approved without having been seen.
+  whiteSpace: "pre-wrap",
+  overflowWrap: "anywhere",
+  overflow: "auto",
   maxHeight: "220px"
 };
 
@@ -277,6 +280,7 @@ function BuiltInPrompt({
             onClick={() => rejectByInput("Rejected by user")}
             style={{
               padding: "8px 14px",
+              minHeight: "44px",
               borderRadius: "8px",
               border: "1px solid #475569",
               backgroundColor: "#1e293b",
@@ -293,6 +297,7 @@ function BuiltInPrompt({
             onClick={approve}
             style={{
               padding: "8px 14px",
+              minHeight: "44px",
               borderRadius: "8px",
               border: "1px solid transparent",
               backgroundColor: pending.destructive ? "#dc2626" : "#2563eb",
