@@ -9,25 +9,13 @@ export type ConfirmPolicy = "never" | "destructive" | "always";
 /**
  * Origin of a tool invocation for audit logging and diagnostics.
  */
-export type AgentCallSource =
-  | "webmcp"
-  | "bridge"
-  | "react"
-  | "playwright"
-  | "mcp-cli"
-  | "form";
+export type AgentCallSource = "webmcp" | "bridge" | "react" | "playwright" | "mcp-cli" | "form";
 
 /**
  * Status recorded for each tool invocation in the structured audit log.
  */
 export type AgentAuditStatus =
-  | "success"
-  | "rejected"
-  | "error"
-  | "rate_limited"
-  | "validation_error"
-  | "timeout"
-  | "aborted";
+  "success" | "rejected" | "error" | "rate_limited" | "validation_error" | "timeout" | "aborted";
 
 /**
  * Plain JSON Schema object subset supported natively by WebMCP and `dom2mcp`.
@@ -158,10 +146,7 @@ export interface AgentToolHandlerContext {
 /**
  * Definition of a tool registered with `AgentBridge` or `useAgentAction`.
  */
-export interface AgentToolDefinition<
-  TArgs = Record<string, unknown>,
-  TResult = unknown
-> {
+export interface AgentToolDefinition<TArgs = Record<string, unknown>, TResult = unknown> {
   name: string;
   title?: string;
   description: string;
@@ -245,6 +230,8 @@ export interface PendingApproval {
   args: unknown;
   /** `true` when `args` differs from what the tool will receive (shortened, redacted, markup removed) */
   argsAltered?: boolean;
+  /** Arguments left out of `args` for lack of space (`order.note`, `items[100...]`), at most 20 */
+  omittedArgs?: string[];
   destructive: boolean;
   confirmPolicy: ConfirmPolicy;
   createdAt: number;
@@ -400,7 +387,7 @@ export interface NativeErrorDetails {
 export interface FormToolAttributes {
   toolname: string;
   tooldescription: string;
-  toolautosubmit?: boolean | "" | "true";
+  toolautosubmit?: "" | "true";
   "data-agent-action": string;
 }
 

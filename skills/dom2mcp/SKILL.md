@@ -3,7 +3,7 @@ name: dom2mcp
 description: Safely expose React and web app actions/forms to Chrome WebMCP (document.modelContext, legacy navigator.modelContext) and non-Chrome browser AI agents with schema validation, Playwright helpers, and human approval guards.
 ---
 
-# `dom2mcp` Integration Skill (v1.7.3)
+# `dom2mcp` Integration Skill (v2.0.0)
 
 Use this skill when making a React, TypeScript, or vanilla web application controllable by browser AI agents or connecting an MCP client directly via `npx dom2mcp mcp <url>`.
 
@@ -43,7 +43,9 @@ export function RootLayout({ children }: { children: React.ReactNode }) {
 7. If you set `outputSchema`, return a plain object that matches it (no secrets: sanitizer redaction changes the shape).
 
 ```tsx
-const { formProps, invoke, isRunning, lastError } = useAgentAction({
+type Ticket = { title: string; priority: "low" | "medium" | "high" };
+
+const { formProps, invoke, isRunning, lastError } = useAgentAction<Ticket>({
   name: "create_ticket",
   title: "Create Support Ticket",
   description: "Create a support ticket with title and priority",

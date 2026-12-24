@@ -2,20 +2,20 @@ export {
   AgentBridge,
   createAgentBridge,
   createVercelAITools,
+  type Dom2McpWindowGlobal,
   detectWebMcpSupport,
-  getDefaultBridge,
-  type Dom2McpWindowGlobal
+  getDefaultBridge
 } from "./core/bridge";
 export {
-  scanDeclarativeTools,
   type DeclarativeFormToolResult,
-  type ScanDeclarativeToolsOptions
+  type ScanDeclarativeToolsOptions,
+  scanDeclarativeTools
 } from "./core/declarative";
 export {
-  createProviderToolNameMap,
-  exportToolsForProvider,
   type AnthropicExportedTool,
   type CreateVercelAIToolsOptions,
+  createProviderToolNameMap,
+  exportToolsForProvider,
   type McpExportedTool,
   type OpenAiExportedTool,
   type ToolExportFormat,
@@ -23,7 +23,7 @@ export {
   type VercelAiExportedTool
 } from "./core/export";
 export { sanitizeAgentOutput } from "./core/sanitize";
-export { toJsonSchema, validateArgs, type ValidationResult } from "./core/schema";
+export { toJsonSchema, type ValidationResult, validateArgs } from "./core/schema";
 export type {
   AgentAuditEntry,
   AgentAuditStatus,
@@ -44,8 +44,8 @@ export type {
   JsonSchemaObject,
   McpResourceContent,
   McpResourceDescriptor,
-  NativeModelContext,
   NativeErrorDetails,
+  NativeModelContext,
   NativeModelContextClient,
   NativeModelContextRegisterOptions,
   NativeModelContextTool,

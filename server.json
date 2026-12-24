@@ -8,12 +8,12 @@
     "source": "github"
   },
   "websiteUrl": "https://ytahirkose.github.io/dom2mcp/",
-  "version": "1.7.3",
+  "version": "2.0.0",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "dom2mcp",
-      "version": "1.7.3",
+      "version": "2.0.0",
       "runtimeHint": "npx",
       "transport": {
         "type": "stdio"
@@ -33,7 +33,7 @@
       "environmentVariables": [
         {
           "name": "DOM2MCP_BROWSER_PATH",
-          "description": "Browser executable for the zero-dependency Chrome/Edge CDP fallback",
+          "description": "Browser executable, used when Playwright is not installed",
           "isRequired": false
         },
         {
@@ -43,7 +43,7 @@
         },
         {
           "name": "DOM2MCP_CDP_TIMEOUT_MS",
-          "description": "Per-command CDP timeout in milliseconds (default 120000)",
+          "description": "Time limit for one page operation in milliseconds, including the wait for an approval (default 120000)",
           "isRequired": false
         },
         {

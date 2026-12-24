@@ -27,9 +27,7 @@ export type PlaywrightCallOptions = Pick<AgentCallOptions, "timeoutMs" | "source
  * Lists all `dom2mcp` tools registered on the target Playwright page via `window.__DOM2MCP__`.
  * Returns `[]` if `dom2mcp` is not mounted on the page.
  */
-export async function getPageTools(
-  page: PlaywrightPageLike
-): Promise<RegisteredToolInfo[]> {
+export async function getPageTools(page: PlaywrightPageLike): Promise<RegisteredToolInfo[]> {
   return page.evaluate(() => {
     const w = window as unknown as {
       __DOM2MCP__?: {
@@ -230,7 +228,7 @@ export async function readPageResource(
         return null;
       }
       const ctx = w.__DOM2MCP__.getContext();
-      if (!Object.prototype.hasOwnProperty.call(ctx, key)) return null;
+      if (!Object.hasOwn(ctx, key)) return null;
       const entry = ctx[key];
       const text = JSON.stringify(entry?.value === undefined ? null : entry.value, null, 2);
       return {

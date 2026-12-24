@@ -16,7 +16,12 @@ const fail = (msg) => {
 // 1. ESM and CJS entry points resolve through the package "exports" map.
 const esm = await import("dom2mcp");
 const cjs = require("dom2mcp");
-for (const name of ["createAgentBridge", "sanitizeAgentOutput", "createVercelAITools", "scanDeclarativeTools"]) {
+for (const name of [
+  "createAgentBridge",
+  "sanitizeAgentOutput",
+  "createVercelAITools",
+  "scanDeclarativeTools"
+]) {
   if (typeof esm[name] !== "function") fail(`ESM export ${name} missing`);
   if (typeof cjs[name] !== "function") fail(`CJS export ${name} missing`);
 }
@@ -28,7 +33,10 @@ if (typeof esmPw.callPageTool !== "function" || typeof cjsPw.callPageTool !== "f
 
 const esmReact = await import("dom2mcp/react");
 const cjsReact = require("dom2mcp/react");
-if (typeof esmReact.useAgentAction !== "function" || typeof cjsReact.useAgentAction !== "function") {
+if (
+  typeof esmReact.useAgentAction !== "function" ||
+  typeof cjsReact.useAgentAction !== "function"
+) {
   fail("dom2mcp/react exports missing");
 }
 
@@ -41,35 +49,46 @@ if (cjs.detectWebMcpSupport().environment !== "ssr") fail("expected ssr environm
 
 // 3. Validation: async Zod refinements and the ReDoS pattern guard.
 const { z } = require("zod");
-const asyncSchema = z.object({ q: z.string().refine(async (v) => v.length > 1, { message: "too short" }) });
-if (!(await cjs.validateArgs(asyncSchema, { q: "ok" })).success) fail("async Zod refinement rejected valid input");
-if ((await esm.validateArgs(asyncSchema, { q: "x" })).success) fail("async Zod refinement accepted invalid input");
+const asyncSchema = z.object({
+  q: z.string().refine(async (v) => v.length > 1, { message: "too short" })
+});
+if (!(await cjs.validateArgs(asyncSchema, { q: "ok" })).success)
+  fail("async Zod refinement rejected valid input");
+if ((await esm.validateArgs(asyncSchema, { q: "x" })).success)
+  fail("async Zod refinement accepted invalid input");
 const redosStarted = Date.now();
 const redos = await cjs.validateArgs(
   { type: "object", properties: { v: { type: "string", pattern: "^(a|a)*$" } } },
   { v: `${"a".repeat(40)}!` }
 );
-if (redos.success || Date.now() - redosStarted > 500) fail("ReDoS-prone pattern was not rejected quickly");
+if (redos.success || Date.now() - redosStarted > 500)
+  fail("ReDoS-prone pattern was not rejected quickly");
 const redosF = await esm.validateArgs(
   { type: "object", properties: { v: { type: "string", pattern: "^(\\f|\\s)*$" } } },
   { v: `${"\f".repeat(40)}!` }
 );
-if (redosF.success || Date.now() - redosStarted > 500) fail("ReDoS-prone \\f pattern was not rejected quickly");
+if (redosF.success || Date.now() - redosStarted > 500)
+  fail("ReDoS-prone \\f pattern was not rejected quickly");
 const redosBounded = await cjs.validateArgs(
   { type: "object", properties: { v: { type: "string", pattern: "^(a+){2,100}b$" } } },
   { v: "a".repeat(40) }
 );
-if (redosBounded.success || Date.now() - redosStarted > 500) fail("ReDoS-prone bounded repeat was not rejected quickly");
+if (redosBounded.success || Date.now() - redosStarted > 500)
+  fail("ReDoS-prone bounded repeat was not rejected quickly");
 const disjoint = await esm.validateArgs(
   { type: "object", properties: { v: { type: "string", pattern: "^([a-z]|[0-9])+$" } } },
   { v: "abc123" }
 );
 if (!disjoint.success) fail("disjoint class alternation was rejected");
 const redosSequence = await esm.validateArgs(
-  { type: "object", properties: { v: { type: "string", pattern: "^(a|a){10}(a|a){10}(a|a){8}$" } } },
+  {
+    type: "object",
+    properties: { v: { type: "string", pattern: "^(a|a){10}(a|a){10}(a|a){8}$" } }
+  },
   { v: "a".repeat(28) + "!" }
 );
-if (redosSequence.success || Date.now() - redosStarted > 1000) fail("ReDoS-prone sequence was not rejected quickly");
+if (redosSequence.success || Date.now() - redosStarted > 1000)
+  fail("ReDoS-prone sequence was not rejected quickly");
 const delimited = await cjs.validateArgs(
   { type: "object", properties: { v: { type: "string", pattern: "^(\\d+\\.){3}\\d+$" } } },
   { v: "192.168.0.1" }
@@ -79,14 +98,24 @@ const tempered = await esm.validateArgs(
   { type: "object", properties: { v: { type: "string", pattern: "^(?:(?!.*.*b).)*$" } } },
   { v: "a".repeat(4000) }
 );
-if (tempered.success || Date.now() - redosStarted > 1500) fail("lookaround in a loop was not length-gated");
+if (tempered.success || Date.now() - redosStarted > 1500)
+  fail("lookaround in a loop was not length-gated");
 const backref = await cjs.validateArgs(
-  { type: "object", properties: { v: { type: "string", pattern: "^(?:[0-9a-f]{2}([-:]))([0-9a-f]{2}\\1){6}[0-9a-f]{2}$" } } },
+  {
+    type: "object",
+    properties: {
+      v: { type: "string", pattern: "^(?:[0-9a-f]{2}([-:]))([0-9a-f]{2}\\1){6}[0-9a-f]{2}$" }
+    }
+  },
   { v: "01:23:45:67:89:ab:cd:ef" }
 );
 if (!backref.success) fail("backreference MAC pattern was rejected");
-const scrubbed = cjs.sanitizeAgentOutput({ password: "p", html: "<scr\u200Bipt>x</script>[a](java&#115;cript:x)" });
-if (scrubbed.password !== "[REDACTED]" || /script|javascript/i.test(scrubbed.html)) fail("sanitizer regression");
+const scrubbed = cjs.sanitizeAgentOutput({
+  password: "p",
+  html: "<scr\u200Bipt>x</script>[a](java&#115;cript:x)"
+});
+if (scrubbed.password !== "[REDACTED]" || /script|javascript/i.test(scrubbed.html))
+  fail("sanitizer regression");
 
 // 4. CLI stdio MCP server (no browser): concurrent ping while a tool call is pending.
 const { PassThrough } = await import("node:stream");
@@ -96,7 +125,10 @@ let release;
 pageBridge.registerTool({
   name: "slow",
   description: "Slow",
-  handler: () => new Promise((resolve) => { release = () => resolve({ done: true }); })
+  handler: () =>
+    new Promise((resolve) => {
+      release = () => resolve({ done: true });
+    })
 });
 const fakePage = {
   async evaluate(fn, arg) {
@@ -129,19 +161,40 @@ send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "
 send({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "slow", arguments: {} } });
 send({ jsonrpc: "2.0", id: 3, method: "ping" });
 await tick();
-if (!replies.some((r) => r.id === 3) || replies.some((r) => r.id === 2)) fail("ping blocked by a pending tools/call");
-if (replies.find((r) => r.id === 1)?.result?.protocolVersion !== "2025-11-25") fail("MCP initialize failed");
+if (!replies.some((r) => r.id === 3) || replies.some((r) => r.id === 2))
+  fail("ping blocked by a pending tools/call");
+if (replies.find((r) => r.id === 1)?.result?.protocolVersion !== "2025-11-25")
+  fail("MCP initialize failed");
 release();
 await tick();
-if (!replies.find((r) => r.id === 2)?.result?.structuredContent?.done) fail("tools/call result missing");
+if (!replies.find((r) => r.id === 2)?.result?.structuredContent?.done)
+  fail("tools/call result missing");
+send({
+  jsonrpc: "2.0",
+  id: 4,
+  method: "server/discover",
+  params: {
+    _meta: {
+      "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+      "io.modelcontextprotocol/clientCapabilities": {}
+    }
+  }
+});
+await tick();
+if (!replies.find((r) => r.id === 4)?.result?.supportedVersions?.includes("2026-07-28"))
+  fail("server/discover failed");
 stdin.end();
 await server.close();
 pageBridge.destroy();
 
 // 5. CLI binary reports the package version.
-const out = execFileSync(process.execPath, [fileURLToPath(new URL("../dist/cli.cjs", import.meta.url)), "--version"], {
-  encoding: "utf8"
-}).trim();
+const out = execFileSync(
+  process.execPath,
+  [fileURLToPath(new URL("../dist/cli.cjs", import.meta.url)), "--version"],
+  {
+    encoding: "utf8"
+  }
+).trim();
 if (out !== `dom2mcp v${pkg.version}`) fail(`CLI --version printed "${out}"`);
 
 console.log(`smoke: OK (node ${process.version}, dom2mcp ${pkg.version})`);

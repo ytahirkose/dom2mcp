@@ -55,7 +55,7 @@ export function App() {
 
 ## Comparison
 
-| Capability | `dom2mcp` v1.7 | Raw `document.modelContext` | `use-webmcp-tool` (Chrome Labs) | `@playwright/mcp` |
+| Capability | `dom2mcp` v2.0 | Raw `document.modelContext` | `use-webmcp-tool` (Chrome Labs) | `@playwright/mcp` |
 | --- | --- | --- | --- | --- |
 | Works without native WebMCP | Yes (`window.__DOM2MCP__`, CLI, `scanDeclarativeTools`) | No | No (no-op when unsupported) | Yes (Playwright browser) |
 | Semantic app tools & schemas (no DOM scraping) | Yes (Zod v3/v4, Standard Schema, JSON Schema) | JSON Schema only | JSON Schema | Accessibility tree / selectors |
@@ -130,7 +130,7 @@ bridge.registerTool({
 - **OpenAI / Anthropic exports** require tool names matching `^[a-zA-Z0-9_-]{1,64}$`; names such as `cart.add` are rewritten (`cart_add`, with a hash suffix on collisions or truncation). Use `createProviderToolNameMap(names)` to map provider tool calls back to the original names.
 - **Schema `pattern`s run against agent input.** `validateArgs` rejects ReDoS-prone patterns with `VALIDATION_ERROR` (since 1.7.0 by analysing the pattern's automaton): exponential ones such as `(a+)+`, `(a|a)*`, `(\w|\d)+`, `(a+){2,100}` or `(a|a){10}(a|a){10}(a|a){8}` always; super-linear ones only for strings longer than their safe length (quadratic such as unanchored `\w+x`: 5,000 characters; cubic such as `^\S+@\S+\.\S+$` or `^(?:(?!.*a.*b).)*$`: 100). Delimited repeats such as `(\d+\.){3}\d+`, backreference patterns and the Zod / validator.js / ajv-formats regexes pass. The guard is an analysis, not a proof or a time limit: give patterned strings a `maxLength`, and see [SECURITY.md](./SECURITY.md) for its limits.
 - **Rate limits** (`maxCallsPerMinute`) count only calls whose arguments pass validation; calls that then await (or fail) human approval still count, so an agent cannot flood the user with prompts.
-- **CLI runtime:** the CDP fallback of `npx dom2mcp` needs Node >= 22 (built-in `WebSocket`); on Node 18/20 install `playwright` or `playwright-core` in the project. Use `--wait <ms>` (or `DOM2MCP_BRIDGE_TIMEOUT_MS`) if your app mounts `window.__DOM2MCP__` late, and `DOM2MCP_CDP_TIMEOUT_MS` (default 120000) for long approvals. `ping` and `tools/list` are answered while a `tools/call` waits for approval; tool calls themselves run one at a time. Messages over 16 MiB (`DOM2MCP_MAX_MESSAGE_BYTES`) are rejected.
+- **CLI:** needs Node >= 22.12 and Chrome/Edge or a project-installed Playwright. Start it with `--headed` when tools need human approval; nobody can approve in a headless browser. The page must stay on the origin of `<url>`; allow others with `--allow-origin <origin>`. Use `--wait <ms>` if your app mounts `window.__DOM2MCP__` late, and `--no-sandbox` only in containers where the browser cannot start otherwise. Details in the [guide](https://github.com/ytahirkose/dom2mcp/blob/main/docs/GUIDE.md).
 
 ---
 

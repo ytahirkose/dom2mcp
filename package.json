@@ -1,6 +1,6 @@
 {
   "name": "dom2mcp",
-  "version": "1.7.3",
+  "version": "2.0.0",
   "mcpName": "io.github.ytahirkose/dom2mcp",
   "description": "Make any React or web app controllable by Chrome WebMCP (document.modelContext) and browser AI agents in 1 line — with schema validation, human approval guards, output sanitization, a local MCP server CLI, Vercel AI SDK tools, Playwright helpers, and a non-Chrome fallback.",
   "type": "module",
@@ -59,14 +59,17 @@
   ],
   "sideEffects": false,
   "scripts": {
-    "build": "tsup",
-    "dev": "tsup --watch",
-    "typecheck": "tsc --noEmit",
-    "lint": "eslint src",
+    "build": "tsdown",
+    "dev": "tsdown --watch",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.browser.json",
+    "lint": "biome check --error-on-warnings",
+    "format": "biome check --write",
     "test": "vitest run",
-    "prepublishOnly": "npm run typecheck && npm run lint && npm run build && npm test && npm run smoke && npm run check-versions",
     "smoke": "node scripts/smoke.mjs",
-    "check-versions": "node scripts/check-versions.mjs"
+    "check-versions": "node scripts/check-versions.mjs",
+    "check-package": "publint --strict && attw --pack . --ignore-rules no-resolution",
+    "verify": "npm run typecheck && npm run lint && npm run build && npm test && npm run smoke && npm run check-versions && npm run check-package",
+    "prepublishOnly": "npm run verify"
   },
   "keywords": [
     "webmcp",
@@ -107,7 +110,7 @@
     "url": "https://github.com/ytahirkose/dom2mcp/issues"
   },
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=22.12.0"
   },
   "peerDependencies": {
     "react": ">=18.0.0",
@@ -122,19 +125,18 @@
     }
   },
   "devDependencies": {
-    "@eslint/js": "^9.39.0",
-    "@testing-library/react": "^16.3.0",
-    "@types/node": "^22.15.0",
-    "@types/react": "^19.2.0",
-    "@types/react-dom": "^19.2.0",
-    "eslint": "^9.39.0",
-    "globals": "^16.5.0",
+    "@arethetypeswrong/cli": "^0.18.6",
+    "@biomejs/biome": "^2.6.11",
+    "@testing-library/react": "^16.3.3",
+    "@types/node": "^22.20.8",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
     "jsdom": "^31.3.0",
-    "react": "^19.2.0",
-    "react-dom": "^19.2.0",
-    "tsup": "^8.5.0",
-    "typescript": "^5.9.2",
-    "typescript-eslint": "^8.76.0",
+    "publint": "^0.3.25",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "tsdown": "^0.23.10",
+    "typescript": "^7.1.2",
     "vitest": "^5.1.2",
     "zod": "^4.6.7"
   }

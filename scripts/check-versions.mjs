@@ -44,7 +44,9 @@ for (const [file, required] of checks) {
       problems.push("server.json: description must be at most 100 characters");
     }
     if (server.name !== pkg.mcpName) {
-      problems.push(`server.json: name "${server.name}" must equal package.json mcpName "${pkg.mcpName}"`);
+      problems.push(
+        `server.json: name "${server.name}" must equal package.json mcpName "${pkg.mcpName}"`
+      );
     }
     continue;
   }

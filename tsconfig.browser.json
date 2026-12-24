@@ -1,0 +1,6 @@
+{
+  // The library runs in browsers: no Node types here, so a Node global in it is a type error.
+  "extends": "./tsconfig.json",
+  "compilerOptions": { "types": [] },
+  "include": ["src/index.ts", "src/react/index.ts", "src/playwright.ts"]
+}

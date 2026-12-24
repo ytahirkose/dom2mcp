@@ -1,18 +1,9 @@
-import {
-  useEffect,
-  useRef,
-  useState,
-  useSyncExternalStore,
-  type CSSProperties
-} from "react";
+import type { CSSProperties } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import { SSR_BRIDGE_SNAPSHOT, useAgentBridge } from "./context";
 
-export type AgentXRayPosition =
-  | "bottom-right"
-  | "bottom-left"
-  | "top-right"
-  | "top-left";
+export type AgentXRayPosition = "bottom-right" | "bottom-left" | "top-right" | "top-left";
 
 export interface AgentXRayProps {
   defaultOpen?: boolean;
@@ -46,7 +37,6 @@ function getCornerStyle(position: AgentXRayPosition): CSSProperties {
       return { ...base, top: "16px", right: "16px" };
     case "bottom-left":
       return { ...base, bottom: "16px", left: "16px" };
-    case "bottom-right":
     default:
       return { ...base, bottom: "16px", right: "16px" };
   }
@@ -64,11 +54,7 @@ export function AgentXRay({
   pulseDurationMs = DEFAULT_PULSE_DURATION_MS
 }: AgentXRayProps) {
   const bridge = useAgentBridge();
-  const snapshot = useSyncExternalStore(
-    bridge.subscribe,
-    bridge.getSnapshot,
-    getServerSnapshot
-  );
+  const snapshot = useSyncExternalStore(bridge.subscribe, bridge.getSnapshot, getServerSnapshot);
 
   const [isClient, setIsClient] = useState(false);
   const [isOpen, setIsOpen] = useState(defaultOpen);
@@ -99,10 +85,7 @@ export function AgentXRay({
 
       const candidates = document.querySelectorAll("[data-agent-action]");
       for (const node of candidates) {
-        if (
-          !(node instanceof HTMLElement) ||
-          node.getAttribute("data-agent-action") !== toolName
-        ) {
+        if (!(node instanceof HTMLElement) || node.getAttribute("data-agent-action") !== toolName) {
           continue;
         }
 
@@ -223,7 +206,6 @@ export function AgentXRay({
 
       {isOpen && (
         <section
-          role="region"
           aria-label="dom2mcp AgentXRay Inspector"
           style={{
             marginTop: "8px",
@@ -311,9 +293,7 @@ export function AgentXRay({
                       <input
                         type="text"
                         aria-label={`JSON arguments for ${tool.name}`}
-                        value={
-                          Object.hasOwn(argsByTool, tool.name) ? argsByTool[tool.name] : "{}"
-                        }
+                        value={Object.hasOwn(argsByTool, tool.name) ? argsByTool[tool.name] : "{}"}
                         onChange={(e) =>
                           setArgsByTool((prev) => ({
                             ...prev,

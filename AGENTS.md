@@ -1,6 +1,6 @@
 # AGENTS.md — AI Coding Agent Integration Guide for `dom2mcp`
 
-This guide defines the mandatory safety and integration rules for AI coding agents integrating **`dom2mcp` v1.7.3** into React, TypeScript, Playwright, or vanilla web applications, or connecting to live pages via the `dom2mcp` MCP CLI bridge.
+This guide defines the mandatory safety and integration rules for AI coding agents integrating **`dom2mcp` v2.0.0** into React, TypeScript, Playwright, or vanilla web applications, or connecting to live pages via the `dom2mcp` MCP CLI bridge.
 
 ---
 
@@ -34,7 +34,7 @@ import { AgentProvider, AgentGuard, useAgentAction, useAgentContext } from "dom2
 function InvoiceActions({ selectedIds }: { selectedIds: string[] }) {
   useAgentContext("selectedInvoiceIds", selectedIds, "Currently selected invoice IDs");
 
-  const { formProps, isRunning, lastError } = useAgentAction({
+  const { invoke, isRunning, lastError } = useAgentAction<{ invoiceIds: string[] }>({
     name: "void_invoices",
     title: "Void Draft Invoices",
     description: "Void the specified draft invoices",
@@ -46,19 +46,23 @@ function InvoiceActions({ selectedIds }: { selectedIds: string[] }) {
       required: ["invoiceIds"],
       additionalProperties: false,
       properties: {
-        invoiceIds: { type: "array", items: { type: "string", minLength: 1 } }
+        invoiceIds: { type: "array", minItems: 1, items: { type: "string", minLength: 1 } }
       }
     },
     handler: async ({ invoiceIds }) => voidInvoicesApi(invoiceIds)
   });
 
   return (
-    <form {...formProps}>
-      <button type="submit" disabled={isRunning}>
+    <>
+      <button
+        type="button"
+        disabled={isRunning || selectedIds.length === 0}
+        onClick={() => void invoke({ invoiceIds: selectedIds })}
+      >
         {isRunning ? "Voiding..." : "Void Selected"}
       </button>
       {lastError && <p role="alert">{lastError}</p>}
-    </form>
+    </>
   );
 }
 
@@ -71,6 +75,8 @@ export function Root({ children }: { children: React.ReactNode }) {
   );
 }
 ```
+
+For an action whose arguments are form fields, spread `formProps` onto a `<form>` instead: every property of the schema needs an input with the same `name`.
 
 ---
 

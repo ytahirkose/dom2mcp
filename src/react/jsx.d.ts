@@ -1,4 +1,3 @@
-/* eslint-disable @typescript-eslint/no-unused-vars */
 import "react";
 
 /**
@@ -7,7 +6,8 @@ import "react";
 export interface WebMcpFormAttributes {
   toolname?: string;
   tooldescription?: string;
-  toolautosubmit?: boolean | "" | "true" | "false";
+  /** React drops boolean values of unknown attributes, so pass a string. */
+  toolautosubmit?: "" | "true" | "false";
 }
 
 /**
@@ -26,7 +26,8 @@ declare module "react" {
   interface FormHTMLAttributes<T> {
     toolname?: string;
     tooldescription?: string;
-    toolautosubmit?: boolean | "" | "true" | "false";
+    /** React drops boolean values of unknown attributes, so pass a string. */
+    toolautosubmit?: "" | "true" | "false";
   }
 
   interface InputHTMLAttributes<T> {

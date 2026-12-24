@@ -14,7 +14,7 @@ updates:
         dependency-type: development
         update-types: [minor, patch]
     ignore:
-      # Majors are reviewed by hand (tsup 9, TypeScript 7, ESLint 10, ...).
+      # Majors are reviewed by hand (they can change the build output or the declared types).
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]
 

@@ -1,4 +1,4 @@
-# dom2mcp v1.7.3 — Complete Reference
+# dom2mcp v2.0.0 — Complete Reference
 
 Zero-dependency TypeScript bridge connecting any React 18/19 or web application to Chrome WebMCP (`document.modelContext`, legacy `navigator.modelContext` fallback, + declarative `<form toolname="..." tooldescription="...">`), a zero-dependency local stdio MCP CLI (`npx dom2mcp mcp <url>`), and non-Chrome browser AI agents (`window.__DOM2MCP__` + `dom2mcp/playwright`).
 
@@ -152,7 +152,10 @@ const unregister = scanDeclarativeTools({
 ### `useAgentAction`
 
 ```tsx
-const { formProps, invoke, isRunning, lastResult, lastError, webMcpSupported } = useAgentAction({
+const { formProps, invoke, isRunning, lastResult, lastError, webMcpSupported } = useAgentAction<{
+  customerEmail: string;
+  amount: number;
+}>({
   name: "create_invoice",
   title: "Create Invoice",
   description: "Creates a new draft invoice",
@@ -180,7 +183,7 @@ const { formProps, invoke, isRunning, lastResult, lastError, webMcpSupported } =
 ### JSX Type Augmentations (`src/react/jsx.d.ts`)
 
 Importing `dom2mcp/react` augments `react` types so strict TypeScript accepts:
-- `<form toolname="..." tooldescription="..." toolautosubmit />`
+- `<form toolname="..." tooldescription="..." toolautosubmit="" />` (React drops the bare `toolautosubmit` shorthand)
 - `<input toolparamdescription="..." toolparamtitle="..." />` (`toolparamtitle` is legacy: Chrome removed it in 148)
 - `<select toolparamdescription="..." toolparamtitle="..." />`
 - `<textarea toolparamdescription="..." toolparamtitle="..." />`
@@ -232,6 +235,7 @@ Importing `dom2mcp/react` augments `react` types so strict TypeScript accepts:
 - `EXECUTION_TIMEOUT`
 - `EXECUTION_ERROR`
 - `ABORTED`
+- `TOOL_UNREGISTERED` (the tool was unregistered while the call waited for validation or approval)
 - `BRIDGE_UNMOUNTED` (pending approval cancelled by `unmount()` / `destroy()`)
 - `BRIDGE_NOT_FOUND` (from `dom2mcp/playwright`)
 
@@ -257,9 +261,10 @@ npx dom2mcp list http://localhost:3000 --json
 npx dom2mcp call http://localhost:3000 search_products '{"query":"keyboard"}'
 ```
 
-- Uses project-installed `playwright` / `playwright-core` if resolvable from `cwd`, falling back to local Chrome / Chromium / Edge headless over Node CDP (`fetch` + native `WebSocket`).
+- Uses project-installed `playwright` / `playwright-core` if resolvable from `cwd`, falling back to an installed Chrome / Chromium / Edge controlled over a private pipe (no debugging port).
+- Options: `--headed` (needed for tools that wait for human approval), `--allow-origin <origin>` (the page must stay on the origin of `<url>` otherwise; error `ORIGIN_NOT_ALLOWED`), `--no-sandbox`, `--wait <ms>`. Other result codes: `PAGE_NAVIGATED` (the tool may have run, do not retry), `PAGE_TIMEOUT`, `RESULT_TOO_LARGE`, `BROWSER_CLOSED`.
 - Lazily connects to `<url>` on the first `tools/list` or `tools/call`, exposes every `window.__DOM2MCP__` tool as a top-level MCP tool plus built-in `dom2mcp_get_context` (`getPageContext(page)`), and forwards `tools/call` into `callPageTool(page, name, args, { source: "mcp-cli" })`.
-- Protocol: negotiates MCP `2025-11-25` (latest), `2025-06-18`, `2025-03-26`, `2024-11-05`. `tools/list` advertises `title`, object `outputSchema`, and `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`). `tools/list` is sorted by name. `initialize` returns `instructions` for the agent. `tools/call` returns a text block plus `structuredContent` for plain-object results; a tool with an object `outputSchema` that returns a non-object gets `isError: true` (`[OUTPUT_SCHEMA_MISMATCH]`, with the returned value and a "the tool ran, do not retry" note), because MCP clients reject it otherwise (the sanitizer's redaction/truncation can also break a strict `outputSchema`).
-- Concurrency: `ping`, `initialize`, `tools/list`, `resources/*` are answered immediately, even while a `tools/call` waits for approval; `tools/call` requests are queued and run one at a time. `notifications/cancelled` removes a queued call (never executed) or drops the response of the running call (the page-side call is not aborted).
+- Protocol: MCP `2026-07-28` (stateless: `server/discover`, per-request `_meta`) and, for clients that use the `initialize` handshake, `2025-11-25`, `2025-06-18`, `2025-03-26` and `2024-11-05`. `tools/list` advertises `title`, object `outputSchema`, and `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`). `tools/list` is sorted by name. `initialize` returns `instructions` for the agent. `tools/call` returns a text block plus `structuredContent` for plain-object results; a tool with an object `outputSchema` that returns a non-object gets `isError: true` (`[OUTPUT_SCHEMA_MISMATCH]`, with the returned value and a "the tool ran, do not retry" note), because MCP clients reject it otherwise (the sanitizer's redaction/truncation can also break a strict `outputSchema`).
+- Concurrency: `ping`, `initialize`, `tools/list`, `resources/*` are answered immediately, even while a `tools/call` waits for approval; `tools/call` requests are queued and run one at a time. `notifications/cancelled` removes a queued call before it runs; for a running call it aborts the page-side call (the handler's `signal` and a pending approval) and the queue moves on after at most 1 s.
 - Limits: messages longer than 16 MiB of UTF-8 (`DOM2MCP_MAX_MESSAGE_BYTES`) are discarded with `-32600`; an `id` that is not a string or number gets `-32600 Invalid Request`.
-- Exported programmatic helpers (`src/cli.ts`): `parseCliArgs`, `runCli`, `handleMcpMessage`, `createDom2McpServer`, `connectToPage`, `isDirectExecution`.
+- Exported programmatic helpers (`src/cli/index.ts`): `parseCliArgs`, `runCli`, `handleMcpMessage`, `createDom2McpServer`, `connectToPage`, `isDirectExecution`.

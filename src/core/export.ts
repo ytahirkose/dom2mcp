@@ -1,4 +1,5 @@
 import type { AgentCallSource, JsonSchemaObject, RegisteredToolInfo } from "../types";
+import { copySchema } from "./schema/copy";
 
 /**
  * Target AI provider / protocol format for `exportToolsForProvider`.
@@ -69,10 +70,7 @@ export interface VercelAiExportedTool {
 export interface VercelAiExecutableTool<TSchema = JsonSchemaObject> {
   description: string;
   inputSchema: TSchema;
-  execute: (
-    args: unknown,
-    execOptions?: { abortSignal?: AbortSignal }
-  ) => Promise<unknown>;
+  execute: (args: unknown, execOptions?: { abortSignal?: AbortSignal }) => Promise<unknown>;
 }
 
 /**
@@ -148,9 +146,7 @@ function withHashSuffix(base: string, original: string): string {
  * Returns a `Map<originalName, providerName>`. Use it (or its inverse) to route a
  * provider's tool call back to `bridge.callTool(originalName, ...)`.
  */
-export function createProviderToolNameMap(
-  names: readonly string[]
-): Map<string, string> {
+export function createProviderToolNameMap(names: readonly string[]): Map<string, string> {
   const result = new Map<string, string>();
   const used = new Set<string>();
 
@@ -188,7 +184,8 @@ export function createProviderToolNameMap(
 
 function normalizeParametersSchema(schema: JsonSchemaObject | undefined): JsonSchemaObject {
   if (schema && typeof schema === "object") {
-    return schema;
+    // A copy: callers adapt the schema (OpenAI strict mode), and the registered one is frozen.
+    return copySchema(schema);
   }
   return { type: "object", properties: {} };
 }
@@ -212,7 +209,9 @@ function toMcpExportedTool(tool: RegisteredToolInfo): McpExportedTool {
     ...(tool.title !== undefined ? { title: tool.title } : {}),
     description: tool.description,
     inputSchema: normalizeParametersSchema(tool.inputSchema),
-    ...(isObjectOutputSchema(tool.outputSchema) ? { outputSchema: tool.outputSchema } : {}),
+    ...(isObjectOutputSchema(tool.outputSchema)
+      ? { outputSchema: copySchema(tool.outputSchema) }
+      : {}),
     annotations: {
       readOnlyHint: tool.readOnlyHint,
       destructiveHint: tool.destructive,
@@ -224,10 +223,7 @@ function toMcpExportedTool(tool: RegisteredToolInfo): McpExportedTool {
   };
 }
 
-function toOpenAiExportedTool(
-  tool: RegisteredToolInfo,
-  providerName: string
-): OpenAiExportedTool {
+function toOpenAiExportedTool(tool: RegisteredToolInfo, providerName: string): OpenAiExportedTool {
   return {
     type: "function",
     function: {
@@ -289,19 +285,11 @@ export function exportToolsForProvider(
 export function exportToolsForProvider(
   tools: readonly RegisteredToolInfo[],
   format: ToolExportFormat
-):
-  | McpExportedTool[]
-  | OpenAiExportedTool[]
-  | AnthropicExportedTool[]
-  | VercelAiExportedTool[];
+): McpExportedTool[] | OpenAiExportedTool[] | AnthropicExportedTool[] | VercelAiExportedTool[];
 export function exportToolsForProvider(
   tools: readonly RegisteredToolInfo[],
   format: ToolExportFormat
-):
-  | McpExportedTool[]
-  | OpenAiExportedTool[]
-  | AnthropicExportedTool[]
-  | VercelAiExportedTool[] {
+): McpExportedTool[] | OpenAiExportedTool[] | AnthropicExportedTool[] | VercelAiExportedTool[] {
   switch (format) {
     case "mcp":
       return tools.map(toMcpExportedTool);
@@ -311,15 +299,11 @@ export function exportToolsForProvider(
     }
     case "anthropic": {
       const names = createProviderToolNameMap(tools.map((tool) => tool.name));
-      return tools.map((tool) =>
-        toAnthropicExportedTool(tool, names.get(tool.name) ?? tool.name)
-      );
+      return tools.map((tool) => toAnthropicExportedTool(tool, names.get(tool.name) ?? tool.name));
     }
     case "vercel-ai": {
       const names = createProviderToolNameMap(tools.map((tool) => tool.name));
-      return tools.map((tool) =>
-        toVercelAiExportedTool(tool, names.get(tool.name) ?? tool.name)
-      );
+      return tools.map((tool) => toVercelAiExportedTool(tool, names.get(tool.name) ?? tool.name));
     }
     default:
       throw new Error(

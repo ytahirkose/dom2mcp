@@ -1,3 +1,4 @@
+import type { FormEvent, FormEventHandler } from "react";
 import {
   useCallback,
   useEffect,
@@ -5,9 +6,7 @@ import {
   useMemo,
   useRef,
   useState,
-  useSyncExternalStore,
-  type FormEvent,
-  type FormEventHandler
+  useSyncExternalStore
 } from "react";
 import { toJsonSchema } from "../core/schema";
 import type {
@@ -21,13 +20,9 @@ import type {
 } from "../types";
 import { useAgentBridge } from "./context";
 
-const useIsomorphicLayoutEffect =
-  typeof window !== "undefined" ? useLayoutEffect : useEffect;
+const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
-export interface UseAgentActionOptions<
-  TArgs = Record<string, unknown>,
-  TResult = unknown
-> {
+export interface UseAgentActionOptions<TArgs = Record<string, unknown>, TResult = unknown> {
   name: string;
   title?: string;
   description: string;
@@ -90,10 +85,7 @@ export interface UseAgentActionFormProps extends Partial<FormToolAttributes> {
   onSubmit?: FormEventHandler<HTMLFormElement>;
 }
 
-export interface UseAgentActionReturn<
-  TArgs = Record<string, unknown>,
-  TResult = unknown
-> {
+export interface UseAgentActionReturn<TArgs = Record<string, unknown>, TResult = unknown> {
   formProps: UseAgentActionFormProps;
   invoke: (args?: TArgs) => Promise<AgentCallResult<TResult>>;
   isRunning: boolean;
@@ -128,7 +120,7 @@ function coerceFieldValue(
   form: HTMLFormElement,
   key: string,
   rawVal: FormDataEntryValue,
-  schemaProp?: JsonSchemaObject
+  expectedTypes: unknown[]
 ): unknown {
   if (typeof rawVal !== "string") {
     return rawVal;
@@ -143,12 +135,6 @@ function coerceFieldValue(
     typeof Element !== "undefined" && control instanceof Element
       ? control.hasAttribute("value")
       : false;
-
-  const expectedTypes = schemaProp?.type
-    ? Array.isArray(schemaProp.type)
-      ? schemaProp.type
-      : [schemaProp.type]
-    : [];
 
   if (
     inputType === "number" ||
@@ -180,8 +166,57 @@ function isPlainSchema(value: unknown): value is JsonSchemaObject {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/**
+ * JSON types a property accepts, through `$ref` and one level of `anyOf` / `oneOf` (nullable and
+ * union schemas). Empty when the schema does not say.
+ */
+function acceptedTypes(
+  prop: JsonSchemaObject | undefined,
+  root: JsonSchemaObject | undefined
+): unknown[] {
+  if (!prop) return [];
+  const node = resolveLocalRef(prop, root);
+  if (node.type !== undefined) return typeList(node.type);
+  const types: unknown[] = [];
+  for (const branch of [...(node.anyOf ?? []), ...(node.oneOf ?? [])]) {
+    const branchTypes = isPlainSchema(branch) ? typeList(resolveLocalRef(branch, root).type) : [];
+    if (branchTypes.length === 0) return [];
+    types.push(...branchTypes);
+  }
+  return types;
+}
+
+const DATE_INPUT_TYPES = new Set(["date", "time", "month", "week", "datetime-local"]);
+
+/** Whether `""` can be a value of the property, rather than a field that was left empty. */
+function acceptsBlank(
+  form: HTMLFormElement,
+  key: string,
+  prop: JsonSchemaObject,
+  root: JsonSchemaObject | undefined,
+  types: unknown[],
+  required: boolean
+): boolean {
+  if (types.length > 0 && !types.includes("string")) return false;
+  // Validation reports a required field that was left empty.
+  if (required && !types.includes("null")) return true;
+  const control = form.elements?.namedItem?.(key);
+  if (control instanceof HTMLInputElement && DATE_INPUT_TYPES.has(control.type)) return false;
+  const node = resolveLocalRef(prop, root);
+  const branches = [node, ...(node.anyOf ?? []), ...(node.oneOf ?? [])]
+    .filter(isPlainSchema)
+    .map((branch) => resolveLocalRef(branch, root));
+  return !branches.some(
+    ({ format, enum: options }) =>
+      format !== undefined || (options !== undefined && !options.includes(""))
+  );
+}
+
 /** Follows a local `$ref` (`#/$defs/Name`) in `root`; anything else is returned as is. */
-function resolveLocalRef(node: JsonSchemaObject, root: JsonSchemaObject | undefined): JsonSchemaObject {
+function resolveLocalRef(
+  node: JsonSchemaObject,
+  root: JsonSchemaObject | undefined
+): JsonSchemaObject {
   let current: unknown = node;
   for (let depth = 0; depth < 8 && isPlainSchema(current); depth += 1) {
     const ref = (current as { $ref?: unknown }).$ref;
@@ -203,9 +238,7 @@ function resolveLocalRef(node: JsonSchemaObject, root: JsonSchemaObject | undefi
 const SCALAR_TYPES = ["string", "number", "integer", "boolean", "object"];
 
 type ArrayShape =
-  | { kind: "array"; schema: JsonSchemaObject }
-  | { kind: "null" }
-  | { kind: "other" };
+  { kind: "array"; schema: JsonSchemaObject } | { kind: "null" } | { kind: "other" };
 
 const OTHER_SHAPE: ArrayShape = { kind: "other" };
 const NULL_SHAPE: ArrayShape = { kind: "null" };
@@ -286,7 +319,8 @@ function arrayOnlySchema(
 
 function extractFormArgs(
   form: HTMLFormElement | null | undefined,
-  rootSchema?: JsonSchemaObject
+  rootSchema?: JsonSchemaObject,
+  submitter?: unknown
 ): Record<string, unknown> {
   const schemaProps = rootSchema?.properties;
   if (!form || typeof FormData === "undefined") {
@@ -298,6 +332,16 @@ function extractFormArgs(
     formData = new FormData(form);
   } catch {
     return {};
+  }
+  // The clicked button's `name=value`, as the browser would send it.
+  if (
+    typeof HTMLButtonElement !== "undefined" &&
+    (submitter instanceof HTMLButtonElement || submitter instanceof HTMLInputElement) &&
+    submitter.name &&
+    submitter.type !== "image" &&
+    (!schemaProps || Object.hasOwn(schemaProps, submitter.name))
+  ) {
+    formData.append(submitter.name, submitter.value);
   }
 
   const arraySchemas = new Map<string, JsonSchemaObject | undefined>();
@@ -317,12 +361,37 @@ function extractFormArgs(
       arraySchema && isPlainSchema(arraySchema.items)
         ? resolveLocalRef(arraySchema.items, rootSchema)
         : undefined;
-    const coerced = coerceFieldValue(form, key, rawVal, arraySchema ? items : prop);
+    const types = acceptedTypes(arraySchema ? items : prop, rootSchema);
+    const required = Boolean(rootSchema?.required?.includes(key));
+    if (
+      typeof rawVal === "string" &&
+      rawVal.trim() === "" &&
+      prop &&
+      !acceptsBlank(form, key, prop, rootSchema, types, required)
+    ) {
+      // An empty number or date field means "no value", not an invalid one.
+      if (types.includes("null") && !arraySchema) grouped.set(key, [null]);
+      continue;
+    }
+    const coerced = coerceFieldValue(form, key, rawVal, types);
     const list = grouped.get(key);
     if (list) {
       list.push(coerced);
     } else {
       grouped.set(key, [coerced]);
+    }
+  }
+
+  // FormData leaves an unchecked checkbox out; for a boolean property that means `false`.
+  for (const [key, prop] of Object.entries(schemaProps ?? {})) {
+    if (grouped.has(key) || !acceptedTypes(prop, rootSchema).includes("boolean")) continue;
+    const control = form.elements?.namedItem?.(key);
+    if (
+      control instanceof HTMLInputElement &&
+      control.type === "checkbox" &&
+      !control.matches(":disabled")
+    ) {
+      grouped.set(key, [false]);
     }
   }
 
@@ -349,10 +418,7 @@ function extractFormArgs(
  * calls, uses a granular `useSyncExternalStore` selector for `webMcpSupported`,
  * and automatically wires `formProps.onSubmit` (supporting `agentInvoked`/`respondWith`).
  */
-export function useAgentAction<
-  TArgs = Record<string, unknown>,
-  TResult = unknown
->(
+export function useAgentAction<TArgs = Record<string, unknown>, TResult = unknown>(
   options: UseAgentActionOptions<TArgs, TResult>
 ): UseAgentActionReturn<TArgs, TResult> {
   const {
@@ -385,6 +451,9 @@ export function useAgentAction<
   const outputSchemaRef = useRef(outputSchema);
   const sanitizeRef = useRef(sanitizeOutput);
   const mountedRef = useRef(true);
+  // This component's own registration: another component may use the same tool name.
+  const registrationRef = useRef<(() => void) | null>(null);
+  const inFlightRef = useRef(0);
 
   useIsomorphicLayoutEffect(() => {
     handlerRef.current = handler;
@@ -404,10 +473,15 @@ export function useAgentAction<
   const [lastResult, setLastResult] = useState<AgentCallResult<TResult> | null>(null);
   const [lastError, setLastError] = useState<string | null>(null);
 
-  const getWebMcpSupported = useCallback(
-    () => bridge.getSnapshot().webMcp.supported,
-    [bridge]
-  );
+  // Counted, so a short call that ends does not hide a longer one that is still running.
+  const trackRunning = useCallback((delta: 1 | -1): void => {
+    inFlightRef.current += delta;
+    if (!mountedRef.current) return;
+    setIsRunning(inFlightRef.current > 0);
+    if (delta === 1) setLastError(null);
+  }, []);
+
+  const getWebMcpSupported = useCallback(() => bridge.getSnapshot().webMcp.supported, [bridge]);
   const getServerWebMcpSupported = useCallback(() => false, []);
 
   const webMcpSupported = useSyncExternalStore(
@@ -427,8 +501,7 @@ export function useAgentAction<
     getServerWebMcpSupported
   );
 
-  const includeDeclarative =
-    declarative === "auto" ? !nativeRegisterTool : declarative !== false;
+  const includeDeclarative = declarative === "auto" ? !nativeRegisterTool : declarative !== false;
 
   const resolvedInputJsonSchema = useMemo(
     () => (inputSchema ? toJsonSchema(inputSchema) : undefined),
@@ -442,11 +515,9 @@ export function useAgentAction<
     () => (outputSchema ? safeSerialize(toJsonSchema(outputSchema)) : ""),
     [outputSchema]
   );
-  const serializedSanitize = useMemo(
-    () => safeSerialize(sanitizeOutput),
-    [sanitizeOutput]
-  );
+  const serializedSanitize = useMemo(() => safeSerialize(sanitizeOutput), [sanitizeOutput]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the serialized schemas/options are the change signal; the values are read from refs
   useEffect(() => {
     if (!enabled) return;
     // Hydration pass of `declarative: "auto"`: the server snapshot keeps the form
@@ -462,72 +533,54 @@ export function useAgentAction<
       return;
     }
 
-    const hasResultSubscription = typeof bridge.subscribeToolResult === "function";
-    const unsubscribeResult = hasResultSubscription
-      ? bridge.subscribeToolResult(name, (result) => {
-          if (!mountedRef.current) return;
-          setLastResult(result as AgentCallResult<TResult>);
-          setLastError(result.ok ? null : (result.error ?? "Tool call failed"));
-          setIsRunning(false);
-        })
-      : undefined;
-
-    const unregisterTool = bridge.registerTool<TArgs, TResult>({
-      name,
-      title,
-      description,
-      inputSchema: schemaRef.current,
-      outputSchema: outputSchemaRef.current,
-      confirm,
-      destructive,
-      readOnlyHint,
-      consequentialHint,
-      untrustedContentHint,
-      debugging,
-      idempotentHint,
-      openWorldHint,
-      maxCallsPerMinute,
-      timeoutMs,
-      sanitizeOutput: sanitizeRef.current,
-      handler: async (args, ctx) => {
-        if (mountedRef.current) {
-          setIsRunning(true);
-          setLastError(null);
-        }
-        try {
-          const result = await handlerRef.current(args, ctx);
-          if (mountedRef.current && !hasResultSubscription) {
-            setLastResult({
-              ok: true,
-              data: result,
-              auditId: ctx.auditId,
-              durationMs: 0
-            });
-          }
-          return result;
-        } catch (err) {
-          if (mountedRef.current && !hasResultSubscription) {
-            const msg = err instanceof Error ? err.message : String(err);
-            setLastError(msg);
-            setLastResult({
-              ok: false,
-              error: msg,
-              code: "EXECUTION_ERROR",
-              auditId: ctx.auditId,
-              durationMs: 0
-            });
-          }
-          throw err;
-        } finally {
-          if (mountedRef.current) {
-            setIsRunning(false);
-          }
-        }
-      }
+    const unsubscribeResult = bridge.subscribeToolResult(name, (result, registration) => {
+      if (!mountedRef.current || registration !== unregisterTool) return;
+      setLastResult(result as AgentCallResult<TResult>);
+      setLastError(result.ok ? null : (result.error ?? "Tool call failed"));
     });
 
+    const unregisterTool = bridge.registerTool<TArgs, TResult>(
+      {
+        name,
+        title,
+        description,
+        // Getters: a new schema with the same JSON (e.g. a Zod refinement that closes over props)
+        // does not re-register the tool, but must validate the next call.
+        get inputSchema() {
+          return schemaRef.current;
+        },
+        get outputSchema() {
+          return outputSchemaRef.current;
+        },
+        confirm,
+        destructive,
+        readOnlyHint,
+        consequentialHint,
+        untrustedContentHint,
+        debugging,
+        idempotentHint,
+        openWorldHint,
+        maxCallsPerMinute,
+        timeoutMs,
+        get sanitizeOutput() {
+          return sanitizeRef.current;
+        },
+        handler: async (args, ctx) => {
+          trackRunning(1);
+          try {
+            return await handlerRef.current(args, ctx);
+          } finally {
+            trackRunning(-1);
+          }
+        }
+      },
+      { owner: mountedRef }
+    );
+    registrationRef.current = unregisterTool;
+
     return () => {
-      unsubscribeResult?.();
+      registrationRef.current = null;
+      unsubscribeResult();
       unregisterTool();
     };
   }, [
@@ -560,10 +613,7 @@ export function useAgentAction<
       args?: TArgs,
       source: "react" | "webmcp" = "react"
     ): Promise<AgentCallResult<TResult>> => {
-      if (mountedRef.current) {
-        setIsRunning(true);
-        setLastError(null);
-      }
+      trackRunning(1);
       try {
         // When the action is disabled the tool is not registered with the
         // bridge, but a human submitting the form (or calling `invoke`) should
@@ -573,10 +623,10 @@ export function useAgentAction<
           const auditId = `local-${startedAt.toString(36)}`;
           let result: AgentCallResult<TResult>;
           try {
-            const data = await handlerRef.current(
-              (args ?? {}) as TArgs,
-              { toolName: name, auditId }
-            );
+            const data = await handlerRef.current((args ?? {}) as TArgs, {
+              toolName: name,
+              auditId
+            });
             result = { ok: true, data, auditId, durationMs: Date.now() - startedAt };
           } catch (err) {
             result = {
@@ -593,26 +643,24 @@ export function useAgentAction<
           }
           return result;
         }
-        const result = await bridge.callTool<TResult>(name, args ?? {}, {
-          source
-        });
+        const registration = registrationRef.current;
+        const result = registration
+          ? await bridge.callRegistration<TResult>(name, registration, args ?? {}, { source })
+          : await bridge.callTool<TResult>(name, args ?? {}, { source });
         if (mountedRef.current) {
           setLastResult(result);
           setLastError(result.ok ? null : (result.error ?? "Tool call failed"));
         }
         return result;
       } finally {
-        if (mountedRef.current) {
-          setIsRunning(false);
-        }
+        trackRunning(-1);
       }
     },
-    [bridge, name, enabled]
+    [bridge, name, enabled, trackRunning]
   );
 
   const invoke = useCallback(
-    (args?: TArgs): Promise<AgentCallResult<TResult>> =>
-      invokeWithSource(args, "react"),
+    (args?: TArgs): Promise<AgentCallResult<TResult>> => invokeWithSource(args, "react"),
     [invokeWithSource]
   );
 
@@ -628,7 +676,11 @@ export function useAgentAction<
           : undefined;
       const isAgentInvoked = Boolean(webMcpEvent?.agentInvoked);
 
-      const args = extractFormArgs(event.currentTarget, resolvedInputJsonSchema) as TArgs;
+      const args = extractFormArgs(
+        event.currentTarget,
+        resolvedInputJsonSchema,
+        (nativeEvent as SubmitEvent | undefined)?.submitter
+      ) as TArgs;
 
       const callPromise = invokeWithSource(args, isAgentInvoked ? "webmcp" : "react");
 

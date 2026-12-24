@@ -69,48 +69,6 @@ jobs:
       - name: Verify registry signatures and provenance of installed packages
         run: npm audit signatures
 
-      - name: Lint package metadata (publint)
-        run: npx --yes publint@0.3
-
-      - name: Check type resolution (attw)
-        # node10 cannot resolve subpath exports (no typesVersions) and llms*.txt are not JS.
-        run: npx --yes @arethetypeswrong/cli@0.18 --pack . --ignore-rules no-resolution
-
-  # The published package declares Node >= 18 (engines). Node 18 and 20 are
-  # end-of-life, but the declared range is still exercised: the test runner
-  # (Vitest 5) needs Node >= 22.12, so on Node 18/20 the built package is checked by
-  # scripts/smoke.mjs: ESM/CJS entry points, a bridge call without a DOM, schema
-  # validation (async Zod, ReDoS guard), the sanitizer, and the CLI stdio MCP server.
-  runtime-compat:
-    needs: verify
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        node-version: [18, 20]
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Setup Node.js 24 for the build
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24
-          cache: npm
-
-      - name: Install and build
-        run: |
-          npm ci --ignore-scripts
-          npm run build
-
-      - name: Setup Node.js ${{ matrix.node-version }}
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: ${{ matrix.node-version }}
-
-      - name: Smoke test on Node ${{ matrix.node-version }}
-        run: npm run smoke
+      - name: Check package metadata and type resolution (publint, attw)
+        # attw: node10 cannot resolve subpath exports (no typesVersions) and llms*.txt are not JS.
+        run: npm run check-package

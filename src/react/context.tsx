@@ -1,12 +1,7 @@
-import {
-  createContext,
-  useContext,
-  useEffect,
-  useMemo,
-  useState,
-  type ReactNode
-} from "react";
-import { createAgentBridge, getDefaultBridge, type AgentBridge } from "../core/bridge";
+import type { ReactNode } from "react";
+import { createContext, useContext, useEffect, useMemo, useState } from "react";
+import type { AgentBridge } from "../core/bridge";
+import { createAgentBridge, getDefaultBridge } from "../core/bridge";
 import type { AgentBridgeOptions, AgentBridgeSnapshot, WebMcpSupportInfo } from "../types";
 
 const AgentBridgeContext = createContext<AgentBridge | null>(null);
@@ -44,11 +39,7 @@ export interface AgentProviderProps {
  * Uses `mount()` / `unmount()` in `useEffect` so React 18/19 `<StrictMode>`
  * double-invocations cleanly re-attach `window.__DOM2MCP__` and native WebMCP tools.
  */
-export function AgentProvider({
-  bridge,
-  options,
-  children
-}: AgentProviderProps) {
+export function AgentProvider({ bridge, options, children }: AgentProviderProps) {
   const [ownedBridge] = useState<AgentBridge | null>(() =>
     bridge ? null : createAgentBridge({ ...options, autoMount: false })
   );
@@ -66,11 +57,7 @@ export function AgentProvider({
     };
   }, [ownedBridge]);
 
-  return (
-    <AgentBridgeContext.Provider value={activeBridge}>
-      {children}
-    </AgentBridgeContext.Provider>
-  );
+  return <AgentBridgeContext.Provider value={activeBridge}>{children}</AgentBridgeContext.Provider>;
 }
 
 /**

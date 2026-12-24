@@ -7,6 +7,63 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-24
+
+A full audit of the package. Most apps upgrade without code changes; see "Changed" for what can break.
+
+### Security
+- **A script on the page could switch off human approval.** `window.__DOM2MCP__.listTools()` returned the bridge's own objects, so `listTools()[0].confirm = "never"` (or a changed `inputSchema`) took effect. The bridge now hands out deeply frozen copies.
+- **Arguments could change after approval.** The bridge kept the caller's object while a prompt was open; changing it, or using getters or non-enumerable properties, made the tool run with something else than what was validated and shown. Arguments are now copied once, before validation; calls from the page or the browser's agent are reduced to JSON.
+- **`getContext()` and `readResource()` leaked values that `get_page_context` redacts**, because the key (`sessionToken`) was not considered.
+- **A double click on Approve could approve two queued requests.** Every request now gets its own prompt, and one that directly follows another ignores clicks for half a second.
+- **Chrome submitted declarative forms without asking.** With `scanDeclarativeTools({ confirm: "always" })`, a submit by the browser's own agent is now held until a person approves it.
+- `scanDeclarativeTools` no longer lets agents set read-only fields or fields in a disabled `<fieldset>`, and keeps password values out of results, prompts and the audit log.
+- Approving a call whose tool has been unregistered, or taken over by another component, in the meantime no longer runs it (`TOOL_UNREGISTERED`), and one call can open only one prompt.
+
+- **CLI: any local process could take over the page** through the debugging port; the browser is now controlled over a pipe. The Chrome sandbox, which was switched off on Linux and with Playwright, stays on.
+- **CLI: a redirect could send tool arguments to another origin.** Tools are refused unless the page is on the origin of `<url>` or one given with `--allow-origin`.
+- CLI: pages can no longer write to the user's Downloads folder, print terminal escape sequences through `list`, or exhaust memory with huge results.
+- The approval prompt shows every argument the schema declares before anything else, so long fillers or a colliding key (`amount<script></script>`) cannot hide or replace the real value. What does not fit is listed (`PendingApproval.omittedArgs`).
+- **ReDoS guard:** patterns such as `\s*.{0,200}$` could block the page for seconds. Bounded repeats now count, lookbehinds are followed, and the patterns of one call share a budget.
+- More secrets are redacted (`DBPassword`, `accesstoken`, `ASIA…`, `glpat-`, `npm_`, `whsec_`, JSON passwords in text) and more invisible characters removed, also in keys.
+
+### Added
+- **MCP `2026-07-28`** (`server/discover`, per-request `_meta`, cache hints), next to the handshake-based versions, and JSON-RPC batches for `2025-03-26`.
+- CLI options `--headed` (approve guarded tools in a visible window), `--allow-origin` and `--no-sandbox`.
+- Standard Schemas that are functions (ArkType, Effect).
+- JSON Schema: `not`, `if`/`then`/`else`, `contains`, `propertyNames`, `min`/`maxProperties`, `dependentRequired`, `dependentSchemas`, `$anchor` and local `$id` are enforced. They were silently ignored; keywords that still are log a warning in development.
+
+### Changed
+- **CLI: redirects to another origin are refused**, also `http` to `https`, `example.com` to `www.example.com` and `localhost` to `127.0.0.1`. Use the final address, or `--allow-origin <origin>`.
+- **CLI: the browser sandbox is on by default.** Containers that run as root usually need `--no-sandbox`.
+- **Node >= 22.12** (Node 18 and 20 are end of life). Only the CLI, SSR and Playwright run in Node; browser support is unchanged.
+- **Registering a tool name twice** no longer replaces the first registration for good: the newest one is used, and the earlier one comes back when it is unregistered. `invoke()` and `formProps` always run the handler of their own component.
+- `<AgentGuard />` is a native modal `<dialog>`: usable above an application dialog that is already open, scrollable on small screens. Focus starts on Reject.
+- `useAgentAction` forms: an optional number, date, enum or `format` field that is left blank is omitted instead of failing validation, an unchecked boolean checkbox is sent as `false`, and the pressed button's `name`/`value` is included.
+- JSON Schema: `minLength` / `maxLength` count code points, a broken local `$ref` or an empty `anyOf` / `oneOf` refuses every input, and some regexes get a lower length limit.
+- `toJsonSchema()` returns a new object, and a validator that returns `undefined` yields `undefined` instead of the raw input.
+- `sanitizeAgentOutput`: two keys that become equal after cleaning are kept apart with a suffix.
+- CLI: `list` and `call` exit with 1 when the page cannot be loaded; an unknown tool is a JSON-RPC error (`-32602`); closing stdin ends the server within 1.5 s.
+- `toolautosubmit` accepts `""`, `"true"` or `"false"` in JSX. React never wrote the boolean shorthand to the page.
+- New `reason: "submit_disabled"` when every submit button of a declarative form is still disabled a second after filling it.
+- `sanitizeOutput.redactKeys` of a tool are added to the bridge's `redactKeys` instead of replacing them.
+
+### Fixed
+- **A completed action could be reported as failed** (inviting the agent to run it again) when a listener or a getter in the result threw.
+- Declarative forms: controlled React checkboxes and radios are really updated; inputs that a framework replaced since the scan are filled; buttons outside the form (`form="id"`) are used; one form with a field named like a form method (`getAttribute`) no longer breaks the whole scan.
+- **CLI: a crashed browser, an `alert()` or a page that never finishes loading blocked the server.** It now reconnects, dismisses dialogs, and uses the bridge as soon as it appears. Cancelling a running call aborts it in the page, and killing the process leaves no browser behind.
+- CLI: one malformed tool no longer makes MCP clients reject the whole list, and results are checked against `outputSchema`.
+- Recursive `oneOf` schemas took exponential time.
+- `sanitizeAgentOutput` no longer redacts `token_count`, `nextPageToken` and similar, or breaks joined emoji and Persian text.
+- `useAgentAction`: `isRunning` stays true until the last overlapping call ends, and refinements see the latest props.
+- `useAgentContext`: unmounting a component no longer removes a key that another one has set.
+- `toJsonSchema`: nested recursive Zod v4 schemas pointed to the wrong definition.
+- A native registration that Chrome rejected as a duplicate is retried when the other tool goes away.
+- An invalid per-call `timeoutMs` no longer disables the tool's own timeout.
+
+### Internal
+- The code is split into small modules, built with tsdown (tsup is no longer maintained) and TypeScript 7, and checked with Biome instead of ESLint. Still no runtime dependencies.
+
 ## [1.7.3] - 2026-12-24
 
 ### Security
