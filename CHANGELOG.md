@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.0.1] - 2026-12-25
+
+### Fixed
+- `scanDeclarativeTools({ observe: true })` now rescans schemas when external form-associated controls (`form="<id>"`) change.
+- Sanitized and capped client-supplied `uri` values (128 chars) in `resources/read` JSON-RPC error responses.
+- Included `server.json` in `package.json` `files`, added `TOOL_UNREGISTERED` to `llms.txt`, and updated `README.md` with absolute GitHub URLs and concise highlights.
+
 ## [3.0.0] - 2026-12-25
 
 The API is unchanged; only the module format is not.
