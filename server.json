@@ -8,12 +8,12 @@
     "source": "github"
   },
   "websiteUrl": "https://ytahirkose.github.io/dom2mcp/",
-  "version": "1.7.2",
+  "version": "1.7.3",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "dom2mcp",
-      "version": "1.7.2",
+      "version": "1.7.3",
       "runtimeHint": "npx",
       "transport": {
         "type": "stdio"

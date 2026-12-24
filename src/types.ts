@@ -241,7 +241,10 @@ export interface PendingApproval {
   id: string;
   toolName: string;
   description: string;
+  /** Arguments as shown to the user: sanitized, long values and lists shortened */
   args: unknown;
+  /** `true` when `args` differs from what the tool will receive (shortened, redacted, markup removed) */
+  argsAltered?: boolean;
   destructive: boolean;
   confirmPolicy: ConfirmPolicy;
   createdAt: number;

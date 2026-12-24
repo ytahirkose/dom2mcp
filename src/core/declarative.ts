@@ -522,9 +522,36 @@ function populateControls(
   }
 
   // Standard input, textarea, or single select
-  setNativeValue(first, rawValue === null || rawValue === undefined ? "" : String(rawValue));
+  const next = rawValue === null || rawValue === undefined ? "" : String(rawValue);
+  const previous = first.value;
+  setNativeValue(first, next);
+  const type = isInputElement(first) ? first.type.toLowerCase() : "";
+  const expected = VALUE_FORMATS[type];
+  // The browser silently replaces a malformed value ("24/12/2026" in a date input) by "" / black
+  if (
+    expected &&
+    next.trim() !== "" &&
+    (type === "color" ? first.value === "#000000" && !BLACK.test(next.trim()) : first.value === "")
+  ) {
+    setNativeValue(first, previous);
+    throw new Error(`Invalid value for "${first.name}": expected ${expected}`);
+  }
   dispatchControlEvents(first);
 }
+
+/** Colors that may be black: browsers accept CSS colors, and write black for anything else. */
+const BLACK = /^(?:#0+|black|[a-z]+\(.*\))$/i;
+
+/** Input types whose value the browser discards when it is malformed. */
+const VALUE_FORMATS: Record<string, string | undefined> = {
+  date: "a date as YYYY-MM-DD",
+  time: "a time as HH:MM",
+  month: "a month as YYYY-MM",
+  week: "a week as YYYY-Www",
+  "datetime-local": "a date and time as YYYY-MM-DDTHH:MM",
+  number: "a number",
+  color: "a color as #rrggbb"
+};
 
 function findSubmitter(form: HTMLFormElement): HTMLElement | null {
   const candidate = form.querySelector(

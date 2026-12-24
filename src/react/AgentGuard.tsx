@@ -285,6 +285,11 @@ export function AgentGuard({
         <pre style={PRE_STYLE}>
           <code>{formattedArgs}</code>
         </pre>
+        {pending.argsAltered && (
+          <p style={{ margin: 0, fontSize: "12px", color: "#fcd34d", lineHeight: 1.5 }}>
+            Shortened or redacted for display. The tool receives the original arguments.
+          </p>
+        )}
 
         <div style={{ display: "flex", justifyContent: "flex-end", gap: "10px" }}>
           <button

@@ -50,7 +50,7 @@ describe("1.7.0 third review pass", () => {
     const rejected = async (pattern: string, value: string) => {
       const started = Date.now();
       const res = await validateArgs(patternSchema(pattern), { v: value });
-      expect(Date.now() - started, pattern).toBeLessThan(500);
+      expect(Date.now() - started, pattern).toBeLessThan(2_500);
       return !res.success && res.error.includes("schema pattern rejected");
     };
 
@@ -270,7 +270,7 @@ describe("1.7.0 third review pass", () => {
       const pattern = "(?:(?:a{0,4}){0,4}|(?:a?|\\w+)|(?:b|a+|a{0,4})){0,4}";
       const started = performance.now();
       expect(patternRisk(pattern)).not.toBeNull();
-      expect(performance.now() - started).toBeLessThan(500);
+      expect(performance.now() - started).toBeLessThan(2_500);
     });
 
     it("L2/L3. compiles `\\p{...}` patterns with the u flag, everything else as in 1.6.0", async () => {

@@ -7,11 +7,14 @@ const useIsomorphicLayoutEffect =
 function safeSerializeValue(value: unknown): string {
   if (value === undefined) return "undefined";
   try {
-    const seen = new WeakSet<object>();
+    // A repeated object becomes a reference to its first occurrence. That handles cycles, and the
+    // key still changes when e.g. `{ users, selected: users[i] }` selects another user.
+    const seen = new Map<object, number>();
     return JSON.stringify(value, (_key, val: unknown) => {
       if (typeof val === "object" && val !== null) {
-        if (seen.has(val)) return "[Circular]";
-        seen.add(val);
+        const first = seen.get(val);
+        if (first !== undefined) return `[Ref ${first}]`;
+        seen.set(val, seen.size);
       }
       if (typeof val === "bigint") return val.toString();
       if (val instanceof Map) {

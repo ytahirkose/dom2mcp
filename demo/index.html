@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>dom2mcp v1.7.2 — Mini E-Commerce + Browser AI Agent &amp; MCP Bridge</title>
+    <title>dom2mcp v1.7.3 — Mini E-Commerce + Browser AI Agent &amp; MCP Bridge</title>
     <style>
       :root {
         --bg: #020617;
@@ -378,7 +378,7 @@
   <body>
     <header>
       <div class="brand">
-        <strong style="font-size: 16px">dom2mcp v1.7.2</strong>
+        <strong style="font-size: 16px">dom2mcp v1.7.3</strong>
         <span class="badge" id="transport-badge">Detecting WebMCP...</span>
       </div>
       <div class="muted">
@@ -693,7 +693,7 @@ npx dom2mcp call http://localhost:3000 add_to_cart '{"sku":"kb_75"}'</pre>
           };
 
           window.__DOM2MCP__ = {
-            version: "1.7.2",
+            version: "1.7.3",
             listTools: () => getSnapshot().tools,
             callTool: (name, args) => bridge.callTool(name, args),
             getContext: () => getSnapshot().context,
@@ -738,7 +738,7 @@ npx dom2mcp call http://localhost:3000 add_to_cart '{"sku":"kb_75"}'</pre>
           mod = await import("../dist/index.js");
         } catch {
           try {
-            mod = await import("https://esm.sh/dom2mcp@1.7.2");
+            mod = await import("https://esm.sh/dom2mcp@1.7.3");
           } catch {
             mod = createInlineFallback();
           }

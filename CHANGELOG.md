@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.7.3] - 2026-12-24
+
+### Security
+- **`sanitizeAgentOutput`: Markdown inside a quoted attribute could still become an event handler.** In `<div title="`, blank line, `[a](x/onclick=…)">`, a Markdown renderer with HTML enabled ends the HTML block at the blank line; the quote of the generated `href` then closes `title`. Line breaks in quoted attribute values are now written as `&#10;`, which the browser reads as the same value. Output rendered as plain HTML was not affected.
+- **The approval prompt says when it does not show everything.** Arguments are shortened and redacted for display, without a hint that the tool receives more. `<AgentGuard />` now shows a note, and `PendingApproval` has `argsAltered: true` for custom prompts.
+
+### Fixed
+- **`useAgentContext` published stale state when an object appeared twice in the value**, e.g. `{ users, selected: users[i] }`: selecting another user did not update the context.
+- `multipleOf` rejected valid large decimals (`1234567.89` with `0.01`).
+- `validateArgs` applies local `$ref`s (`#/$defs/…`), `patternProperties` and boolean property schemas (`{ secret: false }`), which it ignored. Arguments that break such a rule are now refused, also when they are nested too deeply to check.
+- Declarative forms: a value the browser discards (`"24/12/2026"` in a date input) is reported as an error; it was submitted empty and reported as applied.
+- `toJsonSchema`: a nullable Zod v3 enum or literal advertises `null` as allowed.
+
+### Performance
+- `uniqueItems` takes linear time (30,000 items blocked the page for over a second).
+
 ## [1.7.2] - 2026-12-24
 
 ### Security

@@ -621,10 +621,11 @@ function zodToJsonSchema(
     case "ZodNullable": {
       const innerSchema = asSchemaObject(def.innerType);
       const inner = innerSchema ? toJsonSchemaInternal(innerSchema, seen) : {};
-      if (typeof inner.type === "string" && !inner.anyOf) {
+      if (typeof inner.type === "string" && !inner.anyOf && inner.const === undefined) {
         return withDescription({
           ...inner,
-          type: [inner.type, "null"]
+          type: [inner.type, "null"],
+          ...(inner.enum ? { enum: [...inner.enum, null] } : {})
         });
       }
       return withDescription({
@@ -760,11 +761,71 @@ function deepEqual(a: unknown, b: unknown): boolean {
   return false;
 }
 
+/** Resolve a `$ref` inside the same document (`#`, `#/$defs/Address`); others are not checked. */
+function resolveLocalRef(
+  root: JsonSchemaObject | boolean,
+  ref: string
+): JsonSchemaObject | boolean | undefined {
+  if (ref === "#") return root;
+  if (!ref.startsWith("#/")) return undefined;
+  let node: unknown = root;
+  for (const part of ref.slice(2).split("/")) {
+    let key = part;
+    try {
+      key = decodeURIComponent(part);
+    } catch {
+      // not percent-encoded
+    }
+    key = key.replace(/~1/g, "/").replace(/~0/g, "~");
+    if (typeof node !== "object" || node === null || !Object.hasOwn(node, key)) return undefined;
+    node = (node as Record<string, unknown>)[key];
+  }
+  return typeof node === "boolean" || isPlainObject(node) ? (node as JsonSchemaObject | boolean) : undefined;
+}
+
+/** Index of the first item equal to an earlier one, or -1. Compares only items with equal keys. */
+function findDuplicateIndex(items: readonly unknown[]): number {
+  const buckets = new Map<unknown, unknown[]>();
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i];
+    let key: unknown = item;
+    if (typeof item === "object" && item !== null) {
+      try {
+        // Same key whatever the property order
+        key = `json:${JSON.stringify(item, (_k, v: unknown) =>
+          isPlainRecordObject(v)
+            ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, v[k]]))
+            : v
+        )}`;
+      } catch {
+        key = "json:";
+      }
+    }
+    const bucket = buckets.get(key);
+    if (!bucket) buckets.set(key, [item]);
+    else if (bucket.some((other) => deepEqual(other, item))) return i;
+    else bucket.push(item);
+  }
+  return -1;
+}
+
 function validateAgainstJsonSchema(
-  schema: JsonSchemaObject,
+  schema: JsonSchemaObject | boolean,
   value: unknown,
-  path: string
+  path: string,
+  root: JsonSchemaObject | boolean = schema,
+  activeRefs: readonly string[] = []
 ): string | null {
+  if (typeof schema === "boolean") return schema ? null : `${path}: is not allowed`;
+  // `activeRefs`: references being followed for this value; meeting one again adds nothing
+  if (typeof schema.$ref === "string" && !activeRefs.includes(schema.$ref)) {
+    const target = resolveLocalRef(root, schema.$ref);
+    if (target !== undefined) {
+      const err = validateAgainstJsonSchema(target, value, path, root, [...activeRefs, schema.$ref]);
+      if (err) return err;
+    }
+  }
+
   if (schema.const !== undefined && !deepEqual(value, schema.const)) {
     return `${path}: expected constant value ${JSON.stringify(schema.const)}`;
   }
@@ -839,7 +900,13 @@ function validateAgainstJsonSchema(
       schema.multipleOf > 0
     ) {
       const quotient = value / schema.multipleOf;
-      if (!Number.isFinite(quotient) || Math.abs(quotient - Math.round(quotient)) > 1e-9) {
+      // The rounding error of the division grows with the quotient (1234567.89 / 0.01)
+      const tolerance = Math.min(0.01, Math.max(1e-9, Math.abs(quotient) * Number.EPSILON * 4));
+      const isMultiple =
+        Number.isInteger(value) && Number.isInteger(schema.multipleOf)
+          ? value % schema.multipleOf === 0
+          : Number.isFinite(quotient) && Math.abs(quotient - Math.round(quotient)) <= tolerance;
+      if (!isMultiple) {
         return `${path}: value ${value} is not a multiple of ${schema.multipleOf}`;
       }
     }
@@ -853,12 +920,9 @@ function validateAgainstJsonSchema(
       return `${path}: array has ${value.length} items, more than maxItems ${schema.maxItems}`;
     }
     if (schema.uniqueItems === true) {
-      for (let i = 0; i < value.length; i += 1) {
-        for (let j = i + 1; j < value.length; j += 1) {
-          if (deepEqual(value[i], value[j])) {
-            return `${path}: array items must be unique (duplicate at index ${j})`;
-          }
-        }
+      const duplicate = findDuplicateIndex(value);
+      if (duplicate !== -1) {
+        return `${path}: array items must be unique (duplicate at index ${duplicate})`;
       }
     }
     let startIdx = 0;
@@ -866,8 +930,8 @@ function validateAgainstJsonSchema(
       const tupleLen = Math.min(value.length, schema.prefixItems.length);
       for (let i = 0; i < tupleLen; i += 1) {
         const prefixSchema = schema.prefixItems[i];
-        if (prefixSchema) {
-          const err = validateAgainstJsonSchema(prefixSchema, value[i], `${path}[${i}]`);
+        if (prefixSchema !== undefined) {
+          const err = validateAgainstJsonSchema(prefixSchema, value[i], `${path}[${i}]`, root);
           if (err) return err;
         }
       }
@@ -880,7 +944,7 @@ function validateAgainstJsonSchema(
 
     if (isPlainObject(schema.items)) {
       for (let i = startIdx; i < value.length; i += 1) {
-        const err = validateAgainstJsonSchema(schema.items, value[i], `${path}[${i}]`);
+        const err = validateAgainstJsonSchema(schema.items, value[i], `${path}[${i}]`, root);
         if (err) return err;
       }
     }
@@ -901,7 +965,8 @@ function validateAgainstJsonSchema(
           const err = validateAgainstJsonSchema(
             propSchema,
             value[propKey],
-            `${path}.${propKey}`
+            `${path}.${propKey}`,
+            root
           );
           if (err) return err;
         }
@@ -909,6 +974,26 @@ function validateAgainstJsonSchema(
     }
 
     const declared = new Set(schema.properties ? Object.keys(schema.properties) : []);
+    if (isPlainObject(schema.patternProperties)) {
+      for (const [pattern, sub] of Object.entries(schema.patternProperties)) {
+        const regex = pattern.length <= MAX_SCHEMA_PATTERN_LENGTH ? compilePattern(pattern) : null;
+        if (!regex) return `${path}: invalid schema regex pattern`;
+        for (const key of Object.keys(value)) {
+          const risk = patternRisk(pattern, key.length);
+          if (risk) return `${path}: schema pattern rejected (ReDoS guard: ${risk})`;
+          regex.lastIndex = 0;
+          if (!regex.test(key)) continue;
+          declared.add(key);
+          const err = validateAgainstJsonSchema(
+            sub as JsonSchemaObject | boolean,
+            value[key],
+            `${path}.${key}`,
+            root
+          );
+          if (err) return err;
+        }
+      }
+    }
     if (schema.additionalProperties === false) {
       for (const key of Object.keys(value)) {
         if (!declared.has(key)) {
@@ -921,7 +1006,8 @@ function validateAgainstJsonSchema(
           const err = validateAgainstJsonSchema(
             schema.additionalProperties as JsonSchemaObject,
             propVal,
-            `${path}.${key}`
+            `${path}.${key}`,
+            root
           );
           if (err) return err;
         }
@@ -931,7 +1017,7 @@ function validateAgainstJsonSchema(
 
   if (Array.isArray(schema.anyOf) && schema.anyOf.length > 0) {
     const anyValid = schema.anyOf.some(
-      (sub) => validateAgainstJsonSchema(sub, value, path) === null
+      (sub) => validateAgainstJsonSchema(sub, value, path, root, activeRefs) === null
     );
     if (!anyValid) {
       return `${path}: did not match any allowed schema in anyOf`;
@@ -940,7 +1026,7 @@ function validateAgainstJsonSchema(
 
   if (Array.isArray(schema.oneOf) && schema.oneOf.length > 0) {
     const validCount = schema.oneOf.filter(
-      (sub) => validateAgainstJsonSchema(sub, value, path) === null
+      (sub) => validateAgainstJsonSchema(sub, value, path, root, activeRefs) === null
     ).length;
     if (validCount !== 1) {
       return `${path}: must match exactly one schema in oneOf`;
@@ -949,7 +1035,7 @@ function validateAgainstJsonSchema(
 
   if (Array.isArray(schema.allOf)) {
     for (const sub of schema.allOf) {
-      const err = validateAgainstJsonSchema(sub, value, path);
+      const err = validateAgainstJsonSchema(sub, value, path, root, activeRefs);
       if (err) return err;
     }
   }
@@ -1016,6 +1102,13 @@ export function warnRejectedSchemaPatterns(toolName: string, schema: unknown): v
     if (isPlainObject(node.properties)) {
       for (const [key, child] of Object.entries(node.properties)) {
         visit(child, `${path}.${key}`, depth + 1);
+      }
+    }
+    for (const keyword of ["patternProperties", "$defs", "definitions"] as const) {
+      const group = node[keyword];
+      if (!isPlainObject(group)) continue;
+      for (const [key, child] of Object.entries(group)) {
+        visit(child, `${path}.${keyword}[${JSON.stringify(key)}]`, depth + 1);
       }
     }
     if (Array.isArray(node.prefixItems)) {
@@ -1108,7 +1201,13 @@ export async function validateArgs(
   }
 
   const jsonSchema = toJsonSchema(schema);
-  const error = validateAgainstJsonSchema(jsonSchema, input, "args");
+  let error: string | null;
+  try {
+    error = validateAgainstJsonSchema(jsonSchema, input, "args");
+  } catch (err) {
+    if (!(err instanceof RangeError)) throw err;
+    error = "args: nested too deeply"; // stack overflow through a recursive `$ref`
+  }
   if (error) {
     return { success: false, error };
   }

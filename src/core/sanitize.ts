@@ -420,7 +420,13 @@ function scrubTagAttributes(text: string): string {
             break;
           }
           value = text.slice(i + 1, close);
-          eqAndValue = eq + quote + value.replace(/</g, "&lt;").replace(/>/g, "&gt;") + quote;
+          // Line breaks are encoded too (same value for the browser): Markdown ends an HTML
+          // block at a blank line, and links rendered inside the quotes would close them.
+          eqAndValue =
+            eq +
+            quote +
+            value.replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\r\n?|\n/g, "&#10;") +
+            quote;
           i = close + 1;
         } else {
           const valueStart = i;

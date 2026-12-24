@@ -272,6 +272,16 @@ function resolveSanitizeOptions(
   return { ...base, ...override };
 }
 
+/** Whether two values look the same in an approval prompt. */
+function isSameJson(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  try {
+    return JSON.stringify(a) === JSON.stringify(b);
+  } catch {
+    return false; // cyclic / BigInt arguments
+  }
+}
+
 /**
  * Core WebMCP + fallback agent bridge managing tool registration, schema validation,
  * human-in-the-loop approvals, rate limiting, output sanitization, live page context,
@@ -1099,11 +1109,13 @@ export class AgentBridge {
     const timeoutMs = clampTimeoutMs(this.options.approvalTimeoutMs);
     const expiresAt = timeoutMs !== undefined ? createdAt + timeoutMs : undefined;
 
+    const shownArgs = this.sanitizeForLog(args);
     const approval: PendingApproval = {
       id,
       toolName: info.name,
       description: info.description,
-      args: this.sanitizeForLog(args),
+      args: shownArgs,
+      ...(isSameJson(args, shownArgs) ? {} : { argsAltered: true }),
       destructive: info.destructive,
       confirmPolicy: info.confirm,
       createdAt,
