@@ -350,10 +350,34 @@ function toJsonSchemaPattern(raw: string | null): string | undefined {
     // call fail, so such patterns are not advertised; the browser still checks
     // them when the form is submitted.
     new RegExp(anchored, "u");
+    // Valid under both, but read differently: with `v`, `[`, `&&` and `--` inside
+    // a class are a nested class, an intersection and a subtraction (`[\w&&\d]` is
+    // digits only); with `u` they are literal characters.
+    if (hasClassSetSyntax(raw)) return undefined;
     return anchored;
   } catch {
     return undefined;
   }
+}
+
+/** Whether a character class contains an unescaped `[`, `&&` or `--`. */
+function hasClassSetSyntax(pattern: string): boolean {
+  let inClass = false;
+  for (let i = 0; i < pattern.length; i += 1) {
+    const ch = pattern[i];
+    if (ch === "\\") {
+      i += 1;
+      continue;
+    }
+    if (!inClass) {
+      if (ch === "[") inClass = true;
+      continue;
+    }
+    if (ch === "]") inClass = false;
+    else if (ch === "[") return true;
+    else if ((ch === "&" || ch === "-") && pattern[i + 1] === ch) return true;
+  }
+  return false;
 }
 
 let unicodeSetsFlagSupported: boolean | undefined;
