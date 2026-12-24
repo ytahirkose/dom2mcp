@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [1.7.1] - 2026-12-23
+## [1.7.1] - 2026-12-24
 
 ### Security
 - **ReDoS guard and regex modifiers**: inside `(?s:...)`, `.` also matches line terminators, but the guard analysed it as "any character except a line terminator". `^(?s:(.|\n)*)y$` was accepted and backtracked exponentially on engines that support modifiers (Chrome 125+, Node 23+; 24 newlines took 115 ms, doubling with each one). The guard now follows `(?s:...)` and `(?m:...)` (where `^` is a line start, not an anchor) exactly.
@@ -28,14 +28,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Object keys and `RegExp` sources are scrubbed like string values.
   - SVG `<set>`/`<animate>` `to`/`from`/`by`/`values` are checked for script URLs. `values` is decoded before it is split, so `&#59;` counts as `;`.
   - Also checked: Markdown autolinks (`<javascript:...>`), backslash-escaped schemes (`[x](javascript\:...)`), and reference definitions inside block quotes or list items (`> [x]: javascript:...`).
+  - Markdown destinations: the start of the destination after every `](` and `]:` is checked on its own, so it no longer depends on how the rest of the link parses. This covers an escaped `\<` inside `<...>`, nested or overlapping links (`a]([x](javascript&colon;...)`) and escaped brackets in labels (`[a\]b]: ...`); the last two were already exploitable in 1.7.0. A blocked destination becomes `#blocked ` followed by the old text, which is no longer a link.
+  - Redaction, Markdown blocking and scrubbing repeat until the text stops changing (at most 4 rounds). If it is still changing after the last round, every `<` is escaped and every `](` / `]:` is broken (`]\(`), instead of returning text that no round has checked.
+  - A bare `<` at the end of the output is escaped, and truncation neither ends on `<` nor cuts an `&lt;` in half, so two outputs written one after the other cannot form a tag.
 
   Results:
   - Some of these payloads were already exploitable in 1.7.0; others were added by the first 1.7.1 scrubber and found in review before release.
-  - 320,000 attack-weighted random inputs, alone and embedded in a page with later quotes: no script-capable output (jsdom), and the output is stable when sanitized again.
+  - 320,000 attack-weighted random inputs, alone and embedded in a page with later quotes: no script-capable output (jsdom), and the output is stable when sanitized again. Two independent reviews' fuzzers (HTML tokenizer states with a parse5 oracle, Markdown with `commonmark` and `marked` as oracles) found nothing live in several million HTML and Markdown inputs each.
   - 29 Chromium payloads, 15 of which execute against 1.7.0, alone and embedded: none execute.
 - **Secret redaction**:
   - A custom `redactedPlaceholder` containing `$&` or `$'` re-inserted the secret it replaced, because it was used as a replacement pattern. It is now inserted literally.
-  - `Authorization: Basic <base64>` is redacted, but only with the `Authorization:` header name.
+  - `Authorization: Basic <base64>` is redacted, but only with the `Authorization:` header name and only when the value (standard or URL-safe base64) decodes to `user:password`; prose such as `Authorization: Basic auth is required` is kept. It runs after the other detectors, so a token after `Basic` is still redacted whole.
   - The keys `pwd`, `apiKeys`, `accessTokens`, `refreshTokens` and `authTokens` are redacted.
 
 ### Fixed
@@ -52,7 +55,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Array items were never coerced: `z.array(z.number())` received strings.
 
   Now:
-  - A property that only accepts arrays always gets an array, and each entry is coerced with the `items` schema. This covers `type: "array"`, `["array", "null"]`, a local `$ref` to an array, and `anyOf`/`oneOf` whose non-null branches are arrays, such as `.nullable()`.
+  - A property that only accepts arrays always gets an array, and each entry is coerced with the `items` schema. This covers `type: "array"`, `["array", "null"]`, a local `$ref` to an array, an `allOf` member that requires an array, `type: "array"` combined with `anyOf`, and `anyOf`/`oneOf` whose non-null branches are arrays, such as `.nullable()`. Each schema node is examined once (cycles and nesting deeper than 4 count as "also accepts a scalar").
   - A property that also accepts a scalar (`["string", "array"]`, `z.union([z.string(), z.array(...)])`) still gets a single value as a scalar, as in 1.7.0.
 - **`sanitizeAgentOutput` truncation**:
   - A `maxOutputChars` below 15 returned the 15-character `... [TRUNCATED]` marker, which is longer than the limit.
@@ -67,6 +70,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Text that only looked like a handler inside an unquoted value is kept. In `<img/src=x/onerror=...>`, `onerror=...` is part of `src` for the browser.
   - A bare `on` attribute is kept (`Record<K, on>`).
   - Object keys containing markup are scrubbed.
+  - A `<` at the very end is escaped: `a <` becomes `a &lt;`.
+  - A key-like `]:` followed by a real script URL is blocked like a reference definition: `urls[0]: javascript:alert(1)` becomes `urls[0]: #blocked javascript:alert(1)`.
   - The new redacted keys and the `Authorization: Basic` header (see Security).
 - Declarative forms and `useAgentAction` arrays: see Fixed.
 
