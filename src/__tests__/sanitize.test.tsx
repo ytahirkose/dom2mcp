@@ -1275,13 +1275,15 @@ describe("2.0: keys and approval prompts", () => {
   it("many colliding keys stay linear", () => {
     const value = Object.fromEntries(
       Array.from({ length: 20_000 }, (_, i) => [
-        `a${"\u200B".repeat(i % 50)}\u2060`.repeat(1 + i / 50),
+        // The index in invisible binary digits: every key becomes "a" once cleaned.
+        `a${i.toString(2).replace(/0/g, "\u200B").replace(/1/g, "\u2060")}`,
         i
       ])
     );
     const started = performance.now();
-    sanitizeAgentOutput(value, { maxTotalChars: 0 });
+    const result = sanitizeAgentOutput(value, { maxTotalChars: 0 });
     expect(performance.now() - started).toBeLessThan(5_000);
+    expect(Object.keys(result as object)).toHaveLength(20_000);
   });
 
   const schema = {
