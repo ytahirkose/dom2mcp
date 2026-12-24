@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { sanitizeAgentOutput } from "../index";
+import { redactAndScrub } from "../core/sanitize";
 
 // Script-capable output after the browser's HTML parser has read it (jsdom):
 // dangerous elements, event-handler attributes, script URLs in URL attributes.
@@ -273,6 +274,137 @@ describe("1.7.1 fourth review pass: follow-up (sanitizer)", () => {
         expect(performance.now() - started, text.slice(0, 6)).toBeLessThan(250);
       }
       expect(sanitizeAgentOutput("[x](<javascript:alert(1)>)")).toBe("[x](#blocked)");
+    });
+  });
+
+  describe("second review", () => {
+    const md = (text: string) => sanitizeAgentOutput(text, { maxTotalChars: 0, maxOutputChars: 0 }) as string;
+    // Independent check (no renderer is a dev dependency): every destination start
+    // in the output must not begin with a script URL once entities, backslash
+    // escapes and whitespace are removed; no `<scheme:` autolink may be one either.
+    function scriptDestinations(out: string): string[] {
+      const found: string[] = [];
+      const decode = (raw: string) =>
+        raw
+          .replace(/&colon;?/gi, ":")
+          .replace(/&(?:tab|newline);?/gi, "")
+          .replace(/&#x([0-9a-f]+);?/gi, (_m, h: string) => String.fromCodePoint(Math.min(parseInt(h, 16), 0x10ffff)))
+          .replace(/&#(\d+);?/g, (_m, d: string) => String.fromCodePoint(Math.min(Number(d), 0x10ffff)))
+          .replace(/\\([!-/:-@[-`{-~])/g, "$1")
+          // eslint-disable-next-line no-control-regex
+          .replace(/[\u0000-\u0020]+/g, "");
+      const bad = /^(?:javascript:|vbscript:|data:(?:text\/html|image\/svg\+xml|application\/xhtml\+xml))/i;
+      for (const m of out.matchAll(/\](?:\(\s*|:[ \t]*\n?[ \t]*)(?:<([^\n>]*)|(\S*))/g)) {
+        if (bad.test(decode(m[1] ?? m[2]!))) found.push(m[0]);
+      }
+      for (const m of out.matchAll(/<([A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*)>/g)) {
+        if (bad.test(decode(m[1]!))) found.push(m[0]);
+      }
+      return found;
+    }
+
+    it("R2-S1/S2/S4. every destination is checked on its own", () => {
+      for (const payload of [
+        "[x](<&#106;avascript:alert(1) //\\<>)",
+        "[x]: <&#106;avascript:alert(1) //\\<>\n\n[x]",
+        "[x]" + "(<&#106;avascript:alert(1) //]".repeat(5) + "(<&#106;avascript:alert(1) //>" + ">>>>>)",
+        "a]([x](javascript&colon;alert(1))",
+        "[a\\]b]: javascript&colon;alert(1)\n\n[a\\]b]",
+        "![i](<\tjava\\script:alert(1)>)",
+        `[x](<${" ".repeat(300)}javascript:alert(1)>)`
+      ]) {
+        const out = md(payload);
+        expect(scriptDestinations(out), `${payload} -> ${out}`).toEqual([]);
+        expect(md(out), payload).toBe(out);
+      }
+      expect(md("[x](<&#106;avascript:alert(1) //\\<>)")).toBe("[x](#blocked &#106;avascript:alert(1) //\\<>)");
+    });
+
+    it("R2-S2. the round limit fails closed", () => {
+      const opts = { stripHtmlTags: true, redactSecrets: true, placeholder: "[REDACTED]" };
+      // `sk-` + placeholder rounds: the first round changes the text, so a limit
+      // of 1 cannot confirm it; whatever is left is neutralised.
+      const input = "<b>x</b> [a](https://e) <https://e> [r]: /p sk-abcdefghijklmnopqrstuvwx";
+      const out = redactAndScrub(input, opts, 1);
+      expect(out).not.toMatch(/<|\]\(|\]:/);
+      expect(out).toContain("&lt;b>x&lt;/b>");
+      expect(out).toContain("[a]\\(https://e)");
+      expect(out).toContain("[r]\\: /p");
+      expect(redactAndScrub(input, opts)).toBe(sanitizeAgentOutput(input));
+      // Without a limit problem the result is unchanged.
+      expect(redactAndScrub("[a](https://e) <b>x</b>", opts)).toBe("[a](https://e) <b>x</b>");
+    });
+
+    it("R2-S3/S6. Basic runs last, whole URL-safe values, prose kept", () => {
+      for (const token of [
+        "github_pat_11ABCDEFG0123456789",
+        "xoxb-1234567890-abcdefghij",
+        "Bearer abcdef123456",
+        "ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+        "sk-abcdefghijklmnopqrstuvwx"
+      ]) {
+        expect(sanitizeAgentOutput(`Authorization: Basic ${token} next`), token).toMatch(
+          /^Authorization: Basic (?:Bearer )?\[REDACTED\] next$/
+        );
+      }
+      expect(sanitizeAgentOutput("Authorization: Basic YWQ6bWk_Pn5-_w end")).toBe("Authorization: Basic [REDACTED] end");
+      expect(sanitizeAgentOutput("Authorization: Basic dXNlcjpwYXNz== next")).toBe("Authorization: Basic [REDACTED] next");
+      for (const prose of [
+        "Authorization: Basic auth is required",
+        'Authorization: Basic realm="x"',
+        "Authorization: Basic credentials",
+        "Basic dXNlcjpwYXNz"
+      ]) {
+        expect(sanitizeAgentOutput(prose)).toBe(prose);
+      }
+    });
+
+    it("R2-S8. a trailing bare `<` is escaped (cannot join the next output)", () => {
+      const first = sanitizeAgentOutput("a <") as string;
+      expect(first).toBe("a &lt;");
+      expect(sanitizeAgentOutput("x <b>", { maxOutputChars: 3 })).not.toMatch(/<$/);
+      expect(liveAnywhere(first + "img src=x onerror=alert(1)>")).toEqual([]);
+      expect(sanitizeAgentOutput("a < b")).toBe("a < b");
+      // Truncation neither ends on `<` nor cuts an `&lt;` in half.
+      expect(sanitizeAgentOutput("a <", { maxTotalChars: 5 })).toBe("a ");
+      expect(sanitizeAgentOutput("< x<button", { maxTotalChars: 5 })).not.toMatch(/[<&]$/);
+    });
+
+    it("R2-M. new destination checks stay linear", () => {
+      for (const text of [
+        "](< ".repeat(50_000),
+        "](<&#0".repeat(30_000),
+        "]:\n<".repeat(50_000),
+        "]( ".repeat(60_000),
+        `](<${"\t".repeat(200_000)}`
+      ]) {
+        const started = performance.now();
+        md(text);
+        expect(performance.now() - started, JSON.stringify(text.slice(0, 6))).toBeLessThan(400);
+      }
+    });
+
+    it("R2-F. seeded Markdown fuzz: no script destination, idempotent", () => {
+      let seed = 0x6d2b79f5;
+      const rnd = () => {
+        seed ^= seed << 13;
+        seed >>>= 0;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed >>>= 0;
+        return seed / 4294967296;
+      };
+      const pick = <T,>(a: T[]): T => a[Math.floor(rnd() * a.length)]!;
+      const js = ["javascript:alert(1)", "&#106;avascript:alert(1)", "javascript&colon;a", "javascript\\:a", "&#x6a;avascript&#58;a", "JAVA\tSCRIPT:a", "data:text/html,x"];
+      const parts = ["[x]", "[x](", "](", "]: ", "<", ">", ")", "(", " ", "\n", "\\<", "\\>", "\\(", "\\)", "\\]", "//", '"t"', "> ", "- ", "`", "<b>", '<b onx="">', "&lt;", "<!-- -->", "a", "\t", "![i](", "sk-abcdefghijklmnopqrstu"];
+      for (let n = 0; n < 4000; n += 1) {
+        let s = pick(["[x](", "[x](<", "[x]: <", "[x]: ", "", "![a]("]) + pick(js);
+        for (let i = Math.floor(rnd() * 10); i--; ) s += rnd() < 0.2 ? pick(js) : pick(parts);
+        s += pick([")", ">)", "", ">\n\n[x]", "\n\n[x]"]);
+        const out = md(s);
+        expect(scriptDestinations(out), `${JSON.stringify(s)} -> ${JSON.stringify(out)}`).toEqual([]);
+        expect(md(out), JSON.stringify(s)).toBe(out);
+      }
     });
   });
 
