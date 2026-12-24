@@ -180,10 +180,66 @@ function isPlainSchema(value: unknown): value is JsonSchemaObject {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/** Follows a local `$ref` (`#/$defs/Name`) in `root`; anything else is returned as is. */
+function resolveLocalRef(node: JsonSchemaObject, root: JsonSchemaObject | undefined): JsonSchemaObject {
+  let current: unknown = node;
+  for (let depth = 0; depth < 8 && isPlainSchema(current); depth += 1) {
+    const ref = (current as { $ref?: unknown }).$ref;
+    if (typeof ref !== "string" || !ref.startsWith("#/") || !root) break;
+    let target: unknown = root;
+    for (const raw of ref.slice(2).split("/")) {
+      const segment = raw.replace(/~1/g, "/").replace(/~0/g, "~");
+      target =
+        isPlainSchema(target) && Object.hasOwn(target, segment)
+          ? (target as Record<string, unknown>)[segment]
+          : undefined;
+    }
+    if (!isPlainSchema(target)) break;
+    current = target;
+  }
+  return current as JsonSchemaObject;
+}
+
+const SCALAR_TYPES = ["string", "number", "integer", "boolean", "object"];
+
+/**
+ * The array schema of a property that only accepts arrays (or `null`):
+ * `type: "array"`, `type: ["array", "null"]`, a `$ref` to one, or an
+ * `anyOf`/`oneOf` whose non-null branches are all arrays (`.nullable()`).
+ * `undefined` when the property also accepts a scalar (`["string", "array"]`),
+ * which keeps the 1.7.0 behaviour (one value stays a scalar).
+ */
+function arrayOnlySchema(
+  prop: JsonSchemaObject | undefined,
+  root: JsonSchemaObject | undefined
+): JsonSchemaObject | undefined {
+  if (!prop) return undefined;
+  const branches: JsonSchemaObject[] = [];
+  const collect = (node: JsonSchemaObject, depth: number): void => {
+    const resolved = resolveLocalRef(node, root);
+    const union = resolved.anyOf ?? resolved.oneOf;
+    if (Array.isArray(union) && depth < 4) {
+      for (const branch of union) if (isPlainSchema(branch)) collect(branch, depth + 1);
+    } else {
+      branches.push(resolved);
+    }
+  };
+  collect(prop, 0);
+  let found: JsonSchemaObject | undefined;
+  for (const branch of branches) {
+    const types = Array.isArray(branch.type) ? branch.type : branch.type ? [branch.type] : [];
+    if (types.length === 1 && types[0] === "null") continue;
+    if (!types.includes("array") || types.some((t) => SCALAR_TYPES.includes(t))) return undefined;
+    if (!found) found = branch;
+  }
+  return found;
+}
+
 function extractFormArgs(
   form: HTMLFormElement | null | undefined,
-  schemaProps?: Record<string, JsonSchemaObject>
+  rootSchema?: JsonSchemaObject
 ): Record<string, unknown> {
+  const schemaProps = rootSchema?.properties;
   if (!form || typeof FormData === "undefined") {
     return {};
   }
@@ -195,14 +251,24 @@ function extractFormArgs(
     return {};
   }
 
-  const isArrayProp = (prop: JsonSchemaObject | undefined): boolean =>
-    prop?.type === "array" || (Array.isArray(prop?.type) && prop.type.includes("array"));
+  const arraySchemas = new Map<string, JsonSchemaObject | undefined>();
+  const arraySchemaFor = (key: string): JsonSchemaObject | undefined => {
+    if (!arraySchemas.has(key)) {
+      const prop = schemaProps && Object.hasOwn(schemaProps, key) ? schemaProps[key] : undefined;
+      arraySchemas.set(key, arrayOnlySchema(prop, rootSchema));
+    }
+    return arraySchemas.get(key);
+  };
   const grouped = new Map<string, unknown[]>();
   for (const [key, rawVal] of formData.entries()) {
-    const prop = schemaProps?.[key];
-    // For an array property each entry is one item: coerce it with the item schema.
-    const items = isArrayProp(prop) && isPlainSchema(prop!.items) ? prop!.items : undefined;
-    const coerced = coerceFieldValue(form, key, rawVal, isArrayProp(prop) ? items : prop);
+    const prop = schemaProps && Object.hasOwn(schemaProps, key) ? schemaProps[key] : undefined;
+    // For an array-only property each entry is one item: coerce it with the item schema.
+    const arraySchema = arraySchemaFor(key);
+    const items =
+      arraySchema && isPlainSchema(arraySchema.items)
+        ? resolveLocalRef(arraySchema.items, rootSchema)
+        : undefined;
+    const coerced = coerceFieldValue(form, key, rawVal, arraySchema ? items : prop);
     const list = grouped.get(key);
     if (list) {
       list.push(coerced);
@@ -216,9 +282,9 @@ function extractFormArgs(
     // defineProperty (not `args[key] = ...`) so a control named `__proto__`
     // becomes an own property instead of replacing the object's prototype.
     Object.defineProperty(args, key, {
-      // An array property stays an array with a single entry (one checked box,
-      // one selected option).
-      value: values.length === 1 && !isArrayProp(schemaProps?.[key]) ? values[0] : values,
+      // An array-only property stays an array with a single entry (one checked
+      // box, one selected option).
+      value: values.length === 1 && !arraySchemaFor(key) ? values[0] : values,
       enumerable: true,
       writable: true,
       configurable: true
@@ -513,10 +579,7 @@ export function useAgentAction<
           : undefined;
       const isAgentInvoked = Boolean(webMcpEvent?.agentInvoked);
 
-      const args = extractFormArgs(
-        event.currentTarget,
-        resolvedInputJsonSchema?.properties
-      ) as TArgs;
+      const args = extractFormArgs(event.currentTarget, resolvedInputJsonSchema) as TArgs;
 
       const callPromise = invokeWithSource(args, isAgentInvoked ? "webmcp" : "react");
 
