@@ -15,30 +15,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - sensitive-key matching was cubic in the number of words in a key (an 8,000-character key took 34 s);
   - the JWT detector restarted at every `-` (`"eyJ-"` repeated over 200 KB took 17 s);
   - unterminated `<!--` (400 KB: 14 s), unclosed `<script>` blocks and nested `<scr<script>ipt>` were also slow;
+  - Markdown destinations rescanned to the end of the text from every `](<` (200 KB: 4 s);
   - typed arrays and Buffers were fully expanded before the output budget applied (20 MB: 5 s).
-  All of these are now linear (milliseconds on the same inputs). HTML removal gives the same result as 1.7.0 (200,000-input differential fuzz). Text that still reassembles tags after 16 removal passes has every remaining `<` escaped.
-- **`sanitizeAgentOutput` HTML scrubbing** now scans start tags the way the HTML tokenizer does. Handlers previously survived in browser-parsed output in these cases:
-  - bogus comments (`<?x <a title="?><img src=x onerror=...>">`);
-  - raw-text elements (`<xmp>`, `<textarea>`, `<noembed>`) whose closing tag sat inside a quoted value;
-  - `<` in unquoted values (`<a onclick=... title=x<y>`);
-  - stray quotes in attribute names (`<a onclick=... x">`);
-  - tag names such as `<my_el onclick=...>`.
-  `<` and `>` inside quoted attribute values are now written as `&lt;` / `&gt;`, which the browser reads as the same value. Also blocked:
-  - SVG `<set>`/`<animate>` `to`/`from`/`by`/`values` script URLs;
-  - Markdown autolinks (`<javascript:...>`);
-  - backslash-escaped schemes (`[x](javascript\:...)`);
-  - reference definitions inside block quotes and list items (`> [x]: javascript:...`).
-- **`redactedPlaceholder`**: a custom placeholder containing `$&` or `$'` re-inserted the secret it replaced (it was used as a replacement pattern). It is now inserted literally.
+  All of these are now linear. Every regex and loop in the sanitizer was measured at 50/100/200/400 KB: at most 77 ms at 400 KB, roughly doubling with the size. JWT matches are the same as in 1.7.0, including tokens right after `-`.
+- **`sanitizeAgentOutput` HTML scrubbing** now follows how the browser tokenizes HTML:
+  - Start tags are read with the browser's rules: tag names such as `<my_el>`, `<` in unquoted values, and quotes in attribute names.
+  - `<` and `>` inside a tag, apart from the opening `<`, are written as `&lt;` / `&gt;`. The browser reads the same values, so a quoted value cannot end a bogus comment (`<?x ...`) or a raw-text element (`<xmp>`, `<textarea>`, `<title>`) early.
+  - A tag that is never closed (no `>`, or an unclosed quote) is not always dropped by the browser: inside `<title>`, a comment or CDATA it is plain text and the next tag is live. From such a tag on, every `<` that could start markup is escaped.
+  - Removing an attribute never joins its neighbours. `<img o onx=""nerror=...>` used to become `<img onerror=...>`.
+  - Attribute scrubbing is the last step. Markdown blocking, secret redaction and a custom `redactedPlaceholder` can no longer move a tag boundary after the scrub. Examples: `<img x=](<javascript:> ...>`, a PEM block spanning two tags, and `sk-...(javascript:...)` becoming `[REDACTED](javascript:...)`.
+  - Truncation never leaves half a tag.
+  - Object keys and `RegExp` sources are scrubbed like string values.
+  - SVG `<set>`/`<animate>` `to`/`from`/`by`/`values` are checked for script URLs. `values` is decoded before it is split, so `&#59;` counts as `;`.
+  - Also checked: Markdown autolinks (`<javascript:...>`), backslash-escaped schemes (`[x](javascript\:...)`), and reference definitions inside block quotes or list items (`> [x]: javascript:...`).
+
+  Results:
+  - Some of these payloads were already exploitable in 1.7.0; others were added by the first 1.7.1 scrubber and found in review before release.
+  - 320,000 attack-weighted random inputs, alone and embedded in a page with later quotes: no script-capable output (jsdom), and the output is stable when sanitized again.
+  - 29 Chromium payloads, 15 of which execute against 1.7.0, alone and embedded: none execute.
+- **Secret redaction**:
+  - A custom `redactedPlaceholder` containing `$&` or `$'` re-inserted the secret it replaced, because it was used as a replacement pattern. It is now inserted literally.
+  - `Authorization: Basic <base64>` is redacted, but only with the `Authorization:` header name.
+  - The keys `pwd`, `apiKeys`, `accessTokens`, `refreshTokens` and `authTokens` are redacted.
 
 ### Fixed
-- **Declarative HTML `pattern`s were checked with different flags than the browser.** Browsers compile them with `v` (per code point), but `validateArgs` compiled them without flags. Values the form accepts were refused with `VALIDATION_ERROR`, for example `.{1,3}` on two emoji or `[^a]` on one emoji. Patterns that need `v`-only syntax (`[\p{L}--[a-z]]`) were advertised but made every call fail. Patterns derived from HTML are now compiled and analysed with `u`. Patterns that only work with `v` are no longer advertised; the browser still checks them on submit. Plain JSON Schema patterns keep the 1.6.0 flag policy.
-- **`useAgentAction` `formProps`**: when only one checkbox of a group was checked, or one option of a `<select multiple>` was selected, an array property received a string. The tool's own schema then rejected the submit. Array items were also never coerced (`z.array(z.number())` received strings). Properties whose schema type is `array` now always get an array, and each entry is coerced with the `items` schema.
-- **`sanitizeAgentOutput` truncation**: a `maxOutputChars` below 15 returned the 15-character `... [TRUNCATED]` marker, which is longer than the limit. Cuts could also split a surrogate pair. Both are fixed for `maxOutputChars` and `maxTotalChars`.
+- **Declarative HTML `pattern`s were checked with different flags than the browser.** Browsers compile them with `v` (per code point); `validateArgs` compiled them without flags.
+  - Values the form accepts were refused with `VALIDATION_ERROR`, for example `.{1,3}` on two emoji or `[^a]` on one emoji.
+  - Patterns that need `v`-only syntax (`[\p{L}--[a-z]]`) were advertised but made every call fail.
+
+  Now:
+  - Patterns derived from HTML are compiled and analysed with `u`.
+  - Patterns that only work with `v` are no longer advertised, and neither are patterns that `u` and `v` read differently (a class containing `[`, `&&` or `--`, such as `[\w&&\d]`). The browser still checks these on submit.
+  - Plain JSON Schema patterns keep the 1.6.0 flag policy.
+- **`useAgentAction` `formProps`**:
+  - With one checkbox of a group checked, or one option of a `<select multiple>` selected, an array property received a string, so the tool's own schema rejected the submit.
+  - Array items were never coerced: `z.array(z.number())` received strings.
+
+  Now:
+  - A property that only accepts arrays always gets an array, and each entry is coerced with the `items` schema. This covers `type: "array"`, `["array", "null"]`, a local `$ref` to an array, and `anyOf`/`oneOf` whose non-null branches are arrays, such as `.nullable()`.
+  - A property that also accepts a scalar (`["string", "array"]`, `z.union([z.string(), z.array(...)])`) still gets a single value as a scalar, as in 1.7.0.
+- **`sanitizeAgentOutput` truncation**:
+  - A `maxOutputChars` below 15 returned the 15-character `... [TRUNCATED]` marker, which is longer than the limit.
+  - Cuts could split a surrogate pair.
+
+  Both are fixed for `maxOutputChars` and `maxTotalChars`.
 
 ### Behaviour changes
-- `sanitizeAgentOutput` no longer redacts a JWT glued directly to a preceding `-` (`x-eyJ...`). Detection starts only at the beginning of a run of base64url characters, which keeps it linear.
-- `sanitizeAgentOutput` writes `<` / `>` inside quoted HTML attribute values as `&lt;` / `&gt;`. It no longer removes text that only looked like a handler inside an unquoted value (`<img/src=x/onerror=...>`, where `onerror=...` is part of `src` for the browser).
-- Declarative forms: see Fixed. Values with characters outside the BMP now validate the way the browser does, and `v`-only patterns are no longer advertised.
+- `sanitizeAgentOutput`:
+  - `<` / `>` inside an HTML tag (except its opening `<`) are written as `&lt;` / `&gt;`.
+  - From a tag that is never closed, later `<` before a letter, `/`, `!` or `?` are escaped: `a <b 'c` becomes `a &lt;b 'c`.
+  - Text that only looked like a handler inside an unquoted value is kept. In `<img/src=x/onerror=...>`, `onerror=...` is part of `src` for the browser.
+  - A bare `on` attribute is kept (`Record<K, on>`).
+  - Object keys containing markup are scrubbed.
+  - The new redacted keys and the `Authorization: Basic` header (see Security).
+- Declarative forms and `useAgentAction` arrays: see Fixed.
 
 ### Changed
 - Dev dependencies: `typescript-eslint` 8.76.0 (supersedes Dependabot PR #4). No runtime dependency changes (there are none).
