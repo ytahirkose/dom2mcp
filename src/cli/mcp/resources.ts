@@ -52,7 +52,8 @@ export async function readResource(
     : null;
   if (content === null || content === undefined) {
     const code = modern ? INVALID_PARAMS : LEGACY_RESOURCE_NOT_FOUND;
-    throw new RpcError(code, `Resource not found: ${uri}`, { uri });
+    const safeUri = cleanText(uri, 128, false);
+    throw new RpcError(code, `Resource not found: ${safeUri}`, { uri: safeUri });
   }
   if (!isRecord(content) || typeof content.text !== "string") {
     throw new Error("the page returned an invalid resource");

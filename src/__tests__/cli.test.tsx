@@ -1720,6 +1720,11 @@ describe("untrusted page data", () => {
     ]);
     expect((await read("dom2mcp://context/bad")).error.code).toBe(-32603);
     expect((await read("file:///etc/passwd")).error.code).toBe(-32002);
+    const dirtyUri = `file:///etc/passwd/${"a".repeat(300)}\u001b[31m`;
+    const dirtyErr = (await read(dirtyUri)).error;
+    expect(dirtyErr.code).toBe(-32002);
+    expect(dirtyErr.data.uri.length).toBeLessThanOrEqual(128);
+    expect(dirtyErr.message).not.toContain("\u001b");
   });
 
   it("checks results against the announced outputSchema", async () => {

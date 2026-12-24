@@ -398,6 +398,22 @@ describe("shadow roots, resets and live updates", () => {
     bridge.destroy();
   });
 
+  it("rescans schema when an external form-associated control changes", async () => {
+    document.body.innerHTML = `
+      <form id="ext-form" toolname="ext" tooldescription="External controls"></form>
+      <input id="ext-input" form="ext-form" name="q" />`;
+    const bridge = createAgentBridge({ exposeGlobal: false, defaultConfirm: "never" });
+    const stop = scanDeclarativeTools({ bridge, root: document, observe: true });
+    expect(bridge.listTools()[0]!.inputSchema.required ?? []).toEqual([]);
+
+    const input = document.getElementById("ext-input")!;
+    input.setAttribute("required", "");
+    await flush();
+    expect(bridge.listTools()[0]!.inputSchema.required).toEqual(["q"]);
+    stop();
+    bridge.destroy();
+  });
+
   it("observe: changing an <option>/radio value attribute updates the enum", async () => {
     document.body.innerHTML = `
       <form toolname="o" tooldescription="d">

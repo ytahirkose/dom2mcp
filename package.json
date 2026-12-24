@@ -36,7 +36,8 @@
     "llms.txt",
     "llms-full.txt",
     "skills",
-    "registry"
+    "registry",
+    "server.json"
   ],
   "sideEffects": false,
   "scripts": {

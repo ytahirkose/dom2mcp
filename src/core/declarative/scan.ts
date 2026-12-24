@@ -420,7 +420,19 @@ export function scanDeclarativeTools(options: ScanDeclarativeToolsOptions = {}):
           releaseChanged(form, entry);
           continue;
         }
-        if (changedTargets.some((node) => node === form || form.contains(node))) {
+        const isAssociatedControl = (node: Node): boolean => {
+          if (node === form || form.contains(node)) return true;
+          const el = node as Element;
+          return (
+            (node as HTMLInputElement).form === form ||
+            Boolean(
+              form.id &&
+                typeof el.getAttribute === "function" &&
+                el.getAttribute("form") === form.id
+            )
+          );
+        };
+        if (changedTargets.some(isAssociatedControl)) {
           if (JSON.stringify(deriveFormSchema(form)) !== entry.schemaKey) {
             releaseChanged(form, entry);
           }
@@ -465,7 +477,8 @@ export function scanDeclarativeTools(options: ScanDeclarativeToolsOptions = {}):
         "multiple",
         "value",
         "toolparamdescription",
-        "toolparamtitle"
+        "toolparamtitle",
+        "form"
       ]
     });
   }

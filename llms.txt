@@ -83,7 +83,7 @@ const result = await generateText({ model, tools: createVercelAITools(bridge, { 
 - Human approval policies: `confirm: "never" | "destructive" | "always"`, `approvalTimeoutMs`, `AbortSignal`, and portaled `<AgentGuard />` (`useId()`, Tab focus trap, focus restoration, Escape-to-reject).
 - `sanitizeAgentOutput`: invisible Unicode is stripped before HTML/URL scrubbing; script URLs are blocked in HTML attributes, Markdown links, and Markdown reference definitions (entity-encoded schemes included); tokenized sensitive key matching (avoids `"secretary"` / `"tokenizer"` false positives), value-level secret redaction (JWT `eyJ...`, `Bearer ...`, `sk-...`, `ghp_...`, `github_pat_...`, `AKIA...`, PEM private keys), HTML comment (`<!--...-->`) + `<script>`/`<style>`/`<noscript>`/`<template>` + invisible Unicode stripping, `Error.message` sanitization, `maxOutputChars`, `maxDepth`, `maxArrayLength`, `maxTotalChars`, and circular ref breaking.
 - Audit & inspection: sliding-window rate limiter (`maxCallsPerMinute`), `setContext`/`useAgentContext` (`get_page_context`), structured `getAuditLog()`, and portaled `<AgentXRay />` pulsing `[data-agent-action]` targets.
-- Error codes: `TOOL_NOT_FOUND`, `RATE_LIMIT_EXCEEDED`, `VALIDATION_ERROR`, `APPROVAL_REJECTED`, `APPROVAL_TIMEOUT`, `EXECUTION_TIMEOUT`, `EXECUTION_ERROR`, `ABORTED`, `BRIDGE_UNMOUNTED`, `BRIDGE_NOT_FOUND`.
+- Error codes: `TOOL_NOT_FOUND`, `TOOL_UNREGISTERED`, `RATE_LIMIT_EXCEEDED`, `VALIDATION_ERROR`, `APPROVAL_REJECTED`, `APPROVAL_TIMEOUT`, `EXECUTION_TIMEOUT`, `EXECUTION_ERROR`, `ABORTED`, `BRIDGE_UNMOUNTED`, `BRIDGE_NOT_FOUND`.
 - 100% SSR-safe (`typeof window !== "undefined"`, `renderToString` compatible).
 
 ## Choosing a package
