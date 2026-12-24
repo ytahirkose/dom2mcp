@@ -16,6 +16,11 @@ const DEFAULT_SENSITIVE_PATTERNS = [
   "credentials",
   "passphrase",
   "passwd",
+  "pwd",
+  "apikeys",
+  "accesstokens",
+  "refreshtokens",
+  "authtokens",
   // Matched as whole words / word combinations (see isSensitiveKey), so e.g.
   // "auth" matches `auth`, `authHeader`, `x-auth` but not `author` / `authority`.
   "auth",
@@ -44,6 +49,8 @@ const TRUNCATION_SUFFIX = "... [TRUNCATED]";
 
 /** Most passes of the repeat-until-stable tag removal (nested `<scr<script>ipt>`). */
 const MAX_TAG_REMOVAL_PASSES = 16;
+/** Most rounds of HTML removal + redaction + attribute scrubbing (each can enable the others). */
+const MAX_REDACT_SCRUB_PASSES = 4;
 
 // Matches active-content blocks (<script>, <style>, <noscript>, <template>, <iframe>,
 // <frame>, <frameset>, <object>, <embed>, <applet>) plus stray opening/closing tags and
@@ -65,8 +72,9 @@ const DANGEROUS_BLOCK_TAGS = new Set([
 const DANGEROUS_TAG_START_RE =
   /<(\/?)(script|style|noscript|template|iframe|frame|frameset|object|embed|applet|link|meta|base)\b/gi;
 
-// Matches any remaining start tag so its attributes can be scrubbed (including slash-separated `<svg/onload=...>` and quoted `<`/`>` inside attribute values).
-const EVENT_HANDLER_NAME_RE = /^on[a-z0-9_-]*$/i;
+// Event-handler content attributes (`onclick`, `onerror`, ...). A bare `on` is not
+// one, so text such as `Record<K, on>` keeps it.
+const EVENT_HANDLER_NAME_RE = /^on[a-z0-9_-]+$/i;
 const URL_ATTR_NAMES = new Set([
   "href",
   "src",
@@ -87,18 +95,20 @@ const URL_ATTR_NAMES = new Set([
 const MARKDOWN_SCRIPT_SCHEME =
   "(?:javascript\\s*:|vbscript\\s*:|data\\s*:\\s*(?:text\\/html|image\\/svg\\+xml|application\\/xhtml\\+xml))";
 const MARKDOWN_SCRIPT_LINK_RE = new RegExp(
-  `(\\]\\(\\s*)(?:<\\s*${MARKDOWN_SCRIPT_SCHEME}[^>]*>|${MARKDOWN_SCRIPT_SCHEME}(?:[^()\\s]|\\([^()\\s]*\\))*)`,
+  `(\\]\\(\\s*)(?:<\\s*${MARKDOWN_SCRIPT_SCHEME}[^<>\\n]*>|${MARKDOWN_SCRIPT_SCHEME}(?:[^()\\s]|\\([^()\\s]*\\))*)`,
   "gi"
 );
 // Any inline Markdown link/image destination: `](<dest>)` or `](dest)` with one level of
 // balanced parentheses. CommonMark decodes HTML entities inside destinations, so the
 // destination is re-checked with `isScriptUrl()` (which decodes entities) below.
-const MARKDOWN_INLINE_DEST_RE = /(\]\(\s*)(<[^>\n]*>|(?:[^()\s]|\([^()\s]*\))+)/g;
+// `<dest>` cannot contain `<` or a line break (CommonMark), which also keeps the
+// scan for `>` from restarting at every `](<`.
+const MARKDOWN_INLINE_DEST_RE = /(\]\(\s*)(<[^<>\n]*>|(?:[^()\s]|\([^()\s]*\))+)/g;
 // Markdown link reference definitions: `[label]: destination`, also inside block
 // quotes and list items (`> [x]: ...`, `- [x]: ...`). Markers and whitespace
 // alternate, so the prefix is unambiguous (no backtracking blow-up).
 const MARKDOWN_REF_DEF_RE =
-  /^((?:[ \t]*(?:>|[-+*]|\d{1,9}[.)]))*[ \t]*\[[^\]\n]+\]:[ \t]*(?:\n[ \t]*)?)(<[^>\n]*>|\S+)/gm;
+  /^((?:[ \t]*(?:>|[-+*]|\d{1,9}[.)]))*[ \t]*\[[^\]\n]+\]:[ \t]*(?:\n[ \t]*)?)(<[^<>\n]*>|\S+)/gm;
 // CommonMark autolinks: `<scheme:...>`.
 const MARKDOWN_AUTOLINK_RE = /<([A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*)>/g;
 const SCRIPT_URL_SCHEME_RE =
@@ -112,10 +122,13 @@ const INVISIBLE_UNICODE_RE =
 // Value-level secret detectors applied before truncation.
 const PEM_PRIVATE_KEY_RE =
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g;
-// Starts only at the beginning of a run of base64url characters (a `\b` start
-// retried at every `-` made "eyJ-eyJ-..." quadratic).
-const JWT_TOKEN_RE =
-  /(^|[^A-Za-z0-9_-])(eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{2,})\b/g;
+// JWTs: same matches as `\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{2,}\b`
+// (1.7.0), found by redactJwts() in linear time.
+const JWT_START_RE = /\beyJ/g;
+const BASE64URL_RUN_RE = /[A-Za-z0-9_-]*/y;
+const JWT_TAIL_RE = /\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{2,}\b/y;
+// `Authorization: Basic <base64>` (only with the header name, so plain "Basic" text is kept).
+const BASIC_AUTH_HEADER_RE = /\b(Authorization\s*:\s*Basic\s+)[A-Za-z0-9+/]{4,}={0,2}/gi;
 const BEARER_TOKEN_RE = /\bBearer\s+[A-Za-z0-9._~+/=-]{6,}/gi;
 const OPENAI_KEY_RE = /\bsk-[A-Za-z0-9_-]{10,}\b/g;
 const GITHUB_CLASSIC_TOKEN_RE = /\bgh[pousr]_[A-Za-z0-9]{12,}\b/g;
@@ -128,6 +141,8 @@ const URL_BASIC_AUTH_RE =
   /\b((?:https?|wss?|ftps?|postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis):\/\/)([^:@/\s]*):([^@/\s]+)@/gi;
 
 interface SanitizeStringOptions {
+  /** `placeholder` with its markup scrubbed (used where it replaces a whole value). */
+  safePlaceholder: string;
   maxOutputChars: number;
   stripHtmlTags: boolean;
   stripInvisibleUnicode: boolean;
@@ -194,10 +209,10 @@ function redactStringSecrets(text: string, placeholder: string): string {
   // Replacement functions, not strings: a custom placeholder such as "<$&>" must
   // not be read as a replacement pattern (which would re-insert the secret).
   const literal = (): string => placeholder;
-  return text
+  return redactJwts(text, placeholder)
     .replace(URL_BASIC_AUTH_RE, (_match, protocol: string) => `${protocol}${placeholder}@`)
     .replace(PEM_PRIVATE_KEY_RE, literal)
-    .replace(JWT_TOKEN_RE, (_match, before: string) => `${before}${placeholder}`)
+    .replace(BASIC_AUTH_HEADER_RE, (_match, prefix: string) => `${prefix}${placeholder}`)
     .replace(BEARER_TOKEN_RE, literal)
     .replace(STRIPE_KEY_RE, literal)
     .replace(OPENAI_KEY_RE, literal)
@@ -206,6 +221,33 @@ function redactStringSecrets(text: string, placeholder: string): string {
     .replace(GITHUB_PAT_RE, literal)
     .replace(GITHUB_CLASSIC_TOKEN_RE, literal)
     .replace(AWS_ACCESS_KEY_RE, literal);
+}
+
+/**
+ * Replaces JWTs. Equivalent to the 1.7.0 regex: its first segment is greedy over
+ * base64url characters and must be followed by `.`, so it always spans the whole
+ * base64url run after `eyJ`; a start that fails therefore fails for every later
+ * start in the same run, and the scan resumes after the run (linear time).
+ */
+function redactJwts(text: string, placeholder: string): string {
+  let out = "";
+  let from = 0;
+  JWT_START_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = JWT_START_RE.exec(text)) !== null) {
+    BASE64URL_RUN_RE.lastIndex = m.index + 3;
+    BASE64URL_RUN_RE.exec(text);
+    const runEnd = BASE64URL_RUN_RE.lastIndex;
+    JWT_TAIL_RE.lastIndex = runEnd;
+    if (runEnd - m.index >= 7 && JWT_TAIL_RE.exec(text)) {
+      out += text.slice(from, m.index) + placeholder;
+      from = JWT_TAIL_RE.lastIndex;
+      JWT_START_RE.lastIndex = from;
+    } else {
+      JWT_START_RE.lastIndex = runEnd;
+    }
+  }
+  return from === 0 ? text : out + text.slice(from);
 }
 
 function decodeNumericEntitiesForCheck(text: string): string {
@@ -254,8 +296,17 @@ const HTML_SPACE_RE = /[\t\n\f\r ]/;
  * are dropped, script URLs in URL attributes are replaced, and `<` / `>` inside
  * quoted values are re-emitted as `&lt;` / `&gt;` (the same attribute value for
  * the browser), so a value cannot end a bogus comment or a raw-text element
- * such as `<xmp>` / `<textarea>` early and smuggle in a tag. A tag that is not
- * closed before the end of the text is left as is (browsers drop it).
+ * such as `<xmp>` / `<textarea>` early and smuggle in a tag. Removing an
+ * attribute never joins its neighbours (`o onx=""nerror=` keeps a space).
+ *
+ * A tag that is not closed before the end of the text (no `>`, or an unclosed
+ * quote) is not dropped by the browser in every tokenizer state: inside
+ * `<title>`, a comment or CDATA it is text, and the next tag is live. So every
+ * `<` that could start markup from there on is escaped as `&lt;`.
+ *
+ * In the output, every `<` followed by a letter starts a complete tag that
+ * contains no other `<` and whose first `>` ends it (quoted `>` are entities),
+ * which `cutHalfTag` relies on.
  */
 function scrubTagAttributes(text: string): string {
   let out = "";
@@ -284,6 +335,9 @@ function scrubTagAttributes(text: string): string {
         closed = true;
         break;
       }
+      // After a quoted value the next attribute may follow without a separator
+      // (`x=""y`); keep one so a dropped attribute cannot join its neighbours.
+      const gap = sep === "" ? " " : sep;
       // Attribute name (a leading `=` belongs to the name).
       const nameStart = i;
       i += 1;
@@ -319,19 +373,27 @@ function scrubTagAttributes(text: string): string {
         // No value: the whitespace after the name is the next separator.
         i = wsStart;
       }
+      // Dropped with its separator; the next attribute gets `gap`, so it cannot
+      // join the previous one.
       if (EVENT_HANDLER_NAME_RE.test(attrName)) continue;
       if (
         value !== undefined &&
         URL_ATTR_NAMES.has(attrName.toLowerCase()) &&
         isScriptUrlList(attrName, value)
       ) {
-        tag += `${sep}${attrName}${wsAfterName}="${UNSAFE_URL_PLACEHOLDER}"`;
+        tag += `${gap}${attrName}${wsAfterName}="${UNSAFE_URL_PLACEHOLDER}"`;
         continue;
       }
-      tag += sep + attrName + (value === undefined ? "" : wsAfterName + eqAndValue);
+      tag += gap + attrName + (value === undefined ? "" : wsAfterName + eqAndValue);
     }
-    if (!closed) break; // unterminated tag: leave the rest unchanged
-    out += text.slice(from, lt) + tag;
+    if (!closed) {
+      // Unterminated tag: escape every `<` that could start markup from here on.
+      return out + text.slice(from, lt) + text.slice(lt).replace(/<(?=[A-Za-z/!?])/g, "&lt;");
+    }
+    // `<` inside a tag name, attribute name or unquoted value is text for the
+    // browser; as `&lt;` it is the same value (names are never URL or handler
+    // attributes), and the only `<` left in a tag is the one that starts it.
+    out += text.slice(from, lt) + "<" + tag.slice(1).replace(/</g, "&lt;");
     from = i;
     lt = text.indexOf("<", i);
   }
@@ -340,7 +402,12 @@ function scrubTagAttributes(text: string): string {
 
 /** SVG animation `values` is a `;`-separated list; every entry can become the href. */
 function isScriptUrlList(attrName: string, value: string): boolean {
-  if (attrName.toLowerCase() === "values") return value.split(";").some((part) => isScriptUrl(part));
+  if (attrName.toLowerCase() === "values") {
+    // Decode first: `&#59;` is a `;` for the browser.
+    return decodeNumericEntitiesForCheck(value)
+      .split(";")
+      .some((part) => isScriptUrl(part));
+  }
   return isScriptUrl(value);
 }
 
@@ -414,21 +481,26 @@ function removeDangerousTags(text: string): string {
   return from === 0 ? text : out + text.slice(from);
 }
 
+/**
+ * Removes comments and active-content tags and blocks Markdown script links.
+ * Attribute scrubbing is not done here: it must be the last step that changes
+ * markup (see sanitizeString).
+ */
 function stripHtml(raw: string): string {
-  let text = removeHtmlComments(raw);
+  let text = raw;
   let previous: string;
   let passes = 0;
-  // Repeat until stable so nested/obfuscated constructs (e.g. "<scr<script>ipt>") cannot reassemble.
+  // Repeat until stable so nested/obfuscated constructs (e.g. "<scr<script>ipt>",
+  // or a comment that appears once a tag is removed) cannot reassemble.
   do {
     previous = text;
-    text = removeDangerousTags(text);
+    text = removeDangerousTags(removeHtmlComments(text));
     passes += 1;
   } while (text !== previous && passes < MAX_TAG_REMOVAL_PASSES);
   if (text !== previous) {
     // Still reassembling after many passes (adversarial nesting): neutralise every tag.
     text = text.replace(/</g, "&lt;");
   }
-  text = scrubTagAttributes(text);
   text = text.replace(MARKDOWN_SCRIPT_LINK_RE, `$1${UNSAFE_URL_PLACEHOLDER}`);
   const blockScriptDestination = (match: string, prefix: string, dest: string): string => {
     const inner = dest.startsWith("<") && dest.endsWith(">") ? dest.slice(1, -1) : dest;
@@ -449,31 +521,63 @@ function sanitizeString(raw: string, opts: SanitizeStringOptions): string {
   if (opts.stripInvisibleUnicode) {
     text = text.replace(INVISIBLE_UNICODE_RE, "");
   }
-  if (opts.stripHtmlTags) {
-    text = stripHtml(text);
-  }
-  if (opts.redactSecrets) {
-    text = redactStringSecrets(text, opts.placeholder);
+  // Redaction and scrubbing can enable each other: a placeholder can complete
+  // markup or a Markdown link (`[REDACTED](javascript:...)` from
+  // `sk-...(javascript:...)`), and a removed attribute can join the parts of a
+  // secret, or complete a Markdown destination. Repeat until nothing changes the
+  // text (bounded; usually one pass plus a confirming one). Attribute scrubbing
+  // is always the last step that rewrites markup; truncation only cuts.
+  for (let pass = 0; pass < MAX_REDACT_SCRUB_PASSES; pass += 1) {
+    const before = text;
+    if (opts.stripHtmlTags) text = stripHtml(text);
+    if (opts.redactSecrets) {
+      const redacted = redactStringSecrets(text, opts.placeholder);
+      text = opts.stripHtmlTags && redacted !== text ? stripHtml(redacted) : redacted;
+    }
+    if (opts.stripHtmlTags) text = scrubTagAttributes(text);
+    if (text === before) break;
   }
   if (opts.maxOutputChars > 0 && text.length > opts.maxOutputChars) {
-    text = truncate(text, opts.maxOutputChars);
+    text = truncate(text, opts.maxOutputChars, opts.stripHtmlTags);
   }
   return text;
 }
 
+/**
+ * Drops a tag cut in half by truncation. Scrubbed text has no unterminated tag
+ * (see scrubTagAttributes), so only the last `<` can start one: when it starts
+ * markup and no `>` follows it, the text is cut before it.
+ */
+function cutHalfTag(text: string): string {
+  const lt = text.lastIndexOf("<");
+  if (lt < 0 || text.indexOf(">", lt) >= 0) return text;
+  const next = text[lt + 1];
+  return next === undefined || /[A-Za-z/!?]/.test(next) ? text.slice(0, lt) : text;
+}
+
 /** Cuts `text` before index `end`, never between the two halves of a surrogate pair. */
+/** HTML removal and attribute scrubbing only (no redaction or truncation). */
+function scrubMarkup(text: string): string {
+  return scrubTagAttributes(stripHtml(text));
+}
+
 function sliceWhole(text: string, end: number): string {
   const code = text.charCodeAt(end - 1);
   return text.slice(0, code >= 0xd800 && code <= 0xdbff ? end - 1 : end);
 }
 
-/** Shortens `text` to at most `limit` characters, with the truncation marker when it fits. */
-function truncate(text: string, limit: number): string {
-  if (limit < TRUNCATION_SUFFIX.length) return sliceWhole(text, limit);
-  return sliceWhole(text, limit - TRUNCATION_SUFFIX.length) + TRUNCATION_SUFFIX;
+/**
+ * Shortens `text` to at most `limit` characters, with the truncation marker when
+ * it fits. With `html`, a tag cut in half is dropped.
+ */
+function truncate(text: string, limit: number, html: boolean): string {
+  const fits = limit >= TRUNCATION_SUFFIX.length;
+  let kept = sliceWhole(text, fits ? limit - TRUNCATION_SUFFIX.length : limit);
+  if (html) kept = cutHalfTag(kept);
+  return fits ? kept + TRUNCATION_SUFFIX : kept;
 }
 
-function consumeStringBudget(text: string, budget: TreeBudget): string {
+function consumeStringBudget(text: string, budget: TreeBudget, html = false): string {
   if (budget.limit <= 0 || !Number.isFinite(budget.limit)) {
     return text;
   }
@@ -488,7 +592,7 @@ function consumeStringBudget(text: string, budget: TreeBudget): string {
   if (available === 0) {
     return "";
   }
-  return truncate(text, available);
+  return truncate(text, available, html);
 }
 
 function consumeScalarBudget(serializedLength: number, budget: TreeBudget): void {
@@ -520,7 +624,7 @@ function sanitizeValue(
   }
 
   if (typeof value === "string") {
-    return consumeStringBudget(sanitizeString(value, strOpts), budget);
+    return consumeStringBudget(sanitizeString(value, strOpts), budget, strOpts.stripHtmlTags);
   }
 
   if (typeof value === "number" || typeof value === "boolean") {
@@ -541,7 +645,11 @@ function sanitizeValue(
   }
 
   if (typeof value !== "object") {
-    return consumeStringBudget(sanitizeString(String(value), strOpts), budget);
+    return consumeStringBudget(
+      sanitizeString(String(value), strOpts),
+      budget,
+      strOpts.stripHtmlTags
+    );
   }
 
   if (value instanceof Date) {
@@ -550,7 +658,12 @@ function sanitizeValue(
   }
 
   if (value instanceof RegExp) {
-    return consumeStringBudget(value.toString(), budget);
+    // The source is page data like any other string.
+    return consumeStringBudget(
+      sanitizeString(value.toString(), strOpts),
+      budget,
+      strOpts.stripHtmlTags
+    );
   }
 
   if (ancestors.has(value)) {
@@ -618,12 +731,14 @@ function sanitizeValue(
       }
       consumeScalarBudget(keyCost, budget);
 
+      // Keys are page data too: markup in them is scrubbed like in values.
+      const outKey = strOpts.stripHtmlTags && /[<\]]/.test(key) ? scrubMarkup(key) : key;
       if (isSensitiveKey(key, sensitiveSet)) {
-        setOwnProperty(out, key, consumeStringBudget(strOpts.placeholder, budget));
+        setOwnProperty(out, outKey, consumeStringBudget(strOpts.safePlaceholder, budget));
       } else {
         setOwnProperty(
           out,
-          key,
+          outKey,
           sanitizeValue(
             entryVal,
             ancestors,
@@ -673,7 +788,11 @@ export function sanitizeAgentOutput(
     stripHtmlTags: options.stripHtmlTags ?? true,
     stripInvisibleUnicode: options.stripInvisibleUnicode ?? true,
     redactSecrets: options.redactSecrets ?? true,
-    placeholder
+    placeholder,
+    safePlaceholder:
+      (options.stripHtmlTags ?? true) && placeholder !== DEFAULT_REDACTED_PLACEHOLDER
+        ? scrubMarkup(placeholder)
+        : placeholder
   };
 
   const budget: TreeBudget = {
