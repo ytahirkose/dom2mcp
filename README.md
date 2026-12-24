@@ -3,6 +3,7 @@
 Turn any React or web app into a Chrome WebMCP (`document.modelContext`, with legacy `navigator.modelContext` fallback), local stdio MCP server (`npx dom2mcp mcp`), and universal browser AI agent interface in 1 line — zero runtime dependencies.
 
 [![npm version](https://img.shields.io/npm/v/dom2mcp?color=2563eb&label=npm)](https://www.npmjs.com/package/dom2mcp)
+[![CI](https://github.com/ytahirkose/dom2mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/ytahirkose/dom2mcp/actions/workflows/ci.yml)
 [![Live Demo](https://img.shields.io/badge/demo-live-0EA5E9.svg)](https://ytahirkose.github.io/dom2mcp/)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0-16a34a)](https://github.com/ytahirkose/dom2mcp/blob/main/package.json)
 [![TypeScript](https://img.shields.io/badge/TypeScript-strict-3178c6)](https://github.com/ytahirkose/dom2mcp/blob/main/tsconfig.json)
@@ -55,7 +56,7 @@ export function App() {
 
 ## Comparison
 
-| Capability | `dom2mcp` v2.0 | Raw `document.modelContext` | `use-webmcp-tool` (Chrome Labs) | `@playwright/mcp` |
+| Capability | `dom2mcp` v3.0 | Raw `document.modelContext` | `use-webmcp-tool` (Chrome Labs) | `@playwright/mcp` |
 | --- | --- | --- | --- | --- |
 | Works without native WebMCP | Yes (`window.__DOM2MCP__`, CLI, `scanDeclarativeTools`) | No | No (no-op when unsupported) | Yes (Playwright browser) |
 | Semantic app tools & schemas (no DOM scraping) | Yes (Zod v3/v4, Standard Schema, JSON Schema) | JSON Schema only | JSON Schema | Accessibility tree / selectors |
@@ -130,6 +131,7 @@ bridge.registerTool({
 - **OpenAI / Anthropic exports** require tool names matching `^[a-zA-Z0-9_-]{1,64}$`; names such as `cart.add` are rewritten (`cart_add`, with a hash suffix on collisions or truncation). Use `createProviderToolNameMap(names)` to map provider tool calls back to the original names.
 - **Schema `pattern`s run against agent input.** `validateArgs` rejects ReDoS-prone patterns with `VALIDATION_ERROR` (since 1.7.0 by analysing the pattern's automaton): exponential ones such as `(a+)+`, `(a|a)*`, `(\w|\d)+`, `(a+){2,100}` or `(a|a){10}(a|a){10}(a|a){8}` always; super-linear ones only for strings longer than their safe length (quadratic such as unanchored `\w+x`: 5,000 characters; cubic such as `^\S+@\S+\.\S+$` or `^(?:(?!.*a.*b).)*$`: 100). Delimited repeats such as `(\d+\.){3}\d+`, backreference patterns and the Zod / validator.js / ajv-formats regexes pass. The guard is an analysis, not a proof or a time limit: give patterned strings a `maxLength`, and see [SECURITY.md](./SECURITY.md) for its limits.
 - **Rate limits** (`maxCallsPerMinute`) count only calls whose arguments pass validation; calls that then await (or fail) human approval still count, so an agent cannot flood the user with prompts.
+- **ES modules only** (since 3.0). `require()` works in Node >= 22.12; tools that compile everything to CommonJS (Jest without ESM support) have to transpile the package.
 - **CLI:** needs Node >= 22.12 and Chrome/Edge or a project-installed Playwright. Start it with `--headed` when tools need human approval; nobody can approve in a headless browser. The page must stay on the origin of `<url>`; allow others with `--allow-origin <origin>`. Use `--wait <ms>` if your app mounts `window.__DOM2MCP__` late, and `--no-sandbox` only in containers where the browser cannot start otherwise. Details in the [guide](https://github.com/ytahirkose/dom2mcp/blob/main/docs/GUIDE.md).
 
 ---

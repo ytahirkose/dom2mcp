@@ -41,7 +41,7 @@ export class NativeRegistrar {
 
   constructor(private readonly host: NativeRegistrarHost) {}
 
-  register(info: RegisteredToolInfo, { isRetry = false } = {}): void {
+  register(info: RegisteredToolInfo, { isRetry = false }: { isRetry?: boolean } = {}): void {
     const { mc } = getNativeModelContextInfo();
     if (!mc) return;
 
@@ -88,7 +88,7 @@ export class NativeRegistrar {
    * Removes one tool. `syncList: false` skips re-sending the list to a `provideContext()`-only
    * browser, for callers that send it themselves right after.
    */
-  unregister(name: string, { syncList = true } = {}): void {
+  unregister(name: string, { syncList = true }: { syncList?: boolean } = {}): void {
     this.registered.delete(name);
     this.rejected.delete(name);
     const controller = this.controllers.get(name);

@@ -1,7 +1,7 @@
 // Fast path: anything else cannot become a script scheme. A token that is only
 // padding stays a candidate, since its scheme may follow past the cap.
 // biome-ignore lint/suspicious/noControlCharactersInRegex: browsers skip these characters in URLs
-export const SCRIPT_URL_FIRST_CHAR_RE = /^[\u0000-\u0020]*(?:[jvd&\\]|$)/i;
+export const SCRIPT_URL_FIRST_CHAR_RE: RegExp = /^[\u0000-\u0020]*(?:[jvd&\\]|$)/i;
 
 const SCRIPT_URL_SCHEMES = [
   "javascript:",

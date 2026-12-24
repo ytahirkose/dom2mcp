@@ -4,7 +4,7 @@ import { cleanText, errorMessage } from "../text";
 import { PageError } from "./errors";
 
 /** Largest JSON value (UTF-16 code units) read from the page in one evaluation. */
-export const MAX_PAGE_RESULT_LENGTH = 4 * 1024 * 1024;
+export const MAX_PAGE_RESULT_LENGTH: number = 4 * 1024 * 1024;
 
 const PROBE_TIMEOUT_MS = 2_000;
 

@@ -9,7 +9,7 @@ import {
 const MARKDOWN_SCRIPT_SCHEME =
   "(?:javascript\\s*:|vbscript\\s*:|data\\s*:\\s*(?:text\\/html|image\\/svg\\+xml|application\\/xhtml\\+xml))";
 
-export const MARKDOWN_SCRIPT_LINK_RE = new RegExp(
+export const MARKDOWN_SCRIPT_LINK_RE: RegExp = new RegExp(
   `(\\]\\(\\s*)(?:<\\s*${MARKDOWN_SCRIPT_SCHEME}[^<>\\n]*>|${MARKDOWN_SCRIPT_SCHEME}(?:[^()\\s]|\\([^()\\s]*\\))*)`,
   "gi"
 );
@@ -20,16 +20,16 @@ export const MARKDOWN_SCRIPT_LINK_RE = new RegExp(
 // `<[^<>\n]*>` keeps the scan for `>` from restarting at every `](<` (linear). It
 // misses `<dest>` with an escaped `\<` inside, which CommonMark allows; the
 // destination-start check (MARKDOWN_DEST_START_RE) covers that and every other case.
-export const MARKDOWN_INLINE_DEST_RE = /(\]\(\s*)(<[^<>\n]*>|(?:[^()\s]|\([^()\s]*\))+)/g;
+export const MARKDOWN_INLINE_DEST_RE: RegExp = /(\]\(\s*)(<[^<>\n]*>|(?:[^()\s]|\([^()\s]*\))+)/g;
 
 // Markdown link reference definitions: `[label]: destination`, also inside block
 // quotes and list items (`> [x]: ...`, `- [x]: ...`). Markers and whitespace
 // alternate, so the prefix is unambiguous (no backtracking blow-up).
-export const MARKDOWN_REF_DEF_RE =
+export const MARKDOWN_REF_DEF_RE: RegExp =
   /^((?:[ \t]*(?:>|[-+*]|\d{1,9}[.)]))*[ \t]*\[[^\]\n]+\]:[ \t]*(?:\n[ \t]*)?)(<[^<>\n]*>|\S+)/gm;
 
 // CommonMark autolinks: `<scheme:...>`.
-export const MARKDOWN_AUTOLINK_RE = /<([A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*)>/g;
+export const MARKDOWN_AUTOLINK_RE: RegExp = /<([A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*)>/g;
 
 // Start of every possible Markdown destination: after `](` (inline link or image)
 // and after `]:` (reference definition), optionally `<`. Each start is checked on

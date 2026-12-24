@@ -14,61 +14,27 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # Types, lint, build, unit and browser tests (the runner's Chrome), package checks.
   verify:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        # Supported Node lines (Dec 2026): 22 maintenance LTS, 24 and 26 LTS.
-        # The test runner (vitest 5) needs Node >= 22.12.
+        # The supported Node lines (Dec 2026).
         node-version: [22, 24, 26]
-
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      - name: Setup Node.js ${{ matrix.node-version }}
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node-version }}
           cache: npm
-
-      - name: Install dependencies
-        # No dependency needs an install script (esbuild/rolldown ship platform
-        # packages), so lifecycle scripts stay off in CI.
-        run: npm ci --ignore-scripts
-
-      - name: Typecheck
-        run: npm run typecheck
-
-      - name: Lint
-        run: npm run lint
-
-      # Build before testing so tests that exercise the built CLI (dist/cli.cjs) run in CI.
-      - name: Build
-        run: npm run build
-
-      - name: Test
-        run: npm test
-
-      - name: Smoke test built entry points
-        run: npm run smoke
-
-      - name: Check docs/demo/server.json version strings
-        run: npm run check-versions
-
-      - name: Check published files
-        run: npm pack --dry-run
-
-      - name: Audit production dependencies
-        run: npm audit --omit=dev --audit-level=low
-
-      - name: Verify registry signatures and provenance of installed packages
-        run: npm audit signatures
-
-      - name: Check package metadata and type resolution (publint, attw)
-        # attw: node10 cannot resolve subpath exports (no typesVersions) and llms*.txt are not JS.
-        run: npm run check-package
+      # No dependency needs an install script, so none may run.
+      - run: npm ci --ignore-scripts
+      - run: npm run verify
+      - name: Audit dependencies and verify registry signatures
+        run: |
+          npm audit --audit-level=high
+          npm audit signatures

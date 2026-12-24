@@ -1,0 +1,7 @@
+{
+  // What is published. Explicit types on every export keep the .d.ts files independent of inference.
+  "extends": "./tsconfig.json",
+  "compilerOptions": { "declaration": true, "isolatedDeclarations": true },
+  "include": ["src"],
+  "exclude": ["src/__tests__"]
+}

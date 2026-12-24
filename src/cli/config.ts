@@ -25,7 +25,7 @@ const DEFAULT_BRIDGE_WAIT_MS = 5_000;
 const DEFAULT_MAX_MESSAGE_SIZE = 16 * 1024 * 1024;
 
 /** Node turns longer timer delays into 1 ms. */
-export const MAX_TIMER_MS = 2 ** 31 - 1;
+export const MAX_TIMER_MS: number = 2 ** 31 - 1;
 
 function readIntEnv(name: string): number | undefined {
   const raw = process.env[name];

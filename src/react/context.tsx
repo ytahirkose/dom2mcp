@@ -39,7 +39,7 @@ export interface AgentProviderProps {
  * Uses `mount()` / `unmount()` in `useEffect` so React 18/19 `<StrictMode>`
  * double-invocations cleanly re-attach `window.__DOM2MCP__` and native WebMCP tools.
  */
-export function AgentProvider({ bridge, options, children }: AgentProviderProps) {
+export function AgentProvider({ bridge, options, children }: AgentProviderProps): ReactNode {
   const [ownedBridge] = useState<AgentBridge | null>(() =>
     bridge ? null : createAgentBridge({ ...options, autoMount: false })
   );

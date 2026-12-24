@@ -2,12 +2,12 @@
 
 ## Supported Versions
 
-Only the latest minor release (`2.x`) receives active security fixes.
+Only the latest minor release (`3.x`) receives active security fixes.
 
 | Version | Supported |
 | :--- | :--- |
-| `2.0.x` | Yes |
-| `< 2.0` | Upgrade to the latest `2.x` |
+| `3.0.x` | Yes |
+| `< 3.0` | Upgrade to the latest `3.x` |
 
 ## Security Boundaries & Hardening Guidance
 

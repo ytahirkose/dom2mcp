@@ -15,7 +15,10 @@ const CACHEABLE_METHODS = new Set([
   "resources/read"
 ]);
 
-export const SERVER_INFO = { name: "dom2mcp", version: DOM2MCP_VERSION };
+export const SERVER_INFO: { name: string; version: string } = {
+  name: "dom2mcp",
+  version: DOM2MCP_VERSION
+};
 
 /**
  * True for a request of the stateless protocol (2026-07-28), false for one that belongs to the

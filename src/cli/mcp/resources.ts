@@ -14,7 +14,7 @@ const MAX_NAME_LENGTH = 256;
 const MAX_DESCRIPTION_LENGTH = 4_096;
 
 /** Rebuilds the page's (untrusted) resource list from the fields this server offers. */
-export async function listResources(page: PlaywrightPageLike) {
+export async function listResources(page: PlaywrightPageLike): Promise<Record<string, unknown>> {
   const listed: unknown = await listPageResources(page);
   const byUri = new Map<string, object>();
   for (const entry of Array.isArray(listed) ? listed : []) {
@@ -43,7 +43,7 @@ export async function readResource(
   getPage: () => Promise<PlaywrightPageLike>,
   uri: unknown,
   modern: boolean
-) {
+): Promise<Record<string, unknown>> {
   if (typeof uri !== "string" || !uri) {
     throw new RpcError(INVALID_PARAMS, "Missing required parameter: uri");
   }

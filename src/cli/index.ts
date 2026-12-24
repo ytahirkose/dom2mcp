@@ -1,30 +1,24 @@
 #!/usr/bin/env node
 import fs from "node:fs";
+import { fileURLToPath } from "node:url";
 import { parseCliArgs, toConnectOptions } from "./args";
 import { closeAllSessions, runSyncExitCleanups } from "./browser/cleanup";
 import { runCli } from "./commands";
 import { createDom2McpServer, SHUTDOWN_GRACE_MS } from "./mcp/server";
 
 /**
- * Detects direct CLI execution reliably even when invoked via symlinks (`.bin/dom2mcp`).
+ * True when this file is the program that was started, also through a symlink (`.bin/dom2mcp`).
+ * (`import.meta.main` needs a newer Node than `engines` asks for.)
  */
 export function isDirectExecution(
-  argv1: string | undefined = typeof process !== "undefined" && Array.isArray(process.argv)
-    ? process.argv[1]
-    : undefined,
-  isRequireMain = typeof require !== "undefined" &&
-    typeof module !== "undefined" &&
-    require.main === module
+  argv1: string | undefined = process.argv[1],
+  moduleUrl: string = import.meta.url
 ): boolean {
-  if (isRequireMain) return true;
-  if (typeof argv1 !== "string" || !argv1) return false;
+  if (!argv1) return false;
   try {
-    const resolved = fs.realpathSync(argv1);
-    return (
-      resolved.endsWith("cli.cjs") || resolved.endsWith("cli.js") || resolved.endsWith("cli.ts")
-    );
+    return fs.realpathSync(argv1) === fs.realpathSync(fileURLToPath(moduleUrl));
   } catch {
-    return argv1.endsWith("cli.cjs") || argv1.endsWith("cli.js") || argv1.endsWith("cli.ts");
+    return false;
   }
 }
 

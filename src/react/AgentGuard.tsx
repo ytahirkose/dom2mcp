@@ -335,7 +335,7 @@ export function AgentGuard({
   renderPrompt,
   approveLabel = "Approve",
   rejectLabel = "Reject"
-}: AgentGuardProps) {
+}: AgentGuardProps): ReactNode {
   const bridge = useAgentBridge();
   const snapshot = useSyncExternalStore(bridge.subscribe, bridge.getSnapshot, getServerSnapshot);
 

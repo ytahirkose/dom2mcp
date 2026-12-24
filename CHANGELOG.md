@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.0.0] - 2026-12-25
+
+The API is unchanged; only the module format is not.
+
+### Changed
+- **The package is ESM only.** `import` works as before, in every bundler and in Node, and so does `npx dom2mcp`. `require("dom2mcp")` also still works in Node, because Node >= 22.12 can load ES modules with `require()`; TypeScript needs `module: "nodenext"` (5.8+) or a bundler setting for that. Tools that transform everything to CommonJS, such as Jest without ESM support, have to transpile this package or stay on `2.x`.
+- There is one copy of the code now. Before, an app that loaded the package with both `import` and `require()` got two default bridges, and tools registered on one were missing on the other.
+- The CLI file is `dist/cli.js` (was `dist/cli.cjs`). Use the `dom2mcp` command rather than the path.
+- The files are minified and the package has no source maps: 125 kB instead of 605 kB to download.
+
 ## [2.0.1] - 2026-12-25
 
 ### Security

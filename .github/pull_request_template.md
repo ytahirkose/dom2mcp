@@ -15,5 +15,5 @@
 - [ ] `npm run typecheck` passes
 - [ ] `npm run lint` passes
 - [ ] `npm test` passes (new tests added for behavior changes)
-- [ ] `npm run build` succeeds (`"use client";` on `dist/react.js|cjs`, `#!/usr/bin/env node` on `dist/cli.cjs`)
+- [ ] `npm run build` succeeds (`"use client";` on `dist/react.js`, `#!/usr/bin/env node` on `dist/cli.js`)
 - [ ] Zero new runtime dependencies added

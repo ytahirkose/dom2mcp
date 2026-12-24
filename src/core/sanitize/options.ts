@@ -1,4 +1,4 @@
-export const DEFAULT_SENSITIVE_PATTERNS = [
+export const DEFAULT_SENSITIVE_PATTERNS: readonly string[] = [
   "password",
   "passwords",
   "token",

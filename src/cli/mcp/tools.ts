@@ -34,7 +34,10 @@ async function listPageTools(page: PlaywrightPageLike, modern: boolean) {
   return { tools, schemas };
 }
 
-export async function listTools(page: PlaywrightPageLike, modern: boolean) {
+export async function listTools(
+  page: PlaywrightPageLike,
+  modern: boolean
+): Promise<Record<string, unknown>> {
   const { tools } = await listPageTools(page, modern);
   return {
     tools: [...tools, BUILTIN_GET_CONTEXT_TOOL].sort((a, b) => (a.name < b.name ? -1 : 1))
@@ -103,7 +106,7 @@ export async function callTool(
   getPage: () => Promise<PlaywrightPageLike>,
   params: Record<string, unknown>,
   { modern, headed, callId }: CallToolContext
-) {
+): Promise<Record<string, unknown>> {
   const { name } = params;
   if (typeof name !== "string" || !name) {
     throw new RpcError(INVALID_PARAMS, "Missing required parameter: name");

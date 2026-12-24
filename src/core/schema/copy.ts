@@ -7,7 +7,7 @@ import { htmlPatternNodes } from "./html-patterns";
  * `#...` references still mean "from here". A symbol: object spread keeps it and
  * `copySchema` drops it.
  */
-export const EMBEDDED_ROOT = Symbol("dom2mcp.embeddedRoot");
+export const EMBEDDED_ROOT: unique symbol = Symbol("dom2mcp.embeddedRoot");
 
 const pointerPart = (key: string): string =>
   encodeURI(key.replace(/~/g, "~0").replace(/\//g, "~1")).replace(/#/g, "%23");

@@ -1,10 +1,10 @@
 declare const __DOM2MCP_VERSION__: string | undefined;
 
 // Injected from package.json by tsdown (build) and vitest (tests).
-export const DOM2MCP_VERSION =
+export const DOM2MCP_VERSION: string =
   typeof __DOM2MCP_VERSION__ !== "undefined" ? __DOM2MCP_VERSION__ : "0.0.0-dev";
 
-export const TOOL_NAME_RE = /^[a-zA-Z0-9._-]{1,128}$/;
+export const TOOL_NAME_RE: RegExp = /^[a-zA-Z0-9._-]{1,128}$/;
 
 export const CONTEXT_RESOURCE_PREFIX = "dom2mcp://context/";
 

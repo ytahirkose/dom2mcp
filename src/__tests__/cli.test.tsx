@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
+import { pathToFileURL } from "node:url";
 import { runInThisContext } from "node:vm";
 import { cleanup } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -381,13 +382,19 @@ describe("commands and JSON-RPC", () => {
   it("detects symlink execution via fs.realpathSync", () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dom2mcp-symlink-"));
     try {
-      const cliTarget = path.join(tmpDir, "cli.cjs");
+      const cliTarget = path.join(tmpDir, "cli.js");
       const symlinkPath = path.join(tmpDir, "dom2mcp");
       fs.writeFileSync(cliTarget, "");
       fs.symlinkSync(cliTarget, symlinkPath);
 
-      expect(isDirectExecution(symlinkPath, false)).toBe(true);
-      expect(isDirectExecution("/nonexistent/vitest.mjs", false)).toBe(false);
+      const moduleUrl = pathToFileURL(cliTarget).href;
+      expect(isDirectExecution(symlinkPath, moduleUrl)).toBe(true);
+      expect(isDirectExecution("/nonexistent/vitest.mjs", moduleUrl)).toBe(false);
+      // Another program whose file happens to have the same name.
+      const other = path.join(tmpDir, "other", "cli.js");
+      fs.mkdirSync(path.dirname(other));
+      fs.writeFileSync(other, "");
+      expect(isDirectExecution(other, moduleUrl)).toBe(false);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
@@ -395,12 +402,12 @@ describe("commands and JSON-RPC", () => {
 
   // Requires `npm run build` first (CI builds before testing). Reported as skipped
   // instead of silently passing when dist/ is missing.
-  it.skipIf(!fs.existsSync(path.resolve(__dirname, "../../dist/cli.cjs")))(
-    "executes built dist/cli.cjs via symlink for --version and stdio MCP",
+  it.skipIf(!fs.existsSync(path.resolve(__dirname, "../../dist/cli.js")))(
+    "executes built dist/cli.js via symlink for --version and stdio MCP",
     () => {
       const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dom2mcp-bin-"));
       try {
-        const distCli = path.resolve(__dirname, "../../dist/cli.cjs");
+        const distCli = path.resolve(__dirname, "../../dist/cli.js");
         const pkgVersion = (
           JSON.parse(fs.readFileSync(path.resolve(__dirname, "../../package.json"), "utf8")) as {
             version: string;

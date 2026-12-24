@@ -1,7 +1,7 @@
 import { DOM2MCP_VERSION, MAX_TIMER_MS } from "./config";
 import type { ConnectPageOptions } from "./types";
 
-export const HELP_TEXT = `dom2mcp v${DOM2MCP_VERSION} — Local Stdio MCP Bridge & Inspector for Web Apps
+export const HELP_TEXT: string = `dom2mcp v${DOM2MCP_VERSION} — Local Stdio MCP Bridge & Inspector for Web Apps
 
 Usage:
   npx dom2mcp mcp <url> [options]

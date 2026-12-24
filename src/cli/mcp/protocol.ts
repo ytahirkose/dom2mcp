@@ -1,10 +1,15 @@
 /** Revisions that start with an `initialize` handshake, newest first. */
-export const LEGACY_MCP_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+export const LEGACY_MCP_VERSIONS: readonly string[] = [
+  "2025-11-25",
+  "2025-06-18",
+  "2025-03-26",
+  "2024-11-05"
+];
 
-export const LATEST_LEGACY_MCP_VERSION = LEGACY_MCP_VERSIONS[0]!;
+export const LATEST_LEGACY_MCP_VERSION: string = LEGACY_MCP_VERSIONS[0]!;
 
 /** Stateless revisions: every request names its version in `_meta`. Newest first. */
-export const MODERN_MCP_VERSIONS = ["2026-07-28"];
+export const MODERN_MCP_VERSIONS: readonly string[] = ["2026-07-28"];
 
 export const CONTEXT_TOOL_NAME = "dom2mcp_get_context";
 
@@ -29,7 +34,12 @@ export function serverInstructions(headed: boolean): string {
   ].join("\n");
 }
 
-export const BUILTIN_GET_CONTEXT_TOOL = {
+export const BUILTIN_GET_CONTEXT_TOOL: {
+  name: string;
+  description: string;
+  inputSchema: object;
+  annotations: { readOnlyHint: boolean; destructiveHint: boolean };
+} = {
   name: CONTEXT_TOOL_NAME,
   description:
     "Reads live read-only page context exposed on the connected page via window.__DOM2MCP__.getContext().",

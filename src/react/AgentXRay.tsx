@@ -1,4 +1,4 @@
-import type { CSSProperties } from "react";
+import type { CSSProperties, ReactNode } from "react";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import { SSR_BRIDGE_SNAPSHOT, useAgentBridge } from "./context";
@@ -52,7 +52,7 @@ export function AgentXRay({
   defaultOpen = false,
   position = "bottom-right",
   pulseDurationMs = DEFAULT_PULSE_DURATION_MS
-}: AgentXRayProps) {
+}: AgentXRayProps): ReactNode {
   const bridge = useAgentBridge();
   const snapshot = useSyncExternalStore(bridge.subscribe, bridge.getSnapshot, getServerSnapshot);
 

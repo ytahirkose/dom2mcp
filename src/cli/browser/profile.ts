@@ -5,7 +5,7 @@ import path from "node:path";
 const PREFIX = "dom2mcp-cdp-";
 
 /** Creates a temporary browser profile whose name carries the id of the owning process. */
-export function createProfileDir(tmpDir = os.tmpdir()): string {
+export function createProfileDir(tmpDir: string = os.tmpdir()): string {
   return fs.mkdtempSync(path.join(tmpDir, `${PREFIX}${process.pid}-`));
 }
 
@@ -28,7 +28,7 @@ function isProcessAlive(pid: number): boolean {
 }
 
 /** Removes profiles whose owner was killed before it could clean up. */
-export function removeStaleProfiles(tmpDir = os.tmpdir()): void {
+export function removeStaleProfiles(tmpDir: string = os.tmpdir()): void {
   let entries: fs.Dirent[];
   try {
     entries = fs.readdirSync(tmpDir, { withFileTypes: true });

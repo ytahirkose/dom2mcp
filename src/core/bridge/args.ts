@@ -13,7 +13,7 @@ export function toJsonValue(value: unknown): unknown {
  * runs this copy, so the caller can no longer change the arguments after a person approved them.
  * Other objects (`File`, `Date`, class instances) are kept: in-page callers may pass them.
  */
-export function snapshotArgs(value: unknown, seen = new Map<object, unknown>()): unknown {
+export function snapshotArgs(value: unknown, seen: Map<object, unknown> = new Map()): unknown {
   if (typeof value !== "object" || value === null) return value;
   const known = seen.get(value);
   if (known) return known;

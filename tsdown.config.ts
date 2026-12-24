@@ -11,18 +11,26 @@ export default defineConfig([
   {
     name: "library",
     // One build for the three entry points, so `dom2mcp` and `dom2mcp/react` share one copy of the
-    // core (and one default bridge) in both formats.
+    // core (and one default bridge).
     entry: {
       index: "src/index.ts",
       react: "src/react/index.ts",
       playwright: "src/playwright.ts"
     },
-    format: ["esm", "cjs"],
+    format: "esm",
     platform: "neutral",
     target: "es2022",
     fixedExtension: false,
+    tsconfig: "tsconfig.build.json",
     dts: true,
-    sourcemap: true,
+    // Not published ("files" in package.json) and not referenced from the code.
+    sourcemap: "hidden",
+    minify: {
+      codegen: true,
+      // React DevTools shows the names of components.
+      compress: { keepNames: { function: true, class: false } },
+      mangle: { keepNames: { function: true, class: false } }
+    },
     clean: true,
     define,
     deps: { neverBundle: ["react", "react-dom", "react/jsx-runtime"] },
@@ -34,12 +42,13 @@ export default defineConfig([
   {
     name: "cli",
     entry: { cli: "src/cli/index.ts" },
-    format: "cjs",
+    format: "esm",
     platform: "node",
     target: "node22",
     fixedExtension: false,
     dts: false,
-    sourcemap: true,
+    sourcemap: "hidden",
+    minify: true,
     clean: false,
     define,
     outputOptions: { codeSplitting: false }

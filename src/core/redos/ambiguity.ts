@@ -9,7 +9,7 @@ import type { Fragment, Nfa } from "./nfa";
 /** Paths allowed for one input before the pattern is rejected (`(a|a){10}` = 2^10). */
 export const MAX_FINITE_AMBIGUITY = 1024;
 
-export const MAX_AMBIGUITY_BITS = Math.log2(MAX_FINITE_AMBIGUITY);
+export const MAX_AMBIGUITY_BITS: number = Math.log2(MAX_FINITE_AMBIGUITY);
 
 /** Search budget (pair automaton states) before giving up and rejecting. */
 const MAX_PRODUCT_STATES = 200_000;

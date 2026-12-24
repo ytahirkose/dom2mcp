@@ -13,7 +13,8 @@ const fail = (msg) => {
   process.exit(1);
 };
 
-// 1. ESM and CJS entry points resolve through the package "exports" map.
+// 1. The entry points resolve through the package "exports" map, for import and for require().
+//    (The package is ESM only; Node 22.12+ can load it with require().)
 const esm = await import("dom2mcp");
 const cjs = require("dom2mcp");
 for (const name of [
@@ -23,7 +24,7 @@ for (const name of [
   "scanDeclarativeTools"
 ]) {
   if (typeof esm[name] !== "function") fail(`ESM export ${name} missing`);
-  if (typeof cjs[name] !== "function") fail(`CJS export ${name} missing`);
+  if (typeof cjs[name] !== "function") fail(`require() export ${name} missing`);
 }
 const esmPw = await import("dom2mcp/playwright");
 const cjsPw = require("dom2mcp/playwright");
@@ -33,12 +34,15 @@ if (typeof esmPw.callPageTool !== "function" || typeof cjsPw.callPageTool !== "f
 
 const esmReact = await import("dom2mcp/react");
 const cjsReact = require("dom2mcp/react");
+if (cjs.getDefaultBridge !== esm.getDefaultBridge) fail("import and require() load two copies");
 if (
   typeof esmReact.useAgentAction !== "function" ||
   typeof cjsReact.useAgentAction !== "function"
 ) {
   fail("dom2mcp/react exports missing");
 }
+
+if (esmReact.AgentGuard.name !== "AgentGuard") fail("component names are lost");
 
 // 2. The core works without a DOM (SSR / Node).
 const bridge = cjs.createAgentBridge({ exposeGlobal: false });
@@ -119,7 +123,7 @@ if (scrubbed.password !== "[REDACTED]" || /script|javascript/i.test(scrubbed.htm
 
 // 4. CLI stdio MCP server (no browser): concurrent ping while a tool call is pending.
 const { PassThrough } = await import("node:stream");
-const cli = require("../dist/cli.cjs");
+const cli = await import("../dist/cli.js");
 const pageBridge = cjs.createAgentBridge({ exposeGlobal: false, defaultConfirm: "never" });
 let release;
 pageBridge.registerTool({
@@ -190,7 +194,7 @@ pageBridge.destroy();
 // 5. CLI binary reports the package version.
 const out = execFileSync(
   process.execPath,
-  [fileURLToPath(new URL("../dist/cli.cjs", import.meta.url)), "--version"],
+  [fileURLToPath(new URL("../dist/cli.js", import.meta.url)), "--version"],
   {
     encoding: "utf8"
   }

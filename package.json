@@ -1,45 +1,25 @@
 {
   "name": "dom2mcp",
-  "version": "2.0.1",
+  "version": "3.0.0",
   "mcpName": "io.github.ytahirkose/dom2mcp",
   "description": "Make any React or web app controllable by Chrome WebMCP (document.modelContext) and browser AI agents in 1 line — with schema validation, human approval guards, output sanitization, a local MCP server CLI, Vercel AI SDK tools, Playwright helpers, and a non-Chrome fallback.",
   "type": "module",
-  "main": "./dist/index.cjs",
-  "module": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "bin": {
-    "dom2mcp": "dist/cli.cjs"
+    "dom2mcp": "dist/cli.js"
   },
   "exports": {
     ".": {
-      "import": {
-        "types": "./dist/index.d.ts",
-        "default": "./dist/index.js"
-      },
-      "require": {
-        "types": "./dist/index.d.cts",
-        "default": "./dist/index.cjs"
-      }
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
     },
     "./react": {
-      "import": {
-        "types": "./dist/react.d.ts",
-        "default": "./dist/react.js"
-      },
-      "require": {
-        "types": "./dist/react.d.cts",
-        "default": "./dist/react.cjs"
-      }
+      "types": "./dist/react.d.ts",
+      "default": "./dist/react.js"
     },
     "./playwright": {
-      "import": {
-        "types": "./dist/playwright.d.ts",
-        "default": "./dist/playwright.js"
-      },
-      "require": {
-        "types": "./dist/playwright.d.cts",
-        "default": "./dist/playwright.cjs"
-      }
+      "types": "./dist/playwright.d.ts",
+      "default": "./dist/playwright.js"
     },
     "./llms.txt": "./llms.txt",
     "./llms-full.txt": "./llms-full.txt",
@@ -47,6 +27,7 @@
   },
   "files": [
     "dist",
+    "!dist/**/*.map",
     "README.md",
     "CHANGELOG.md",
     "LICENSE",
@@ -61,13 +42,13 @@
   "scripts": {
     "build": "tsdown",
     "dev": "tsdown --watch",
-    "typecheck": "tsc --noEmit && tsc -p tsconfig.browser.json",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.build.json && tsc -p tsconfig.browser.json",
     "lint": "biome check --error-on-warnings",
     "format": "biome check --write",
     "test": "vitest run",
     "smoke": "node scripts/smoke.mjs",
     "check-versions": "node scripts/check-versions.mjs",
-    "check-package": "publint --strict && attw --pack . --ignore-rules no-resolution",
+    "check-package": "publint --strict && attw --pack . --profile esm-only --exclude-entrypoints llms.txt llms-full.txt",
     "verify": "npm run typecheck && npm run lint && npm run build && npm test && npm run smoke && npm run check-versions && npm run check-package",
     "prepublishOnly": "npm run verify"
   },
@@ -131,7 +112,9 @@
     "@types/node": "^22.20.8",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
-    "jsdom": "^31.3.0",
+    "@vitest/browser-playwright": "^5.1.2",
+    "happy-dom": "^21.0.4",
+    "playwright": "^1.66.0",
     "publint": "^0.3.25",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
