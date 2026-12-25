@@ -87,11 +87,18 @@ interface RegisteredForm {
   description: string;
   autoSubmit: boolean;
   schemaKey: string;
+  /** Controls outside the form (`<input form="id">`) when it was registered. */
+  outsideControls: Element[];
   unregister: () => void;
   /** Clears fallback activity state (attributes + listeners), if any. */
   clearActivity: () => void;
   /** Calls in progress and whether an observed change is waiting for them. */
   inFlight: { count: number; releaseWhenIdle: boolean };
+}
+
+/** The form's controls that are not inside it but point to it with a `form` attribute. */
+function controlsOutside(form: HTMLFormElement): Element[] {
+  return Array.from(form.elements).filter((control) => !form.contains(control));
 }
 
 /**
@@ -356,6 +363,7 @@ export function scanDeclarativeTools(options: ScanDeclarativeToolsOptions = {}):
       description,
       autoSubmit,
       schemaKey: JSON.stringify(schema),
+      outsideControls: controlsOutside(form),
       unregister: () => {
         removeNativeSubmit();
         unregisterTool();
@@ -432,7 +440,14 @@ export function scanDeclarativeTools(options: ScanDeclarativeToolsOptions = {}):
             )
           );
         };
-        if (changedTargets.some(isAssociatedControl)) {
+        // A control that left the form, or was added or removed elsewhere on the page, is not
+        // among the changed nodes that belong to the form: compare the list itself.
+        const outside = controlsOutside(form);
+        const outsideChanged =
+          outside.length !== entry.outsideControls.length ||
+          outside.some((control, i) => control !== entry.outsideControls[i]);
+        if (outsideChanged) entry.outsideControls = outside;
+        if (outsideChanged || changedTargets.some(isAssociatedControl)) {
           if (JSON.stringify(deriveFormSchema(form)) !== entry.schemaKey) {
             releaseChanged(form, entry);
           }
@@ -478,7 +493,8 @@ export function scanDeclarativeTools(options: ScanDeclarativeToolsOptions = {}):
         "value",
         "toolparamdescription",
         "toolparamtitle",
-        "form"
+        "form",
+        "id"
       ]
     });
   }

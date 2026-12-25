@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- `scanDeclarativeTools({ observe: true })` updates the tool when a control outside the form (`<input form="id">`) is added, removed or moved to another form, or when the form's `id` changes. Before, the agent still saw the old parameters, and a required one that was gone made every call fail.
+
 ## [3.0.2] - 2026-12-25
 
 ### Documentation

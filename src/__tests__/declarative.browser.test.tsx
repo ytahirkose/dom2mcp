@@ -414,6 +414,65 @@ describe("shadow roots, resets and live updates", () => {
     bridge.destroy();
   });
 
+  it("rescans the schema when a control joins the form through its `form` attribute", async () => {
+    document.body.innerHTML = `
+      <form id="ext-form" toolname="ext" tooldescription="External controls"><input name="q" /></form>
+      <input id="ext-input" name="city" />`;
+    const bridge = createAgentBridge({ exposeGlobal: false, defaultConfirm: "never" });
+    const stop = scanDeclarativeTools({ bridge, root: document, observe: true });
+    const params = () => Object.keys(bridge.listTools()[0]!.inputSchema.properties ?? {});
+    expect(params()).toEqual(["q"]);
+
+    document.getElementById("ext-input")!.setAttribute("form", "ext-form");
+    await flush();
+    expect(params()).toEqual(["q", "city"]);
+    stop();
+    bridge.destroy();
+  });
+
+  it.each<[string, (city: Element, form: Element) => void, string[]]>([
+    ["loses its `form` attribute", (city) => city.removeAttribute("form"), ["q"]],
+    ["points to another form", (city) => city.setAttribute("form", "other"), ["q"]],
+    ["is removed from the page", (city) => city.remove(), ["q"]],
+    ["loses the form because its id changes", (_, form) => form.setAttribute("id", "new"), ["q"]],
+    [
+      "is added to the page",
+      (city) => city.insertAdjacentHTML("afterend", `<input form="ext-form" name="late" />`),
+      ["q", "city", "late"]
+    ]
+  ])("rescans the schema when a control outside the form %s", async (_, change, expected) => {
+    document.body.innerHTML = `
+      <form id="ext-form" toolname="ext" tooldescription="External controls"><input name="q" /></form>
+      <input id="ext-input" form="ext-form" name="city" required />`;
+    const form = document.querySelector("form")!;
+    form.addEventListener("submit", (event) => event.preventDefault());
+    const bridge = createAgentBridge({ exposeGlobal: false, defaultConfirm: "never" });
+    const stop = scanDeclarativeTools({ bridge, root: document, observe: true });
+    expect(bridge.listTools()[0]!.inputSchema.required).toEqual(["city"]);
+
+    change(document.getElementById("ext-input")!, form);
+    await flush();
+    expect(Object.keys(bridge.listTools()[0]!.inputSchema.properties ?? {})).toEqual(expected);
+    const { ok } = await bridge.callTool("ext", { q: "x" });
+    expect(ok).toBe(!expected.includes("city"));
+    stop();
+    bridge.destroy();
+  });
+
+  it("observe: a change elsewhere on the page does not register the form again", async () => {
+    document.body.innerHTML = `
+      <form id="ext-form" toolname="ext" tooldescription="External controls"><input name="q" /></form>
+      <input form="ext-form" name="city" />`;
+    const bridge = createAgentBridge({ exposeGlobal: false, defaultConfirm: "never" });
+    const stop = scanDeclarativeTools({ bridge, root: document, observe: true });
+    const register = vi.spyOn(bridge, "registerTool");
+    document.body.append(document.createElement("p"), document.createElement("input"));
+    await flush();
+    expect(register).not.toHaveBeenCalled();
+    stop();
+    bridge.destroy();
+  });
+
   it("observe: changing an <option>/radio value attribute updates the enum", async () => {
     document.body.innerHTML = `
       <form toolname="o" tooldescription="d">
