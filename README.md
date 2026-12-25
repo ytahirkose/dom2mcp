@@ -7,7 +7,7 @@ Expose your React or web app actions to Chrome WebMCP (`document.modelContext`),
 [![Demo](https://img.shields.io/badge/demo-live-0EA5E9.svg)](https://ytahirkose.github.io/dom2mcp/)
 [![License](https://img.shields.io/badge/license-MIT-yellow.svg)](https://github.com/ytahirkose/dom2mcp/blob/main/LICENSE)
 
-[Demo](https://ytahirkose.github.io/dom2mcp/) · [Guide](https://github.com/ytahirkose/dom2mcp/blob/main/docs/GUIDE.md) · [Security](https://github.com/ytahirkose/dom2mcp/blob/main/SECURITY.md) · [Changelog](https://github.com/ytahirkose/dom2mcp/blob/main/CHANGELOG.md)
+[Demo](https://ytahirkose.github.io/dom2mcp/) · [Guide](https://github.com/ytahirkose/dom2mcp/blob/main/docs/GUIDE.md) · [Security](https://github.com/ytahirkose/dom2mcp/blob/main/SECURITY.md) · [Glama MCP](https://glama.ai/mcp/servers/ytahirkose/dom2mcp) · [Changelog](https://github.com/ytahirkose/dom2mcp/blob/main/CHANGELOG.md)
 
 ## Install
 
