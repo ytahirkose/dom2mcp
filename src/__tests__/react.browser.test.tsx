@@ -296,13 +296,26 @@ describe("hooks and components", () => {
     const input = screen.getByLabelText("JSON arguments for greet_user");
     fireEvent.change(input, { target: { value: '{"name":"Ada"}' } });
 
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Invoke" }));
+    const targetNode = screen.getByTestId("target-node");
+    const observedPulseStates: Array<string | null> = [];
+    const pulseObserver = new MutationObserver(() => {
+      observedPulseStates.push(targetNode.getAttribute("data-dom2mcp-pulse"));
+    });
+    pulseObserver.observe(targetNode, {
+      attributes: true,
+      attributeFilter: ["data-dom2mcp-pulse"]
     });
 
-    const targetNode = screen.getByTestId("target-node");
-    expect(targetNode.getAttribute("data-dom2mcp-pulse")).toBe("active");
-    await waitFor(() => expect(targetNode.getAttribute("data-dom2mcp-pulse")).toBeNull());
+    try {
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Invoke" }));
+      });
+
+      await waitFor(() => expect(observedPulseStates).toContain("active"));
+      await waitFor(() => expect(targetNode.getAttribute("data-dom2mcp-pulse")).toBeNull());
+    } finally {
+      pulseObserver.disconnect();
+    }
 
     expect(screen.getByRole("status").textContent).toContain("greet_user succeeded");
     expect(panel.textContent).toContain("[success]");
@@ -737,6 +750,28 @@ describe("regressions", () => {
     });
     expect(args.style.whiteSpace).toBe("pre-wrap");
     expect(args.style.overflowWrap).toBe("anywhere");
+    act(() => bridge.destroy());
+  });
+
+  it("<AgentGuard /> buttons are at least 44px high, so a thumb does not hit the wrong one", async () => {
+    const bridge = createAgentBridge({ exposeGlobal: false });
+    bridge.registerTool({ name: "send", description: "d", confirm: "always", handler: () => 1 });
+    render(
+      <AgentProvider bridge={bridge}>
+        <AgentGuard />
+      </AgentProvider>
+    );
+    act(() => {
+      void bridge.callTool("send", {});
+    });
+    const buttons = await waitFor(() => {
+      const found = [...document.querySelectorAll<HTMLElement>("dialog button")];
+      expect(found).toHaveLength(2);
+      return found;
+    });
+    for (const button of buttons) {
+      expect(button.getBoundingClientRect().height, button.textContent!).toBeGreaterThanOrEqual(44);
+    }
     act(() => bridge.destroy());
   });
 
