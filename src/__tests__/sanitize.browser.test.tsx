@@ -1410,6 +1410,11 @@ describe("2.0: redaction", () => {
       ["glpat-abcdefghij1234567890", r],
       ["npm_abcdefghijklmnopqrstuvwxyz0123456789", r],
       ["whsec_abcdefghijklmnopqrstuvwx", r],
+      [`hf_${"aB3xY".repeat(6)}abcd`, r],
+      [`SG.${"aB3-_9xZ12".repeat(2)}ab.${"aB3-_9xZ12".repeat(4)}abc`, r],
+      [`dop_v1_${"0123456789abcdef".repeat(4)}`, r],
+      [`sb_secret_${"aB3_9xZ12-".repeat(3)}a`, r],
+      ["hf_hub_download_and_cache_model_files", "hf_hub_download_and_cache_model_files"],
       ["xapp-1-A0123456789-abc", r],
       ["rediss://u:pw@h", `rediss://${r}@h`],
       ["amqp://u:pw@h/v", `amqp://${r}@h/v`],
@@ -1424,6 +1429,24 @@ describe("2.0: redaction", () => {
     }
     expect(sanitizeAgentOutput({ ghp_abcdefghijklmnop1234: 1 })).toEqual({ [r]: 1 });
     expect(sanitizeAgentOutput(Symbol("<img src=x onerror=alert(1)>"))).toBe("Symbol(<img src=x>)");
+  });
+
+  it("GitHub installation tokens that contain a JWT", () => {
+    const part = (n: number) => "aB3-_9xZ".repeat(n);
+    for (const jwt of [
+      `eyJ${part(4)}.${part(40)}.${part(10)}Q`,
+      `12345_eyJ${part(4)}.${part(40)}.${part(10)}Q`
+    ]) {
+      expect(sanitizeAgentOutput(`token ghs_${jwt}.`)).toBe("token [REDACTED].");
+      expect(sanitizeAgentOutput(`GITHUB_TOKEN=ghs_${jwt} next`)).toBe(
+        "GITHUB_TOKEN=[REDACTED] next"
+      );
+    }
+    expect(sanitizeAgentOutput("call ghs_client.get()")).toBe("call ghs_client.get()");
+    const start = performance.now();
+    sanitizeAgentOutput("-ghs_".repeat(40_000), { maxOutputChars: 1e6, maxTotalChars: 1e6 });
+    sanitizeAgentOutput(`ghs_${".".repeat(200_000)}`, { maxOutputChars: 1e6, maxTotalChars: 1e6 });
+    expect(performance.now() - start).toBeLessThan(1_500);
   });
 
   it("the new detectors stay linear", () => {

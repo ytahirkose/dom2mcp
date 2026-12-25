@@ -15,14 +15,31 @@ import { resolveLocalRef } from "./refs";
 const MAX_CALL_REGEX_WORK = 1e8;
 const MAX_CALL_REGEX_MS = 200;
 
+/**
+ * Time allowed for one validation. A few nested `$ref`s can ask for 2^n checks, and the CLI
+ * validates against schemas that the page supplies.
+ */
+const MAX_VALIDATION_MS = 2_000;
+/** The clock is read once per this many checks. */
+const STEPS_PER_CLOCK_READ = 256;
+
 /** State of one validation run. */
 interface Run {
   root: JsonSchema;
   /** Results per `$ref` target and value: recursive `oneOf`s would check a value 2^depth times. */
   refResults: Map<JsonSchema, Map<object, string | null>>;
+  /** Resolved `$ref`s: finding an `$anchor` or `$id` walks the whole schema. */
+  refTargets: Map<string, JsonSchema | undefined>;
   regexWork: number;
+  steps: number;
   startedAt: number;
+  /** Patterns that could not be tested so far, and why the last one could not. */
+  untested: number;
+  untestedReason: string;
 }
+
+/** Ends a run from any depth: a returned error would count as "no match" inside `not` or `anyOf`. */
+class ValidationTimeoutError extends Error {}
 
 function matchesJsonType(value: unknown, expectedType: string): boolean {
   switch (expectedType) {
@@ -64,11 +81,23 @@ function codePointLength(text: string): number {
 
 /** Error suffix when `text` does not match `pattern` (or may not be tested), else `null`. */
 function checkPattern(pattern: string, text: string, unicode: boolean, run: Run): string | null {
+  const problem = patternProblem(pattern, text, unicode, run);
+  if (problem) {
+    run.untested += 1;
+    run.untestedReason = problem;
+    return problem;
+  }
+  const regex = compilePattern(pattern, unicode)!;
+  regex.lastIndex = 0;
+  return regex.test(text) ? null : `string does not match pattern ${pattern}`;
+}
+
+/** Why `pattern` may not be tested against `text`, if it may not. */
+function patternProblem(pattern: string, text: string, unicode: boolean, run: Run): string | null {
   if (pattern.length > MAX_SCHEMA_PATTERN_LENGTH) {
     return `schema pattern exceeds maximum length (${MAX_SCHEMA_PATTERN_LENGTH})`;
   }
-  const regex = compilePattern(pattern, unicode);
-  if (!regex) return "invalid schema regex pattern";
+  if (!compilePattern(pattern, unicode)) return "invalid schema regex pattern";
   const risk = patternRisk(pattern, text.length, unicode);
   if (risk) return `schema pattern rejected (ReDoS guard: ${risk})`;
   run.regexWork += patternWork(pattern, text.length, unicode);
@@ -78,8 +107,7 @@ function checkPattern(pattern: string, text: string, unicode: boolean, run: Run)
   ) {
     return "schema pattern rejected (ReDoS guard: too much text to match in one call)";
   }
-  regex.lastIndex = 0;
-  return regex.test(text) ? null : `string does not match pattern ${pattern}`;
+  return null;
 }
 
 function validateString(schema: JsonSchemaObject, value: string, run: Run): string | null {
@@ -281,15 +309,20 @@ function validateCombinators(
 ): string | null {
   const check = (sub: unknown): string | null =>
     validateNode(sub as JsonSchema, value, path, run, activeRefs);
+  // "No match" allows the value in these three, so a pattern that was not tested must not count as one.
+  const untestedBefore = run.untested;
+  const untested = (): string | null =>
+    run.untested > untestedBefore ? `${path}: ${run.untestedReason}` : null;
 
   if (Array.isArray(schema.anyOf) && !schema.anyOf.some((sub) => check(sub) === null)) {
     return `${path}: did not match any allowed schema in anyOf`;
   }
-  if (
-    Array.isArray(schema.oneOf) &&
-    schema.oneOf.filter((sub) => check(sub) === null).length !== 1
-  ) {
-    return `${path}: must match exactly one schema in oneOf`;
+  run.untested = untestedBefore;
+  if (Array.isArray(schema.oneOf)) {
+    const matches = schema.oneOf.filter((sub) => check(sub) === null).length;
+    const problem = untested();
+    if (problem) return problem;
+    if (matches !== 1) return `${path}: must match exactly one schema in oneOf`;
   }
   if (Array.isArray(schema.allOf)) {
     for (const sub of schema.allOf) {
@@ -297,11 +330,15 @@ function validateCombinators(
       if (err) return err;
     }
   }
-  if (schema.not !== undefined && check(schema.not) === null) {
-    return `${path}: matches a schema that is not allowed`;
+  if (schema.not !== undefined) {
+    if (check(schema.not) === null) return `${path}: matches a schema that is not allowed`;
+    const problem = untested();
+    if (problem) return problem;
   }
   if (schema.if !== undefined) {
     const branch = check(schema.if) === null ? schema.then : schema.else;
+    const problem = untested();
+    if (problem) return problem;
     if (branch !== undefined) return check(branch);
   }
   return null;
@@ -314,7 +351,8 @@ function validateRef(
   run: Run,
   activeRefs: readonly string[]
 ): string | null {
-  const target = resolveLocalRef(run.root, ref);
+  if (!run.refTargets.has(ref)) run.refTargets.set(ref, resolveLocalRef(run.root, ref));
+  const target = run.refTargets.get(ref);
   if (target === undefined) {
     // A dangling local reference is a schema bug: refuse instead of skipping the check.
     return ref.startsWith("#") ? `${path}: schema reference ${ref} not found` : null;
@@ -329,8 +367,10 @@ function validateRef(
   }
   let result = results.get(value);
   if (result === undefined) {
+    const untestedBefore = run.untested;
     result = check();
-    results.set(value, result);
+    // A stored result would hide from `not` that a pattern was not tested.
+    if (run.untested === untestedBefore) results.set(value, result);
   }
   return result;
 }
@@ -343,6 +383,13 @@ function validateNode(
   run: Run,
   activeRefs: readonly string[]
 ): string | null {
+  run.steps += 1;
+  if (
+    run.steps % STEPS_PER_CLOCK_READ === 0 &&
+    performance.now() - run.startedAt > MAX_VALIDATION_MS
+  ) {
+    throw new ValidationTimeoutError();
+  }
   if (typeof schema === "boolean") return schema ? null : `${path}: is not allowed`;
   if (typeof schema.$ref === "string" && !activeRefs.includes(schema.$ref)) {
     const err = validateRef(schema.$ref, value, path, run, activeRefs);
@@ -384,8 +431,17 @@ export function validateAgainstJsonSchema(
   const run: Run = {
     root: schema,
     refResults: new Map(),
+    refTargets: new Map(),
     regexWork: 0,
-    startedAt: performance.now()
+    steps: 0,
+    startedAt: performance.now(),
+    untested: 0,
+    untestedReason: ""
   };
-  return validateNode(schema, value, path, run, []);
+  try {
+    return validateNode(schema, value, path, run, []);
+  } catch (error) {
+    if (!(error instanceof ValidationTimeoutError)) throw error;
+    return `${path}: validation stopped after ${MAX_VALIDATION_MS} ms (schema or value too complex)`;
+  }
 }

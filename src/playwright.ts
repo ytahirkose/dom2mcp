@@ -96,7 +96,7 @@ export async function getPageContext(
     if (!w.__DOM2MCP__ || typeof w.__DOM2MCP__.getContext !== "function") {
       return {};
     }
-    return w.__DOM2MCP__.getContext();
+    return w.__DOM2MCP__.getContext() ?? {};
   });
 }
 

@@ -42,11 +42,18 @@ export function toTerminalJson(value: unknown, indent?: number): string {
   );
 }
 
+const URL_USERINFO_RE = /(\bhttps?:\/\/)[^\s/?#"'<>]*@/gi;
+
+/** Removes `user:password@` from the URLs in `text`: it ends up in logs and with the model. */
+export function hideUrlCredentials(text: string): string {
+  return text.replace(URL_USERINFO_RE, "$1");
+}
+
 export function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+  return hideUrlCredentials(error instanceof Error ? error.message : String(error));
 }
 
 /** stderr is free for diagnostics: in stdio MCP mode stdout carries JSON-RPC only. */
 export function warn(message: string): void {
-  process.stderr.write(`[dom2mcp] ${message}\n`);
+  process.stderr.write(`[dom2mcp] ${hideUrlCredentials(message)}\n`);
 }

@@ -179,6 +179,7 @@ export interface AgentToolDefinition<TArgs = Record<string, unknown>, TResult = 
    * third-party APIs). Only emitted in MCP exports / the CLI.
    */
   openWorldHint?: boolean;
+  /** Calls allowed per minute, counted per tool name. Not set, or 0: no limit. */
   maxCallsPerMinute?: number;
   timeoutMs?: number;
   sanitizeOutput?: boolean | SanitizeOptions;

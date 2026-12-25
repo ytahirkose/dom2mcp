@@ -1,87 +1,99 @@
 ---
 name: dom2mcp
-description: Safely expose React and web app actions/forms to Chrome WebMCP (document.modelContext, legacy navigator.modelContext) and non-Chrome browser AI agents with schema validation, Playwright helpers, and human approval guards.
+description: Exposes the actions of a React or web app as tools for AI agents (Chrome WebMCP, MCP clients, Vercel AI SDK) with the dom2mcp package. Use when adding agent tools, WebMCP support or an approval dialog to a web app, when connecting an MCP client to a running web app with `npx dom2mcp mcp <url>`, or when calling such tools from Playwright.
 ---
 
-# `dom2mcp` Integration Skill (v3.0.3)
+# Add agent tools to a web app with dom2mcp (v3.0.4)
 
-Use this skill when making a React, TypeScript, or vanilla web application controllable by browser AI agents or connecting an MCP client directly via `npx dom2mcp mcp <url>`.
+## 1. Pick the import
 
-## Step 1: Choose the Entrypoint
+| Situation | Import |
+| --- | --- |
+| React 18 or 19 | `dom2mcp/react` |
+| No React, HTML forms, AI SDK | `dom2mcp` |
+| Playwright tests | `dom2mcp/playwright` |
+| MCP client or terminal | `npx dom2mcp mcp <url>`, `list <url>`, `call <url> <tool> [json]` |
 
-- **React 18/19 app**: Import from `dom2mcp/react` (`AgentProvider`, `useAgentAction`, `useAgentContext`, `AgentGuard`, `AgentXRay`).
-- **Vanilla JS/TS, declarative HTML forms, or Vercel AI SDK**: Import from `dom2mcp` (`createAgentBridge`, `getDefaultBridge`, `detectWebMcpSupport`, `scanDeclarativeTools`, `createVercelAITools`, `exportToolsForProvider`).
-- **Playwright / Browser E2E Runners**: Import from `dom2mcp/playwright` (`getPageTools`, `callPageTool`, `getPageContext`, `listPageResources`, `readPageResource`, `waitForPageReady`).
-- **Terminal / Claude Code MCP Bridge**: Run `npx dom2mcp mcp <url>` (supports tools + MCP `resources/list` & `resources/read`), `npx dom2mcp list <url> [--json]`, or `npx dom2mcp call <url> <toolName> [argsJson]`.
-
-## Step 2: Wrap the Root with `<AgentProvider>` and `<AgentGuard />`
-
-Always mount `<AgentGuard />` inside `<AgentProvider>` so any `destructive: true` or `confirm: "always"` tool can request human approval. `<AgentProvider>` uses `mount()`/`unmount()` and is `<StrictMode>`-safe.
+## 2. Mount the provider and the approval dialog
 
 ```tsx
-import { AgentProvider, AgentGuard, AgentXRay } from "dom2mcp/react";
+import type { ReactNode } from "react";
+import { AgentGuard, AgentProvider } from "dom2mcp/react";
 
-export function RootLayout({ children }: { children: React.ReactNode }) {
+export function AgentTools({ children }: { children: ReactNode }) {
   return (
     <AgentProvider>
       {children}
       <AgentGuard />
-      {process.env.NODE_ENV === "development" && <AgentXRay />}
     </AgentProvider>
   );
 }
 ```
 
-## Step 3: Expose Actions with `useAgentAction`
+Without `<AgentGuard />`, tools that need approval time out. In Next.js this file needs `"use client"`.
 
-1. Choose a `name` matching `/^[a-zA-Z0-9._-]{1,128}$/` (prefer `snake_case`) and write a clear `description` (plus optional `title` and `outputSchema`).
-2. Define a strict `inputSchema` (JSON Schema with `additionalProperties: false`, Zod v3/v4 schema, Standard Schema v1, or Standard JSON Schema v1).
-3. Mark mutations that delete data, transfer funds, or change permissions with `destructive: true` (or `confirm: "always"`).
-4. Set `readOnlyHint: true` and `confirm: "never"` for pure read queries.
-5. Set `maxCallsPerMinute` on expensive or external-side-effect actions.
-6. Spread `formProps` onto `<form {...formProps}>` — it emits `toolname`, `tooldescription`, `toolautosubmit?`, `data-agent-action`, and wires `onSubmit` (`preventDefault()`, `FormData`, and WebMCP `event.agentInvoked` / `event.respondWith()`). Pass `declarative: "auto"` so Chrome does not register the same form a second time as a declarative tool.
-7. If you set `outputSchema`, return a plain object that matches it (no secrets: sanitizer redaction changes the shape).
+## 3. Register an action
 
 ```tsx
-type Ticket = { title: string; priority: "low" | "medium" | "high" };
+import { useAgentAction } from "dom2mcp/react";
 
-const { formProps, invoke, isRunning, lastError } = useAgentAction<Ticket>({
-  name: "create_ticket",
-  title: "Create Support Ticket",
-  description: "Create a support ticket with title and priority",
-  confirm: "destructive",
-  destructive: false,
-  maxCallsPerMinute: 10,
-  declarative: "auto",
-  inputSchema: {
-    type: "object",
-    required: ["title", "priority"],
-    additionalProperties: false,
-    properties: {
-      title: { type: "string", minLength: 3, maxLength: 120 },
-      priority: { type: "string", enum: ["low", "medium", "high"] }
-    }
-  },
-  handler: async ({ title, priority }) => api.createTicket({ title, priority })
-});
+type Ticket = { title: string; priority: "low" | "high" };
+
+export function NewTicket({ createTicket }: { createTicket: (ticket: Ticket) => Promise<{ id: string }> }) {
+  const { formProps, isRunning, lastError } = useAgentAction<Ticket>({
+    name: "create_ticket",
+    description: "Create a support ticket",
+    declarative: "auto",
+    inputSchema: {
+      type: "object",
+      required: ["title", "priority"],
+      additionalProperties: false,
+      properties: {
+        title: { type: "string", minLength: 3, maxLength: 120 },
+        priority: { type: "string", enum: ["low", "high"] },
+      },
+    },
+    handler: (ticket) => createTicket(ticket),
+  });
+
+  return (
+    <form {...formProps}>
+      <input name="title" />
+      <select name="priority">
+        <option>low</option>
+        <option>high</option>
+      </select>
+      <button type="submit" disabled={isRunning}>Create</button>
+      {lastError && <p role="alert">{lastError}</p>}
+    </form>
+  );
+}
 ```
 
-## Step 4: Expose Live Read-Only State with `useAgentContext`
+- `name` must match `/^[a-zA-Z0-9._-]{1,128}$/`.
+- Every property of the schema needs a form field with the same `name`. For actions without a form, call `invoke(args)` from a button instead.
+- `declarative: "auto"` stops Chrome from registering the form a second time.
+- Set `destructive: true` on anything that deletes, pays or sends. Set `readOnlyHint: true` on tools that only read.
+- Set `untrustedContentHint: true` when the result contains text written by other people.
+- With an `outputSchema`, the result must match it. Leave out secrets, because redaction changes the result.
 
-Use `useAgentContext(key, value, description)` for non-sensitive UI state (active filters, cart summary, current route) so agents can call `get_page_context` or read MCP resource `dom2mcp://context/<encoded-key>` instead of scraping the DOM. Never put raw passwords, tokens, or secrets into `useAgentContext`.
+## 4. Share read-only state
 
-## Step 5: Declarative Forms, Readiness & Vercel AI SDK
+`useAgentContext("route", pathname, "Current route")` makes a value readable for agents. Never put secrets in it.
 
-- Call `const cleanup = scanDeclarativeTools({ bridge })` to polyfill `<form toolname="..." tooldescription="...">` (`[toolparamdescription]`, `toolautosubmit`) across all browsers and frameworks. Add `observe: true` when forms mount later (SPA routes, dialogs).
-- Call `bridge.waitUntilReady(promise)` during async SPA tool registration (forwards to Chrome 160+ `modelContext.waitForToolsUntil?.(promise)`), and `await bridge.whenReady()` (or `waitForPageReady(page)`) before listing/calling tools.
-- Pass `createVercelAITools(bridge, { jsonSchema })` (`import { jsonSchema } from "ai"`) into Vercel AI SDK `generateText` / `streamText` so every execution stays protected by validation, `<AgentGuard />`, sanitization, and audit logging. AI SDK v5+ rejects raw JSON Schema objects, so `jsonSchema` is required there.
-- Set `untrustedContentHint: true` on tools returning user-generated or third-party content.
+## 5. Other sources of tools
 
-## Step 6: Anti-Patterns to Avoid
+- `scanDeclarativeTools({ bridge, observe: true })` registers `<form toolname="..." tooldescription="...">` elements.
+- `bridge.waitUntilReady(promise)` tells agents that tools are still being loaded. `await bridge.whenReady()` waits for them.
+- `createVercelAITools(bridge, { jsonSchema })` returns tools for `generateText` and `streamText`. Import `jsonSchema` from `ai`; without it the AI SDK rejects the schemas.
 
-- Do NOT expose generic `click_element` or `execute_script` tools.
-- Do NOT enable `unsafeExposeDevtools: true` in production (`window.__DOM2MCP__` must remain an unprivileged facade).
-- Do NOT omit `inputSchema` on parameterized tools.
-- Do NOT set `confirm: "never"` on destructive operations.
-- Do NOT omit `<AgentGuard />` when registering `destructive: true` or `confirm: "always"` tools.
-- Do NOT pass `sanitize: false` unless explicitly required for trusted internal payloads.
+## 6. Check the result
+
+Start the app, then run `npx dom2mcp list http://localhost:3000`. It prints every tool the page registered.
+
+## Do not
+
+- expose generic tools such as `click_element` or `run_script`
+- set `confirm: "never"` on a destructive tool
+- set `unsafeExposeDevtools: true` in production
+- rely on the approval dialog for permissions; check them on the server

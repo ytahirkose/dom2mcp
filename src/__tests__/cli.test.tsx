@@ -26,6 +26,7 @@ import { waitForDom2McpBridge } from "../cli/browser/page-bridge";
 import { connectViaPlaywright } from "../cli/browser/playwright";
 import { createProfileDir, removeStaleProfiles } from "../cli/browser/profile";
 import { resolveCallTimeoutMs } from "../cli/config";
+import { warn } from "../cli/text";
 import { createAgentBridge } from "../index";
 import type { PlaywrightPageLike } from "../playwright";
 import { listPageResources, readPageResource } from "../playwright";
@@ -1434,6 +1435,27 @@ describe("browser start and connection", () => {
     expect(() => checkLoadedPage("http://x/", 500, false)).toThrow("HTTP 500");
     expect(() => checkLoadedPage("http://x/", 404, true)).not.toThrow();
     expect(() => checkLoadedPage("http://x/", 200, false)).not.toThrow();
+  });
+
+  it("never prints the password of a URL", async () => {
+    const url = "http://bob:p%40ss@localhost:3000/a?next=x@y";
+    const shown = "http://localhost:3000/a?next=x@y";
+    const page = pageWith({ listTools: () => [] });
+    expect((await runCli(["list", url], { page })).output).toContain(shown);
+    expect(JSON.parse((await runCli(["list", url, "--json"], { page })).output).url).toBe(shown);
+    const connectPage = async (target: string) => {
+      throw new Error(`page.goto: net::ERR_FAILED at ${target}`);
+    };
+    expect((await runCli(["list", url], { connectPage })).output).toContain(`at ${shown}`);
+    const response = await handleMcpMessage(
+      { jsonrpc: "2.0", id: 1, method: "tools/list" },
+      { url, connectPage }
+    );
+    expect(JSON.stringify(response)).toContain(`at ${shown}`);
+    const stderr = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+    warn(`not found on ${url}`);
+    expect(stderr).toHaveBeenCalledWith(`[dom2mcp] not found on ${shown}\n`);
+    stderr.mockRestore();
   });
 
   it("closes the Playwright browser and keeps its error when the page cannot be opened", async () => {

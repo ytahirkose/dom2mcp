@@ -507,6 +507,36 @@ describe("tools, approvals and audit log", () => {
     expect((await confirmPromise).data).toBe("secret-read");
   });
 
+  it("an unknown confirm value asks for approval instead of switching it off", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const handler = vi.fn(() => "ran");
+    const run = async (confirm: unknown, defaultConfirm?: unknown) => {
+      const bridge = createAgentBridge({
+        exposeGlobal: false,
+        approvalTimeoutMs: 5,
+        defaultConfirm: defaultConfirm as never
+      });
+      bridge.registerTool({
+        name: "wipe",
+        description: "Wipes",
+        destructive: true,
+        confirm: confirm as never,
+        handler
+      });
+      const { code } = await bridge.callTool("wipe", {});
+      bridge.destroy();
+      return code;
+    };
+    for (const value of [true, "Always", 1]) {
+      expect(await run(value)).toBe("APPROVAL_TIMEOUT");
+      expect(await run(undefined, value)).toBe("APPROVAL_TIMEOUT");
+    }
+    expect(handler).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('confirm of tool "wipe"'));
+    expect(await run(false)).toBeUndefined();
+    warn.mockRestore();
+  });
+
   it("records TOOL_NOT_FOUND and sanitizes thrown error messages in EXECUTION_ERROR and audit log", async () => {
     const bridge = createAgentBridge({ exposeGlobal: false });
     bridge.registerTool({

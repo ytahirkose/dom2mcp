@@ -903,6 +903,34 @@ describe("2.0", () => {
     expect(await ok({ type: "object", oneOf: [branch("a"), branch("b")] }, value)).toBe(true);
   });
 
+  it("stops when nested references ask for 2^n checks", async () => {
+    const depth = 40;
+    const $defs: Record<string, unknown> = { [`a${depth}`]: {} };
+    for (let i = 0; i < depth; i += 1) {
+      const next = { $ref: `#/$defs/a${i + 1}` };
+      $defs[`a${i}`] = { allOf: [next, next] };
+    }
+    const schema = { type: "object", $defs, properties: { x: { $ref: "#/$defs/a0" } } };
+    expect(await validateArgs(schema as never, { x: 1 })).toMatchObject({
+      success: false,
+      error: expect.stringContaining("validation stopped")
+    });
+  }, 20_000);
+
+  it("refuses a value when a pattern inside not, if or oneOf cannot be tested", async () => {
+    const risky = { pattern: "^(a+)+$" };
+    const text = `${"a".repeat(3_000)}!`;
+    const check = (x: unknown) =>
+      validateArgs({ type: "object", properties: { x } } as never, { x: text });
+    const refused = { success: false, error: expect.stringContaining("ReDoS guard") };
+    expect(await check({ not: risky })).toMatchObject(refused);
+    expect(await check({ if: risky, else: { type: "string" } })).toMatchObject(refused);
+    expect(await check({ not: { anyOf: [risky] } })).toMatchObject(refused);
+    expect(await check({ oneOf: [risky, { type: "string" }] })).toMatchObject(refused);
+    // Another branch allows the value, so the untested one does not matter
+    expect(await check({ anyOf: [risky, { type: "string" }] })).toMatchObject({ success: true });
+  });
+
   it("accepts Standard Schemas that are functions (ArkType, Effect)", async () => {
     const schema = Object.assign(() => undefined, {
       "~standard": {

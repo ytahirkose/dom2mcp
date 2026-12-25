@@ -5,7 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [3.0.4] - 2026-12-25
+
+### Security
+- An unknown `confirm` or `defaultConfirm` value, which plain JavaScript can pass (`confirm: true`), now asks for approval and logs a warning. Before, it switched approval off, also for destructive tools. `false` still means `"never"`.
+- The new GitHub installation tokens (`ghs_` followed by a JWT, also used for `GITHUB_TOKEN` in Actions) are redacted.
+- Checking a value against a JSON Schema stops after 2 seconds and refuses the value. With nested `$ref`s, a page could block the MCP server with its `outputSchema`, so that it no longer answered or reacted to `SIGTERM`.
+- When a `pattern` inside `not`, `if` or `oneOf` is refused by the ReDoS guard, the value is refused too. It used to count as "no match", so `not` let the value through.
+- Keys of Hugging Face, SendGrid, DigitalOcean and Supabase are redacted in text.
+- The CLI no longer prints the user name and password of `<url>` in messages, MCP errors and `list` output.
+
+### Fixed
+- The Docker image builds again. `NODE_ENV=production` made `npm ci` leave out the build tools.
+- `$ref`s to an `$anchor` or `$id` are looked up once per validation instead of once per value.
+- `getPageContext()` returns `{}` when the page returns nothing.
+
+### Documentation
+- Shorter README, guide and agent files.
 
 ## [3.0.3] - 2026-12-25
 

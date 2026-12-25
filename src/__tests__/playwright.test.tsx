@@ -73,4 +73,10 @@ describe("page helpers", () => {
     expect(missingBridgeRes.ok).toBe(false);
     expect(missingBridgeRes.code).toBe("BRIDGE_NOT_FOUND");
   });
+
+  it("getPageContext is an object even when the page returns nothing", async () => {
+    (window as unknown as Record<string, unknown>).__DOM2MCP__ = { getContext: () => undefined };
+    const page = { evaluate: async (fn: (arg: unknown) => unknown, arg: unknown) => fn(arg) };
+    expect(await getPageContext(page as unknown as PlaywrightPageLike)).toEqual({});
+  });
 });

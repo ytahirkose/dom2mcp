@@ -26,6 +26,10 @@ const OPENAI_KEY_RE = /\bsk-[A-Za-z0-9_-]{10,}\b/g;
 
 const GITHUB_CLASSIC_TOKEN_RE = /\bgh[pousr]_[A-Za-z0-9]{12,}\b/g;
 
+// Installation tokens (also the GITHUB_TOKEN of Actions) hold a JWT since 2026: `ghs_<jwt>`.
+// GitHub's own pattern, except that it does not take the full stop after a token.
+const GITHUB_INSTALLATION_TOKEN_RE = /\bghs_[A-Za-z0-9._-]{35,}[A-Za-z0-9_-]/g;
+
 const GITHUB_PAT_RE = /\bgithub_pat_[A-Za-z0-9_]{12,}\b/g;
 
 const AWS_ACCESS_KEY_RE = /\bAKIA[0-9A-Z]{12,}\b/g;
@@ -36,6 +40,14 @@ const AWS_SESSION_KEY_RE = /\bASIA(?=[A-Z]{0,15}[0-9])[0-9A-Z]{16}\b/g;
 const GITLAB_TOKEN_RE = /\bglpat-[A-Za-z0-9_-]{20,}/g;
 
 const NPM_TOKEN_RE = /\bnpm_[A-Za-z0-9]{36}\b/g;
+
+const HUGGING_FACE_TOKEN_RE = /\bhf_[A-Za-z0-9]{34}\b/g;
+
+const SENDGRID_KEY_RE = /\bSG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}/g;
+
+const DIGITALOCEAN_TOKEN_RE = /\bdo[opr]_v1_[a-f0-9]{64}\b/g;
+
+const SUPABASE_KEY_RE = /\bsb_secret_[A-Za-z0-9_-]{20,}/g;
 
 const WEBHOOK_SECRET_RE = /\bwhsec_[A-Za-z0-9+/]{24,}={0,2}/g;
 
@@ -97,11 +109,16 @@ export function redactStringSecrets(text: string, placeholder: string): string {
       .replace(SLACK_TOKEN_RE, literal)
       .replace(GOOGLE_API_KEY_RE, literal)
       .replace(GITHUB_PAT_RE, literal)
+      .replace(GITHUB_INSTALLATION_TOKEN_RE, literal)
       .replace(GITHUB_CLASSIC_TOKEN_RE, literal)
       .replace(AWS_ACCESS_KEY_RE, literal)
       .replace(AWS_SESSION_KEY_RE, literal)
       .replace(GITLAB_TOKEN_RE, literal)
       .replace(NPM_TOKEN_RE, literal)
+      .replace(HUGGING_FACE_TOKEN_RE, literal)
+      .replace(SENDGRID_KEY_RE, literal)
+      .replace(DIGITALOCEAN_TOKEN_RE, literal)
+      .replace(SUPABASE_KEY_RE, literal)
       .replace(WEBHOOK_SECRET_RE, literal)
       // From here on by context, so the detectors above see every token whole.
       .replace(JSON_PAIR_RE, (match: string, key: string, colon: string, value: string) =>

@@ -1,6 +1,6 @@
-# dom2mcp v3.0.3 — Complete Reference
+# dom2mcp v3.0.4: complete reference
 
-Zero-dependency TypeScript bridge connecting any React 18/19 or web application to Chrome WebMCP (`document.modelContext`, legacy `navigator.modelContext` fallback, + declarative `<form toolname="..." tooldescription="...">`), a zero-dependency local stdio MCP CLI (`npx dom2mcp mcp <url>`), and non-Chrome browser AI agents (`window.__DOM2MCP__` + `dom2mcp/playwright`).
+dom2mcp registers the actions of a web app as tools for AI agents. The same tools reach Chrome WebMCP (`document.modelContext`), MCP clients through `npx dom2mcp mcp <url>`, the Vercel AI SDK, and Playwright or other scripts through `window.__DOM2MCP__`. It has no runtime dependencies.
 
 - Live Demo: https://ytahirkose.github.io/dom2mcp/
 - Full Guide: https://github.com/ytahirkose/dom2mcp/blob/main/docs/GUIDE.md
@@ -39,10 +39,12 @@ Zero-dependency TypeScript bridge connecting any React 18/19 or web application 
 ## 2. Core `AgentBridge` API & Options
 
 ```ts
+import type { SanitizeOptions } from "dom2mcp";
+
 export interface AgentBridgeOptions {
-  defaultConfirm?: "never" | "destructive" | "always"; // default: "destructive"
+  defaultConfirm?: "never" | "destructive" | "always"; // default: "destructive"; other values count as "always"
   approvalTimeoutMs?: number; // default: 60000
-  defaultMaxCallsPerMinute?: number;
+  defaultMaxCallsPerMinute?: number; // default: no limit
   maxAuditEntries?: number; // default: 200
   exposeGlobal?: boolean; // default: true
   unsafeExposeDevtools?: boolean; // default: false (NEVER enable in production)
@@ -68,7 +70,17 @@ Tool definition hints (all optional booleans): `destructive`, `readOnlyHint`, `c
 By default (`unsafeExposeDevtools: false`), `window.__DOM2MCP__` exposes **only**:
 
 ```ts
-{
+import type {
+  AgentCallOptions,
+  AgentCallResult,
+  AgentContextEntry,
+  McpResourceContent,
+  McpResourceDescriptor,
+  RegisteredToolInfo,
+  WebMcpSupportInfo
+} from "dom2mcp";
+
+interface Dom2McpGlobal {
   version: string;
   listTools: () => RegisteredToolInfo[];
   callTool: <T>(name: string, args?: unknown, options?: AgentCallOptions) => Promise<AgentCallResult<T>>;
@@ -96,7 +108,7 @@ If multiple `<AgentProvider>` or `AgentBridge` instances mount with `exposeGloba
 
 1. **Namespace Priority**: Checks `document.modelContext` first (current Chrome), then legacy `navigator.modelContext` (deprecated in Chrome 150, removed in 152). `detectWebMcpSupport()` returns:
    ```ts
-   {
+   interface WebMcpSupportInfo {
      supported: boolean;
      environment: "browser" | "ssr";
      namespace: "document" | "navigator" | null;
@@ -119,6 +131,8 @@ If multiple `<AgentProvider>` or `AgentBridge` instances mount with `exposeGloba
 ### Declarative WebMCP HTML Form Auto-Discovery (`scanDeclarativeTools`)
 
 ```ts
+import { scanDeclarativeTools } from "dom2mcp";
+
 const unregister = scanDeclarativeTools({
   root: document,
   bridge,
@@ -133,7 +147,7 @@ const unregister = scanDeclarativeTools({
 - Derives strict JSON Schemas (`additionalProperties: false`) from `<input>`, `<textarea>`, `<select>`, radio groups, checkbox groups, `required`, `min`/`max`, `minlength`/`maxlength`, `pattern` (exported anchored as `^(?:pattern)$`, the way browsers apply HTML patterns, and validated per code point like the browser's `v` flag; dropped when invalid or when it needs `v`-only syntax such as `[\p{L}--[a-z]]`), `<label>`, legacy `[toolparamtitle]` (removed from Chrome in 148; copied into the schema `title`), and `[toolparamdescription]`.
 - `agentInvoked` / `respondWith` are attached by a `window` capture listener, so document/ancestor capture handlers (and React) see them, and a handler that stops propagation does not hide the submit from the result.
 - `observe: true`: a `MutationObserver` on `root` registers forms added later, unregisters removed/renamed forms, and re-registers a form whose controls changed; cleanup disconnects it.
-- `emitActivityEvents: true` (only when native WebMCP is absent): sets `data-tool-form-active` on the form and `data-tool-submit-active` on its submit button while the agent fills it (stand-ins for Chrome's `:tool-form-active` / `:tool-submit-active`), dispatches `toolactivated` on `window` (event has `toolName`), clears on submit/reset, and dispatches `toolcancel` on reset.
+- `emitActivityEvents: true` (only when native WebMCP is absent): sets `data-tool-form-active` on the form and `data-tool-submit-active` on its submit button while the agent fills it (stand-ins for Chrome's `:tool-form-active` / `:tool-submit-active`), dispatches `toolactivated` on `window` (event has `toolName`), clears on submit/reset, and dispatches `toolcancel` on reset. Chrome dispatches its own events on `document.modelContext`.
 - Uses native prototype value/checked setters + `input`/`change` events so React controlled inputs update cleanly.
 - When `toolautosubmit` is present, submits with `form.requestSubmit(submitter)` (constraint validation + default navigation, so plain HTML forms without JavaScript work) and sets `agentInvoked`/`respondWith` on the real submit event; returns `{ submitted: false, reason: "validation_failed" }` when validation blocks it. Otherwise populates fields and focuses the submit button without submitting (`reason: "toolautosubmit_not_set"`).
 - In Chrome with native declarative WebMCP, the browser already registers these forms; the imperative registration of the same name is rejected natively (visible via `onNativeError`) while `window.__DOM2MCP__` and the CLI still see the tool.
@@ -143,7 +157,7 @@ const unregister = scanDeclarativeTools({
 - `exportToolsForProvider(tools, "vercel-ai")` / `bridge.exportTools("vercel-ai")` returns `VercelAiExportedTool[]` (`{ name, description, inputSchema }`).
 - `createVercelAITools(bridge?, options?)` returns `{ [toolName]: { description, inputSchema, execute } }` routing every call through `bridge.callTool()` with `abortSignal` forwarding, validation, approval, sanitization, and audit logging.
 - **AI SDK v5+ requires `jsonSchema`**: raw JSON Schema objects are rejected by `asSchema()`. Use `createVercelAITools(bridge, { jsonSchema })` with `import { jsonSchema } from "ai"`. Other options: `include`, `exclude`, `signal`, `timeoutMs`, `throwOnError` (default `true`, throws `[CODE] message`), `rewriteNames` (default `true`, `cart.add` -> `cart_add`), `source`.
-- `bridge.listResources()` / `bridge.readResource(uri)` expose sanitized page contexts at `dom2mcp://context/<encoded-key>` (`mimeType: "application/json"`), advertised via MCP `capabilities.resources: {}` and served by `resources/list` and `resources/read` (returning JSON-RPC `-32002` for unknown URIs).
+- `bridge.listResources()` / `bridge.readResource(uri)` expose sanitized page contexts at `dom2mcp://context/<encoded-key>` (`mimeType: "application/json"`), advertised via MCP `capabilities.resources: {}` and served by `resources/list` and `resources/read` (unknown URIs give `-32602`, or `-32002` for clients that use `initialize`).
 
 ---
 
@@ -152,6 +166,8 @@ const unregister = scanDeclarativeTools({
 ### `useAgentAction`
 
 ```tsx
+import { useAgentAction } from "dom2mcp/react";
+
 const { formProps, invoke, isRunning, lastResult, lastError, webMcpSupported } = useAgentAction<{
   customerEmail: string;
   amount: number;
@@ -190,7 +206,7 @@ Importing `dom2mcp/react` augments `react` types so strict TypeScript accepts:
 
 ### `<AgentGuard />` & `<AgentXRay />`
 
-- `<AgentGuard />` portals to `document.body` (SSR-safe), uses React `useId()`, captures focus on open, traps `Tab` / `Shift+Tab`, restores focus on close, and rejects on `Escape`. Supports `renderPrompt` for custom UI libraries such as shadcn/ui `AlertDialog` (see `registry/agent-guard.json`).
+- `<AgentGuard />` is a native modal `<dialog>` in `document.body`. Focus starts on Reject and returns on close, and `Escape` rejects. Requests are shown one at a time. Supports `renderPrompt` for custom UI libraries such as shadcn/ui `AlertDialog` (see `registry/agent-guard.json`).
 - `<AgentXRay />` portals to `document.body` (SSR-safe), displays active WebMCP namespace vs fallback status, lists tools with JSON quick-invoke, displays the live audit log, and highlights `[data-agent-action="<name>"]` targets with a visual pulse when tools execute.
 
 ---
@@ -211,21 +227,28 @@ Importing `dom2mcp/react` augments `react` types so strict TypeScript accepts:
 4. Standard Schema v1 fallback (`{ type: "object", additionalProperties: true }`)
 5. Plain JSON Schema object
 
-`validateArgs(schema, input)` validates via Zod `.safeParseAsync()` (falling back to `.safeParse()`; async refinements work), Standard Schema v1 `~standard.validate`, or JSON Schema (enforcing `additionalProperties: false` even when `properties` is omitted). JSON Schema `pattern`s compile without flags (1.6.0 semantics) unless they use `\p{...}`/`\P{...}`/`\u{...}` or are valid only with `u` (then `u`; a `\p{...}` pattern invalid with `u` is an invalid pattern) and run against agent input, so ReDoS-prone patterns are rejected with `VALIDATION_ERROR` (`schema pattern rejected (ReDoS guard: ...)`). Since 1.7.0 the guard analyses the pattern's position automaton: patterns longer than 256 chars, exponential ambiguity (`(a+)+`, `(a*)*`, `(a|a)*`, `(\w|\d)*`, `(a?b|b)*`) and finite ambiguity above ~1024 paths (`(a+){2,100}`, `(a{1,10}){1,10}`, `(a|a){10}(a|a){10}(a|a){8}`, `(a|a|a|a|a|a|a|a){10}`) are rejected for every input; super-linear patterns only for strings longer than the safe length (quadratic: 5,000 chars / sqrt(ambiguity), e.g. unanchored `\w+x`; cubic: 100, e.g. `^\S+@\S+\.\S+$`, `^(?:(?!.*password.*=).)*$`; O(n^4): 39). Lookarounds re-run inside a loop add their cost to the exponent. Unambiguous patterns pass, including `(\d+\.){3}\d+`, full IPv6, slugs, `(a|ab)+`, `(foo|far)+`, backreferences (`^(.)\1+$`, MAC addresses) and Zod's `email` / `html5Email` / `hostname`. `\p{...}` and `(?i:...)` are approximated; patterns too complex to analyse within 1M counted steps are rejected. Not a proof or a time limit: set `maxLength` on patterned strings.
+`validateArgs(schema, input)` uses Zod (`safeParseAsync`, so async refinements work), Standard Schema `~standard.validate`, or the built-in JSON Schema validator. The validator enforces the 2020-12 validation keywords except `format`, `unevaluatedProperties`, `unevaluatedItems`, `$dynamicRef` and remote `$ref`s. It stops after 2 seconds and refuses the value.
+
+JSON Schema `pattern`s run against text from the agent, so each one is analysed first. Refused patterns give `VALIDATION_ERROR` with `schema pattern rejected (ReDoS guard: ...)`:
+
+- always: longer than 256 characters, exponential (`(a+)+`, `(a|a)*`, `(\w|\d)*`), more than about 1024 ways to match (`(a+){2,100}`), too complex to analyse
+- for long strings only: quadratic (`\w+x`, above 5,000 characters or less), cubic (`^\S+@\S+\.\S+$`, above 100)
+- never: unambiguous patterns such as `(\d+\.){3}\d+`, `[a-z0-9]+(-[a-z0-9]+)*`, or Zod's `email`
+
+Patterns compile without flags unless they need `u`, for example for `\p{L}`. The analysis is an estimate: set `maxLength` on strings with a `pattern`.
 
 ---
 
 ## 6. Sanitization & Error Codes
 
-`sanitizeAgentOutput(value, options?)` enforces:
-- Tokenized key matching (`password`, `token`, `secret`, `authorization`, `cookie`, `apiKey`, `creditCard`, `ssn`, plus `redactKeys`) without mangling `"secretary"`, `"tokenizer"`, or `"maxTokens"`.
-- Value-level secret redaction (`redactSecrets: true`): JWT (`eyJ...`), `Bearer ...`, `sk-...`, `ghp_...`, `github_pat_...`, `AKIA...`, `-----BEGIN ... PRIVATE KEY-----`.
-- Invisible Unicode (`stripInvisibleUnicode`) is removed BEFORE HTML/URL scrubbing so zero-width characters cannot split `<script>`, `on*=` or `javascript:` past the scrubber.
-- Best-effort prompt-injection / active-HTML stripping (not a full HTML sanitizer): HTML comments (`<!--...-->`), `<script>`, `<style>`, `<noscript>`, `<template>`, `<iframe>`, `<frame>`, `<object>`, `<embed>`, `<applet>`, `<link>`, `<meta>`, `<base>`, inline `on*=` handlers, `javascript:`/`vbscript:`/`data:text/html` URLs (HTML attributes, Markdown inline links, Markdown reference definitions; entity-encoded schemes such as `javascript&colon;` included), and invisible Unicode (`\u200B-\u200F`, `\u202A-\u202E`, `\u2060-\u206F`, `\uFEFF`, Unicode Tag blocks).
-- Structural budgets: `maxOutputChars` (`8000`), `maxDepth` (`12`), `maxArrayLength` (`100`), `maxTotalChars` (`32000`), and circular reference breaking (`"[Circular]"`).
-- Thrown `Error.message` strings are sanitized before returning `AgentCallResult.error` or storing `AgentAuditEntry.error`.
+`sanitizeAgentOutput(value, options?)` is applied to results, errors, the audit log and the page context:
 
-### Standard Error Codes
+- Redacts values of keys that name a secret (`password`, `token`, `apiKey`, `authorization`, `cookie`, `creditCard`, `ssn` and similar, plus `redactKeys`). `tokenizer` or `maxTokens` are kept.
+- Redacts secrets in text: JWTs, `Bearer` and `Basic` credentials, private keys, passwords in URLs, and keys of OpenAI, Anthropic, GitHub, GitLab, npm, Hugging Face, AWS, Google, DigitalOcean, Supabase, SendGrid, Stripe and Slack.
+- Removes invisible Unicode first, then HTML comments, `<script>`, `<style>`, `<iframe>` and similar elements, `on*` attributes, and `javascript:`, `vbscript:` and `data:text/html` URLs in HTML and Markdown. The result is for a model; it is not safe HTML.
+- Limits: `maxOutputChars` (8000), `maxTotalChars` (32000), `maxArrayLength` (100), `maxDepth` (12). Circular references become `"[Circular]"`.
+
+### Error codes
 
 - `TOOL_NOT_FOUND`
 - `RATE_LIMIT_EXCEEDED`
@@ -261,10 +284,11 @@ npx dom2mcp list http://localhost:3000 --json
 npx dom2mcp call http://localhost:3000 search_products '{"query":"keyboard"}'
 ```
 
-- Uses project-installed `playwright` / `playwright-core` if resolvable from `cwd`, falling back to an installed Chrome / Chromium / Edge controlled over a private pipe (no debugging port).
-- Options: `--headed` (needed for tools that wait for human approval), `--allow-origin <origin>` (the page must stay on the origin of `<url>` otherwise; error `ORIGIN_NOT_ALLOWED`), `--no-sandbox`, `--wait <ms>`. Other result codes: `PAGE_NAVIGATED` (the tool may have run, do not retry), `PAGE_TIMEOUT`, `RESULT_TOO_LARGE`, `BROWSER_CLOSED`.
-- Lazily connects to `<url>` on the first `tools/list` or `tools/call`, exposes every `window.__DOM2MCP__` tool as a top-level MCP tool plus built-in `dom2mcp_get_context` (`getPageContext(page)`), and forwards `tools/call` into `callPageTool(page, name, args, { source: "mcp-cli" })`.
-- Protocol: MCP `2026-07-28` (stateless: `server/discover`, per-request `_meta`) and, for clients that use the `initialize` handshake, `2025-11-25`, `2025-06-18`, `2025-03-26` and `2024-11-05`. `tools/list` advertises `title`, object `outputSchema`, and `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`). `tools/list` is sorted by name. `initialize` returns `instructions` for the agent. `tools/call` returns a text block plus `structuredContent` for plain-object results; a tool with an object `outputSchema` that returns a non-object gets `isError: true` (`[OUTPUT_SCHEMA_MISMATCH]`, with the returned value and a "the tool ran, do not retry" note), because MCP clients reject it otherwise (the sanitizer's redaction/truncation can also break a strict `outputSchema`).
-- Concurrency: `ping`, `initialize`, `tools/list`, `resources/*` are answered immediately, even while a `tools/call` waits for approval; `tools/call` requests are queued and run one at a time. `notifications/cancelled` removes a queued call before it runs; for a running call it aborts the page-side call (the handler's `signal` and a pending approval) and the queue moves on after at most 1 s.
-- Limits: messages longer than 16 MiB of UTF-8 (`DOM2MCP_MAX_MESSAGE_BYTES`) are discarded with `-32600`; an `id` that is not a string or number gets `-32600 Invalid Request`.
-- Exported programmatic helpers (`src/cli/index.ts`): `parseCliArgs`, `runCli`, `handleMcpMessage`, `createDom2McpServer`, `connectToPage`, `isDirectExecution`.
+- Uses `playwright` or `playwright-core` from the project, otherwise an installed Chrome, Chromium or Edge over a private pipe.
+- `--headed` shows the browser, which a person needs to approve calls. `--allow-origin <origin>` allows another origin than that of `<url>`. `--wait <ms>` sets the wait for `window.__DOM2MCP__` (default 5000). `--no-sandbox` is for containers.
+- Every page tool becomes an MCP tool, plus `dom2mcp_get_context`. Context entries are resources at `dom2mcp://context/<key>`.
+- Speaks MCP `2026-07-28` and, for clients that use `initialize`, `2025-11-25`, `2025-06-18`, `2025-03-26` and `2024-11-05`.
+- `tools/call` requests run one at a time; other requests are answered at once. `notifications/cancelled` removes a queued call or aborts a running one.
+- Results are text. Objects, and all results of tools with an `outputSchema`, are also `structuredContent`. An `outputSchema` that is not an object is only offered on `2026-07-28`.
+- More codes: `ORIGIN_NOT_ALLOWED` (nothing ran), `PAGE_NAVIGATED` and `PAGE_TIMEOUT` (the tool may have run), `RESULT_TOO_LARGE`, `BROWSER_CLOSED`, `OUTPUT_SCHEMA_MISMATCH` (the tool ran; do not call it again).
+- Messages over 16 MiB (`DOM2MCP_MAX_MESSAGE_BYTES`) and ids that are not a string or number get `-32600`.

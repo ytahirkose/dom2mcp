@@ -36,8 +36,9 @@ export interface ScanDeclarativeToolsOptions {
    * being filled by an agent, sets `data-tool-form-active` on the `<form>` and
    * `data-tool-submit-active` on its submit button (stand-ins for Chrome's
    * `:tool-form-active` / `:tool-submit-active` pseudo-classes, which cannot be
-   * polyfilled), and dispatches `toolactivated` / `toolcancel` events (with a
-   * `toolName` property, like Chrome's) on `window`. The attributes clear on submit
+   * polyfilled), and dispatches `toolactivated` / `toolcancel` events with a
+   * `toolName` property on `window`. (Chrome dispatches its own on
+   * `document.modelContext`.) The attributes clear on submit
    * or reset; a reset also dispatches `toolcancel`.
    *
    * Never active when native WebMCP (`document.modelContext` / `navigator.modelContext`)

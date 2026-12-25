@@ -70,6 +70,19 @@ export interface RegisterToolInternals {
   hiddenArgs?: readonly string[];
 }
 
+/**
+ * The policy to apply. Plain JavaScript can pass anything (`confirm: true`), and a value that
+ * matches no policy must not turn approval off.
+ */
+function toConfirmPolicy(value: unknown, option: string): ConfirmPolicy {
+  if (value === "never" || value === "destructive" || value === "always") return value;
+  if (value === false) return "never";
+  console.warn(
+    `[dom2mcp] ${option} must be "never", "destructive" or "always", got ${String(value)}. Using "always".`
+  );
+  return "always";
+}
+
 function resolveSanitizeOptions(
   toolOpt: boolean | SanitizeOptions | undefined,
   bridgeOpt: boolean | SanitizeOptions | undefined
@@ -184,7 +197,7 @@ export class AgentBridge {
     }
 
     this.options = {
-      defaultConfirm: options.defaultConfirm ?? "destructive",
+      defaultConfirm: toConfirmPolicy(options.defaultConfirm ?? "destructive", "defaultConfirm"),
       approvalTimeoutMs: options.approvalTimeoutMs ?? DEFAULT_APPROVAL_TIMEOUT_MS,
       maxAuditEntries: options.maxAuditEntries ?? DEFAULT_MAX_AUDIT_ENTRIES,
       exposeGlobal: options.exposeGlobal ?? true,
@@ -379,7 +392,10 @@ export class AgentBridge {
     const outputSchema = definition.outputSchema
       ? toJsonSchema(definition.outputSchema)
       : undefined;
-    const confirm: ConfirmPolicy = definition.confirm ?? this.options.defaultConfirm;
+    const confirm = toConfirmPolicy(
+      definition.confirm ?? this.options.defaultConfirm,
+      `confirm of tool "${definition.name}"`
+    );
     const destructive = Boolean(definition.destructive);
     const readOnlyHint = Boolean(definition.readOnlyHint);
     const consequentialHint =

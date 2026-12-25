@@ -5,7 +5,7 @@ import { connectToPage } from "./browser/connect";
 import { PageError } from "./browser/errors";
 import { DOM2MCP_VERSION } from "./config";
 import { startPageCall } from "./page-call";
-import { cleanText, errorMessage, toTerminalJson, warn } from "./text";
+import { cleanText, errorMessage, hideUrlCredentials, toTerminalJson, warn } from "./text";
 import type { CliResult, CliRuntimeDeps, Dom2McpPageSession } from "./types";
 
 /** One line of page text; the page must not be able to forge lines or send terminal escapes. */
@@ -79,12 +79,13 @@ export async function runCli(argv: string[], deps: CliRuntimeDeps = {}): Promise
       ? { page: deps.page, close: async () => undefined }
       : await connectPage(parsed.url, toConnectOptions(parsed));
     const { page } = session;
+    const url = hideUrlCredentials(parsed.url);
 
     if (parsed.command === "list") {
       const [tools, context] = await Promise.all([getPageTools(page), getPageContext(page)]);
       const output = parsed.json
-        ? `${toTerminalJson({ url: parsed.url, tools, context }, 2)}\n`
-        : formatListHuman(parsed.url, tools, context);
+        ? `${toTerminalJson({ url, tools, context }, 2)}\n`
+        : formatListHuman(url, tools, context);
       return { exitCode: 0, output };
     }
 
